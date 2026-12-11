@@ -52,6 +52,7 @@ var looks struct {
 	m       map[string]lookAnswer
 	held    int       // Steady calls running
 	heldAt  time.Time // when the latest of them began
+	pass    int       // the Steady pass running, counting from 1
 }
 
 type lookAnswer struct {
@@ -142,6 +143,9 @@ func looked(key string, ask func() lookAnswer) lookAnswer {
 // for since its first look and installed after keeps its miss.
 func Steady(f func()) {
 	looks.Lock()
+	if looks.held == 0 {
+		looks.pass++
+	}
 	looks.held++
 	looks.heldAt = time.Now()
 	looks.Unlock()
@@ -157,6 +161,17 @@ func Steady(f func()) {
 // looks.checked answer; looks is locked.
 func steadied() bool {
 	return looks.held > 0 && !looks.checked.Before(looks.heldAt)
+}
+
+// steadyPass is the Steady pass running, or 0: its listings are one
+// snapshot for every look in it, past lookFresh too.
+func steadyPass() int {
+	looks.Lock()
+	defer looks.Unlock()
+	if looks.held == 0 {
+		return 0
+	}
+	return looks.pass
 }
 
 // lookWindow is lookFresh, or lookFreshInTests in a test binary.

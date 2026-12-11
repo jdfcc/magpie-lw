@@ -22,7 +22,7 @@ import (
 // size and time.
 func FindTool(name string) string {
 	return Unwrap(name, looked("find\x00"+name, func() lookAnswer {
-		if p, err := lookPath(name); err == nil {
+		if p, err := Look(name); err == nil {
 			return lookAnswer{path: p}
 		}
 		dirs := findDirs()

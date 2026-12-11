@@ -1033,11 +1033,13 @@ func Detected() []*Agent { return DetectedIn(All()) }
 // All once, not once for each.
 func DetectedIn(all []*Agent) []*Agent {
 	var out []*Agent
-	for _, a := range all {
-		if a.Detected() && !a.Nested {
-			out = append(out, a)
+	proc.Steady(func() {
+		for _, a := range all {
+			if a.Detected() && !a.Nested {
+				out = append(out, a)
+			}
 		}
-	}
+	})
 	return out
 }
 

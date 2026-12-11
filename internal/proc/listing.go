@@ -40,9 +40,46 @@ var listings struct {
 type listing struct {
 	mod     time.Time
 	checked time.Time
+	pass    int  // the Steady pass that read it, 0 outside one
+	racy    bool // the folder changed within lookSettle when read
 	// names are the folder's entries, lower-cased, each also as it is up
 	// to each dot in it: claude.exe is there as "claude" and "claude.exe"
 	names map[string]bool
+}
+
+// searchDirs says whether a readable folder lists name, and the folders
+// whose listings can't say. Those are looked in alone when no readable
+// folder has it, so one unreadable PATH folder doesn't make every lookup
+// scan every folder.
+func searchDirs(name string, dirs []string) (present bool, unknown []string) {
+	if name == "" || strings.ContainsAny(name, `/\:`) {
+		return true, nil
+	}
+	key := strings.ToLower(name)
+	pass := steadyPass()
+	for _, d := range dirs {
+		if d == "" {
+			continue
+		}
+		dir := d
+		if !filepath.IsAbs(dir) {
+			abs, err := filepath.Abs(dir)
+			if err != nil {
+				unknown = append(unknown, d)
+				continue
+			}
+			dir = abs
+		}
+		names, ok := listed(dir, pass)
+		if !ok {
+			unknown = append(unknown, d)
+			continue
+		}
+		if names[key] {
+			return true, nil
+		}
+	}
+	return false, unknown
 }
 
 // mayBeIn is whether name could be a program in one of dirs: false only
@@ -50,40 +87,29 @@ type listing struct {
 // or name and an extension, in any case). A folder that can't be read
 // may have it.
 func mayBeIn(name string, dirs []string) bool {
-	if name == "" || strings.ContainsAny(name, `/\:`) {
-		return true
-	}
-	key := strings.ToLower(name)
-	for _, d := range dirs {
-		if d == "" {
-			continue
-		}
-		if !filepath.IsAbs(d) {
-			abs, err := filepath.Abs(d)
-			if err != nil {
-				return true
-			}
-			d = abs
-		}
-		names, ok := listed(d)
-		if !ok || names[key] {
-			return true
-		}
-	}
-	return false
+	present, unknown := searchDirs(name, dirs)
+	return present || len(unknown) > 0
 }
 
 // listed is the names in dir, read again when its modification time
 // changed (checked once a lookWindow); false when it can't be read. A
-// folder changed within lookSettle is read and not kept: what is
-// installed in the same clock tick leaves its time as it was (lookStamp).
-func listed(dir string) (map[string]bool, bool) {
+// folder changed within lookSettle is read and not kept outside a Steady
+// pass: what is installed in the same clock tick leaves its time as it was
+// (lookStamp). A pass keeps the listing it read for its every look, but
+// never one read before it: a tool installed just before the pass is found.
+func listed(dir string, pass int) (map[string]bool, bool) {
 	now := lookNow()
 	listings.Lock()
 	l := listings.m[dir]
-	if l != nil && now.Sub(l.checked) < lookWindow() {
-		listings.Unlock()
-		return l.names, true
+	if l != nil {
+		if pass != 0 && l.pass == pass {
+			listings.Unlock()
+			return l.names, true
+		}
+		if pass == 0 && !l.racy && now.Sub(l.checked) < lookWindow() {
+			listings.Unlock()
+			return l.names, true
+		}
 	}
 	listings.Unlock()
 	st, err := os.Stat(dir)
@@ -93,16 +119,17 @@ func listed(dir string) (map[string]bool, bool) {
 		if listings.m == nil {
 			listings.m = map[string]*listing{}
 		}
-		listings.m[dir] = &listing{checked: now}
+		listings.m[dir] = &listing{checked: now, pass: pass}
 		listings.Unlock()
 		return nil, true
 	}
 	if err != nil || !st.IsDir() {
 		return nil, false
 	}
-	if l != nil && l.names != nil && l.mod.Equal(st.ModTime()) {
+	if l != nil && l.names != nil && l.mod.Equal(st.ModTime()) && !l.racy {
 		listings.Lock()
 		l.checked = now
+		l.pass = pass
 		listings.Unlock()
 		return l.names, true
 	}
@@ -120,15 +147,16 @@ func listed(dir string) (map[string]bool, bool) {
 			}
 		}
 	}
+	racy := now.Sub(st.ModTime()) >= 0 && now.Sub(st.ModTime()) < lookSettle
 	listings.Lock()
 	listingRead++
-	if d := now.Sub(st.ModTime()); d >= 0 && d < lookSettle {
+	if racy && pass == 0 {
 		delete(listings.m, dir)
 	} else {
 		if listings.m == nil {
 			listings.m = map[string]*listing{}
 		}
-		listings.m[dir] = &listing{mod: st.ModTime(), checked: now, names: names}
+		listings.m[dir] = &listing{mod: st.ModTime(), checked: now, pass: pass, racy: racy, names: names}
 	}
 	listings.Unlock()
 	return names, true
@@ -164,19 +192,25 @@ func lookPath(name string) (string, error) {
 	if hung != nil {
 		dirs = slices.DeleteFunc(slices.Clone(dirs), func(d string) bool { return hung[d] })
 	}
-	if !mayBeIn(name, dirs) {
+	present, unknown := searchDirs(name, dirs)
+	if !present && len(unknown) == 0 {
 		return "", &exec.Error{Name: name, Err: exec.ErrNotFound}
 	}
-	if hung != nil && !strings.ContainsAny(name, `/\`) {
-		return lookIn(name, dirs)
+	if present {
+		if hung != nil && !strings.ContainsAny(name, `/\`) {
+			return lookIn(name, dirs)
+		}
+		p, err := execLookPath(name)
+		if err == nil && notTool(name, p) && !strings.ContainsAny(name, `/\`) {
+			// another app's program of the same name (Claude Desktop's
+			// claude.exe): the tool may be in a folder after it
+			return lookIn(name, dirs)
+		}
+		return p, err
 	}
-	p, err := execLookPath(name)
-	if err == nil && notTool(name, p) && !strings.ContainsAny(name, `/\`) {
-		// another app's program of the same name (Claude Desktop's
-		// claude.exe): the tool may be in a folder after it
-		return lookIn(name, dirs)
-	}
-	return p, err
+	// Only folders whose listings couldn't say may hold it: stat the
+	// command's own names there, not every PATH folder again.
+	return lookIn(name, unknown)
 }
 
 // forgetListings drops the folders read.
