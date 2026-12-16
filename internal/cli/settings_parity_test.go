@@ -669,6 +669,7 @@ var notYet = map[string]string{
 	"GET /api/usage/quotas/history/holds":        U,  // usage.go
 	"GET /api/usage/requests":                    U,  // usage.go
 	"GET /api/usage/requests/content":            U,  // usage.go
+	"GET /api/usage/reporting":                   U,  // usage_reporting.go: the Usage reporting page's read-only figures; no command
 	"GET /api/usage/traffic":                     U,  // usage.go: the live rate
 	"POST /api/usage/checkin-account":            U,  // usage.go: one account now; `magpie accounts checkin` does every account
 	"POST /api/usage/clear":                      U,  // usage.go

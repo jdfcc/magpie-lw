@@ -54,6 +54,10 @@ type candidate struct {
 	p     provider.Provider
 	model string
 	rest  string // what rests after a failure: the provider, or one of its keys
+	// attempt is the optional observer's trace for this routing candidate.
+	// It is kept on the candidate so a moved or retried candidate shares
+	// one record.
+	attempt *candidateAttempt
 	// effort is the reasoning the group's member it is of is fixed at
 	// ("provider/model:low"); "" for one that follows the agent or the group
 	effort string

@@ -39,6 +39,55 @@ type Watch interface {
 	End(Record)
 }
 
+// AttemptObserver is an optional extension of Observer for consumers that
+// need the upstream exchange itself: which candidate was reached, the
+// protocol it spoke and the response it received. It is separate so the
+// existing request-level Observer contract stays unchanged.
+type AttemptObserver interface {
+	// BeginAttempt is asked once for each routing candidate. A nil trace
+	// leaves that candidate unobserved.
+	BeginAttempt(AttemptStart) AttemptTrace
+}
+
+// AttemptStart identifies the routing candidate before its upstream
+// request has been built.
+type AttemptStart struct {
+	ProviderID string
+	Model      string
+	Path       string
+	// Agent is the stable agent name used for a reported turn. ConversationID
+	// is magpie's conversation affinity id, and Turn is the user's turn
+	// ordinal derived from the request's messages. WithinTurn is true for a
+	// request that carries on a turn, such as tool results. Purpose is
+	// "conversation" when ConversationID is set, else "unassociated".
+	Agent          string
+	ConversationID string
+	Turn           int
+	WithinTurn     bool
+	Purpose        string
+}
+
+// AttemptFinish is how a routing candidate ended, whether or not its
+// upstream request was reached.
+type AttemptFinish struct {
+	Status  int
+	Error   string
+	ErrType string
+}
+
+// AttemptTrace observes one routing candidate. Start is idempotent and is
+// called immediately before the first real upstream request, after all
+// local signing, endpoint and adaptation work has succeeded. Response is
+// called for every response the candidate receives, including a response
+// replaced by an in-candidate retry. Finish is called once when the
+// candidate is no longer used. Implementations must not change response
+// bytes or the timing of reads.
+type AttemptTrace interface {
+	Start(protocol string)
+	Response(res *http.Response, protocol string)
+	Finish(AttemptFinish)
+}
+
 // Request is what an Observer is told of a request as it starts.
 type Request struct {
 	Header http.Header

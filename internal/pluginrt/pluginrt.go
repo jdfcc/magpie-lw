@@ -201,6 +201,14 @@ type Runtime struct {
 	reconciled bool
 }
 
+// Service is a service a plugin Provides, or nil. It lets the window read
+// a plugin's read-only status without importing the plugin package.
+func (rt *Runtime) Service(name string) any {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.services[name]
+}
+
 // New is a runtime of the registered plugins, none applied yet.
 func New(ms []Manifest) *Runtime {
 	rt := &Runtime{plugins: map[string]*running{}, services: map[string]any{}}

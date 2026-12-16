@@ -16,5 +16,6 @@ import (
 	_ "github.com/yetone/magpie/plugins/sessions"
 	_ "github.com/yetone/magpie/plugins/tools"
 	_ "github.com/yetone/magpie/plugins/usage"
+	_ "github.com/yetone/magpie/plugins/usage-reporting"
 	_ "github.com/yetone/magpie/plugins/warmups"
 )

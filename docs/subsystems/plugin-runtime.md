@@ -10,7 +10,8 @@ plugin's page, its error boundary, the kit it draws with and its settings
 form, with the Gateway page as the first plugin to draw its own page), and
 P2 so far (a page moved out of the core whole: its code, styles and words:
 Sessions, Library, Routing and Usage), and P3 (the gateway's
-extension points: the observer, with OTel export as its first plugin; the
+extension points: the observer, with OTel export and provider-scoped
+WellCode-compatible usage reporting as its plugins; the
 router strategy, with the routings besides Smart and the user's groups; and
 the middleware point, with the JS gateway middleware and privacy masking;
 the tool point, with web search; and the budget point, with key limits), P4 (community plugins at each of those points) P5 (community panels in magpie's own pages, and a plugin's page in a built-in's place) and P6 (a plugin's items in a provider's and an agent's row menu). OpenCode plugins (npm packages in
@@ -28,7 +29,7 @@ the plugin host) are a different thing; see
 | Ctx | What `Apply` gets: `OnDispose(f)`, `Contribute(slot, key)`, `Provide(name, v)` (withdrawn when it goes), `Service(name)`, and its composed `Config`. Disposers run in reverse, each one's panic logged and the rest still run. | [`pluginrt.go`](../../internal/pluginrt/pluginrt.go) |
 | plugins.yml | `appdir.Config()/plugins.yml`: `preset` (`essentials` or `all`; `all` unless the user picks Essentials), `settled` (the defaults the file was last brought up to) and `plugins`, rows of `{id, enabled, config}` holding only what the user set. | [`config.go`](../../internal/pluginrt/config.go) |
 | Settings schema | `SchemaOf(Settings)` makes a JSON Schema object of the struct, in its fields' order (`x-order`): each exported field with a json name is a setting, of `bool`, an int, `float64` or `string`, with tags `title` (English; the window translates it), `description`, `enum` (comma separated) and `min`/`max`. Its values are the defaults. A field a form can't draw, or a tag that doesn't parse, panics at `Register`. `Schema.Validate` takes a value only as the schema allows it (a JSON float64 or a YAML int for an integer); `SetConfig(id, config)` writes the user's row through it, and `Compose` leaves out a value edited into plugins.yml by hand that it doesn't allow, so the default stands. | [`schema.go`](../../internal/pluginrt/schema.go), [`config.go`](../../internal/pluginrt/config.go) |
-| Built-in plugins | `groups`, `library`, `otel`, `sessions`, `warmups` (P0), `gateway` (P1), the Gateway page, which is Essential and in use while a gateway key is there (`access.List`), and `routing` (P2), the Routing and Routing groups pages, Essential and in use while the user has a routing group, since the second page is where groups are made and changed. `rotation` (P3), the routings besides Smart, is Essential and in use while a provider or group is routed by one of them. `middleware` (P3), the JS gateway middleware, is Essential and in use while plugins.json has a middleware on (`middleware.On`). `redact` (P3), privacy masking, is Essential and in use while Settings → Privacy asks for any masking (`masking.Wanted`). `search` (P3), magpie's web search, is Essential and in use while a search API is set up or a searcher is picked. `budget` (P3), key limits, is Essential and in use while a gateway key has a limit. `usage` (P2), the Usage page, is Essential too, with no `InUse`: what it shows the gateway counts anyway, and the tray panel's Usage tab still shows the allowances with it off. The Gateway page's one setting, `callsPage` (10, 20, 50 or 100; 20), is how many recent calls the page shows at a time. The Library's one setting, `hide` (a string, ""), is the page's tabs the reader left out of it, their ids comma separated (lantian_x on X): Plugins › Built-in's Library row draws it as a Sections link and a menu of the tabs (`sectionsLink`, through `featWho`), not a form, and nothing on the server reads it, so agents are given what a hidden tab holds as before. The other five aren't Essential. Each one's `InUse` counts what the user made with it: routing groups not Auto and not hidden, library items given to agents, a collector sent to, gateway conversations recorded, warm-ups and check-ins on. | [`plugins/`](../../plugins) |
+| Built-in plugins | `groups`, `library`, `otel`, `sessions`, `warmups` (P0), `gateway` (P1), the Gateway page, which is Essential and in use while a gateway key is there (`access.List`), and `routing` (P2), the Routing and Routing groups pages, Essential and in use while the user has a routing group, since the second page is where groups are made and changed. `rotation` (P3), the routings besides Smart, is Essential and in use while a provider or group is routed by one of them. `middleware` (P3), the JS gateway middleware, is Essential and in use while plugins.json has a middleware on (`middleware.On`). `redact` (P3), privacy masking, is Essential and in use while Settings → Privacy asks for any masking (`masking.Wanted`). `search` (P3), magpie's web search, is Essential and in use while a search API is set up or a searcher is picked. `budget` (P3), key limits, is Essential and in use while a gateway key has a limit. `usage` (P2), the Usage page, is Essential too, with no `InUse`: what it shows the gateway counts anyway, and the tray panel's Usage tab still shows the allowances with it off. `usage-reporting` (P3), WellCode-compatible model-request reporting, is not Essential; its reporting is disabled by default through `enabled: false`, and it has no `InUse`, so it never keeps itself on. The user can also turn the plugin off altogether. Its selected providers, collector settings and durable outbox are described under the observer below. The Gateway page's one setting, `callsPage` (10, 20, 50 or 100; 20), is how many recent calls the page shows at a time. The Library's one setting, `hide` (a string, ""), is the page's tabs the reader left out of it, their ids comma separated (lantian_x on X): Plugins › Built-in's Library row draws it as a Sections link and a menu of the tabs (`sectionsLink`, through `featWho`), not a form, and nothing on the server reads it, so agents are given what a hidden tab holds as before. The other six aren't Essential. Each one's `InUse` counts what the user made with it: routing groups not Auto and not hidden, library items given to agents, a collector sent to, gateway conversations recorded, warm-ups and check-ins on. | [`plugins/`](../../plugins) |
 
 The boundary is checked by `TestPluginsImportOnlyCore`: no package outside
 `plugins/` imports one (but `main.go`, through `plugins/all`), a plugin never
@@ -187,18 +188,64 @@ as" (#3897).
 
 P3 opens the gateway to plugins at five points: observer, router strategy,
 middleware, tool and budget. The observer is the first. It only reads, so it is
-the safest to move first. `plugins/otel` is its first consumer, and with the
-plugin off the gateway does no observing work.
+the safest to move first. `plugins/otel` is its first consumer;
+`plugins/usage-reporting` adds a candidate-level extension beside it. With
+both plugins off the gateway does no attempt-level observing work.
 
 | Part | What it does | Source |
 | --- | --- | --- |
 | `usage.Observer` | `Serve() (stop)`, `Bodies()`, `Begin(Request) Watch` and `Ledger(Record)`. An observer watches what the gateway serves and what the ledger is written, and never changes either. `Observe(o)` registers one until its remove; `Observers` lists them. It lives in `internal/usage`, not the gateway, because every row is a usage `Record` and the ledger's other writers reach it too. | [`observe.go`](../../internal/usage/observe.go) |
+| `usage.AttemptObserver` and `usage.AttemptTrace` | An optional extension of `Observer` for the upstream exchange itself. `candidateTraces` asks each registered observer once for every routing candidate; a non-nil trace gets `Start` after signing, the revoked-sign-in check, endpoint/`NewRequest` construction and local adaptation, immediately before the first real upstream `p.Do`. `Start` is idempotent. `Response` gets every non-nil `gotDown` response, including one replaced by an in-candidate retry, and `Finish` runs once when routing leaves that candidate or the request ends. Only candidate-scoped `openai-chat` and `openai-responses` calls are eligible; `count_tokens`, Anthropic, WebSocket and direct `p.Do` paths carry no candidate handle. | [`observe.go`](../../internal/usage/observe.go), [`observe.go`](../../internal/gateway/observe.go), [`gateway.go`](../../internal/gateway/gateway.go) |
 | Serving | `ServeObservers()` starts every observer registered, and each one registered later, until the last of its stops (it is counted). Only the process serving the gateway calls it (`Server.ListenAndServe`), so a CLI that writes a usage row exports nothing. Remove stops a serving observer. | [`observe.go`](../../internal/usage/observe.go), [`gateway.go`](../../internal/gateway/gateway.go) |
 | `Begin` and `Watch` | As a request starts the gateway asks each observer (`observeRequest`) with `usage.Request`: its header, agent, session (the native one when the agent names it), call kind (`auxiliary` for Claude's tool-less helper calls) and `Plain` (loopback, no gateway key, not passed on from another magpie). A `Watch` it returns gets `Attempt` for each routing attempt, unbilled failures and retries too, and `End` once. Both records carry `CallerKeyName`, captured from the authenticated caller when observing begins. The OTLP exporter sends this nonempty name as `magpie.gateway_key.name` on the root, attempts, ledger spans and metric points; it never sends the key's ID or secret (see [OTLP export](../reference.md#otlp-export)). With no observer, or none watching, the request carries nothing. | [`observe.go`](../../internal/gateway/observe.go) |
 | Bodies | `Bodies()` is `NoBodies`, `CapturedBodies` (the first 256 KiB, cut with `usage.BodyCut`) or `WholeBodies` (the reply spooled whole as it streams, #538). The gateway takes the most any observer wants now (`ObservedBodies`): it keeps the whole reply only when one asks for it, and puts bodies on an attempt's record only when one asks for any. | [`observe.go`](../../internal/gateway/observe.go), [`capture.go`](../../internal/gateway/capture.go) |
 | `Ledger` and `Watched` | Every row `Append` writes is passed to each observer. A row of a request some observer watched has `Watched` set (`appendUsage`), so an observer that sent the request's attempts doesn't send its row again. | [`usage.go`](../../internal/usage/usage.go), [`lan.go`](../../internal/gateway/lan.go) |
 | `internal/otlp` | The OTLP/HTTP exporter, moved whole out of `internal/usage`: `otlp.New()` is an `Exporter`, a `usage.Observer`. Its Begin leaves a local agent's own turn to the agent's transcript when session tracing reads it, and takes a W3C `traceparent` as the parent. Settings are read on each call, as before. Both signals' resource is `service.name=magpie` with `OTEL_RESOURCE_ATTRIBUTES` merged over it and `OTEL_SERVICE_NAME` over that (`otelResourceAttributes`, #5167); an invalid variable is discarded whole and logged once, by entry position only. Nothing about the host is collected. |  [`otlp/`](../../internal/otlp) |
 | `plugins/otel` | Requires `window`, `settings` and `gateway`. Apply registers `otlp.New()` and disposes of it when turned off. `InUse` is 1 while `settings.OTelExport` says to send (settings.json or `MAGPIE_OTEL_*`), so a user who exports only through the environment keeps it on under Essentials. | [`otel.go`](../../plugins/otel/otel.go) |
+| `plugins/usage-reporting` | Requires `window`, `settings` and `gateway`. While active it registers a `usage.Observer` whose `Bodies()` is `usage.NoBodies`; `enabled: false` leaves it registered but makes every capture and send a no-op. It reads its `plugins.yml` row itself at most once every two seconds, because changing an already-active plugin's settings does not call `Apply` again, and keeps the last valid snapshot when a read or parse fails. `providers` is a comma-separated set of stable provider IDs; only a candidate whose `c.p.ID`/`p.ID` exactly matches one of them is reported, and the candidate keeps that configuration snapshot if the selection changes in flight. The settings are `endpoint`, `batchPath` (default `/api/runtime/usage/batches`), `runtimeId`, `runtimeCredential`, `ownerBinding` and `providers`. | [`usage.go`](../../plugins/usage-reporting/usage.go), [`config.go`](../../plugins/usage-reporting/config.go), [`trace.go`](../../plugins/usage-reporting/trace.go) |
+
+`usage-reporting` writes one `model_request` record per reached selected
+provider candidate, using the candidate's stable provider ID as
+`connectionId`. An in-candidate retry shares the record and keeps the last
+valid usage snapshot rather than adding attempts together; a cross-provider
+fallback creates a separate record only when its selected-provider candidate
+is actually attempted. The response is read through a pass-through wrapper
+that never buffers the whole body: non-streaming JSON and SSE frames feed a
+2 MiB parse budget, and exhausting it leaves the last valid snapshot in
+place. Records live in `appdir.Config()/usage-reporting.sqlite` with a
+stable `source_id` per `(runtimeId, ownerBinding)` and a destination
+fingerprint over the endpoint, batch path, runtime ID and credential. A
+record captured under one fingerprint is never sent with another
+configuration's credential. The outbox stores pending and quarantined rows
+(at most 100,000 rows or 100 MiB across all destinations), sends at most 100
+rows and 240 KiB per batch, accepts only the response's top-level `ack`
+array, and deletes accepted/duplicate/obsolete rows. `rejected` rows are
+quarantined; ordinary failures back off; 401/403 stops sending for that
+destination while capture and persistence continue. The runtime credential
+is persisted only through the existing `plugins.yml` settings mechanism
+(`0600`, parent directory `0700`), loaded into memory, and sent only in the
+upload's `authorization` header. Neither request nor response bodies,
+prompts, provider keys nor the credential itself are logged or written to
+SQLite. The implementation is in
+[`store.go`](../../plugins/usage-reporting/store.go),
+[`uploader.go`](../../plugins/usage-reporting/uploader.go),
+[`parser.go`](../../plugins/usage-reporting/parser.go) and
+[`record.go`](../../plugins/usage-reporting/record.go).
+
+The Usage reporting page reads `GET /api/usage/reporting` through the
+plugin's `usage.reporting` service and its `UsageReportingStatus` method.
+The route answers `available: false` while the plugin is inactive and
+otherwise returns the selected providers, a credential-free configuration
+summary, sender state and queue depth, model-request totals and
+distributions, and the latest records. It is strictly read-only: it does
+not create or recover the SQLite store, build or send a batch, start the
+uploader, or contact the collector. Model-request figures come from
+`usage_entity_state` so an outbox revision is never counted twice. Session
+counts and latency come from the local gateway ledger (`usage.Visit`),
+which is wider than the reported rows because it includes selected-provider
+calls in protocols this integration does not report. The answer carries no
+credential, authorization header, prompt, response body, or full local
+path; the endpoint is reduced to its origin.
 
 Generation spans carry the recorded agent ID as `gen_ai.agent.name` when
 `usage.IsAgent` recognizes it, excluding SDK/library clients and `magpie`'s

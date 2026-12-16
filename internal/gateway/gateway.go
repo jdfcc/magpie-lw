@@ -3532,6 +3532,25 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	var clientResponseID string // only a reply released to the client owns this ID
 	call := Call{Time: start, From: from, Model: unprefixed(modelOf(body)), Agent: who.agent, Via: who.via, Kind: requestCallKind(r.Header, metadata),
 		wire: archiving(r, capture, start, nil), headers: headerLogOf(r.Context())}
+	// conversation and user-turn identity for optional attempt observers.
+	// The parse is skipped unless one is registered.
+	attemptStart := usage.AttemptStart{}
+	if attemptsObserved() {
+		attemptStart = observedAttemptStart(who.agent, agent, from, r.Header, plain)
+	}
+	// the routing candidate whose upstream request is in flight, if an
+	// attempt observer watches it. It is finished when routing moves off
+	// that candidate after it was attempted, or when serve ends.
+	var activeAttempt *candidateAttempt
+	// every candidate handle this request created. The final defer ends
+	// each one, so a candidate moved aside before it was attempted (and
+	// perhaps never reached) still releases its observer state.
+	var candidateAttempts []*candidateAttempt
+	defer func() {
+		for _, a := range candidateAttempts {
+			a.finish(call.Status, call.Error, call.Usage.ErrType)
+		}
+	}()
 	// an agent compacting its conversation is recorded as the compaction
 	// it is, as Codex's are by their header: Claude Code's compaction is a
 	// call its transcript never records (skipTranscript), so this row is
@@ -4982,6 +5001,38 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			convoLeave = nil
 		}
 		c := cands[i]
+		if c.attempt == nil {
+			start := attemptStart
+			start.ProviderID = c.p.ID
+			start.Model = c.model
+			start.Path = r.URL.Path
+			c.attempt = beginCandidateAttempt(start)
+			cands[i] = c
+			candidateAttempts = append(candidateAttempts, c.attempt)
+		}
+		if activeAttempt != c.attempt {
+			// routing has moved off the candidate it was on: remember its
+			// outcome, but end it now only if it isn't queued for another
+			// attempt. A candidate may be moved behind the others and
+			// tried again; its trace stays open so that retry remains part
+			// of the same record. A candidate moved aside before it was
+			// attempted may be put back too, so it is also left for the
+			// final defer or its eventual attempt.
+			if activeAttempt.wasAttempted() {
+				activeAttempt.settle(call.Status, call.Error, call.Usage.ErrType)
+				againLater := false
+				for _, queued := range cands[i:] {
+					if queued.attempt == activeAttempt {
+						againLater = true
+						break
+					}
+				}
+				if !againLater {
+					activeAttempt.finish(call.Status, call.Error, call.Usage.ErrType)
+				}
+			}
+			activeAttempt = c.attempt
+		}
 		if q, ok := provider.Readdressed(c.p); ok {
 			// a Remote magpie saved at another address since the
 			// request read it is asked there, a retry of it too
@@ -6037,7 +6088,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 					defer release()
 					defer hw.watch()()
 					defer notePhase(ctx, "upstream")()
-					call.Status, call.Error = s.attempt(hw, r.WithContext(ctx), from, c.p, c.model, attemptBody, &call)
+					c.attempt.markAttempted()
+					call.Status, call.Error = s.attempt(hw, r.WithContext(withCandidateTraces(ctx, c.attempt)), from, c.p, c.model, attemptBody, &call)
 				}()
 			}
 			stop()
@@ -8425,6 +8477,7 @@ func (s *Server) forward(ctx context.Context, p provider.Provider, to provider.P
 
 // forwardOnce is one request to the provider, as forward makes it.
 func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provider.Protocol, path string, body []byte, in http.Header) (*http.Response, error) {
+	protocol := observedProtocol(to)
 	reqCtx := ctx
 	ctx = s.metered(p.Via(ctx), p, "")
 	body = deepseekToolPatterns(p, to, body)
@@ -8889,12 +8942,16 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 			n = int(r.ContentLength)
 		}
 		sentUp(ctx, n, len(body))
+		startAttempt(ctx, p.ID, protocol, path)
 		res, err := p.Do(s.client, r)
-		return gotDown(ctx, res), err
+		res = gotDown(ctx, res)
+		return downAttempt(ctx, p.ID, res, protocol, path), err
 	}
+	startAttempt(ctx, p.ID, protocol, path)
 	res, err := p.Do(s.client, saidBody(p, req, body))
 	// what comes back is counted as it is read, as what went is (#4456)
 	res = gotDown(ctx, res)
+	res = downAttempt(ctx, p.ID, res, protocol, path)
 	if dict != nil {
 		// a body the other magpie couldn't decode goes again whole
 		res, err = dict.after(req, res, err, again)
