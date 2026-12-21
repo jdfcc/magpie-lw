@@ -317,10 +317,30 @@ function Get-ReleaseBinary {
 
     $path = Join-Path $DownloadDir $AssetName
     Write-Log "downloading $AssetName for $version"
+    $curl = Get-Command curl.exe -ErrorAction SilentlyContinue
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         try {
             Remove-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
-            Invoke-WebRequest -UseBasicParsing -Uri ([string]$asset.url) -OutFile $path -TimeoutSec $DownloadTimeoutSeconds
+            $downloaded = $false
+            if ($curl) {
+                $curlArgs = @(
+                    '--fail', '--location', '--silent', '--show-error',
+                    '--retry', '2', '--retry-delay', '2',
+                    '--connect-timeout', '30',
+                    '--max-time', [string]$DownloadTimeoutSeconds,
+                    '--output', $path,
+                    [string]$asset.url
+                )
+                $curlOutput = (& $curl.Source @curlArgs 2>&1 | Out-String)
+                if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $path)) {
+                    $downloaded = $true
+                } else {
+                    Write-Log "curl download attempt $attempt failed (exit $LASTEXITCODE): $($curlOutput.Trim())"
+                }
+            }
+            if (-not $downloaded) {
+                Invoke-WebRequest -UseBasicParsing -Uri ([string]$asset.url) -OutFile $path -TimeoutSec $DownloadTimeoutSeconds
+            }
             break
         } catch {
             if ($attempt -eq 3) {
@@ -340,6 +360,7 @@ function Get-ReleaseBinary {
     if ($hash -ne $want) {
         throw "$AssetName SHA-256 is $hash, expected $want"
     }
+    Unblock-File -LiteralPath $path -ErrorAction SilentlyContinue
 
     if (-not $SkipAttestation) {
         $gh = Get-Command gh.exe -ErrorAction SilentlyContinue
@@ -371,7 +392,6 @@ function Get-ReleaseBinary {
         throw "$AssetName reports version $actualVersion, but the feed says $version"
     }
     Assert-ReleasedVersion -Version $actualVersion -Path $path
-    Unblock-File -LiteralPath $path -ErrorAction SilentlyContinue
     return [pscustomobject]@{
         Path    = $path
         Version = $actualVersion
