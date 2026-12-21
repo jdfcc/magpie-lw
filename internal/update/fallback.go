@@ -36,15 +36,17 @@ import (
 // pick names a version and nothing else; what is installed is held to the
 // signature as any other release is.
 
-// releaseRepo is where releases are published.
-const releaseRepo = "yetone/magpie-releases"
+// releaseRepo is where releases are published. A fork build overrides it at
+// link time (-X).
+var releaseRepo = "yetone/magpie-releases"
 
 // feedWait is how long the feed has to answer when GitHub stands behind
 // it: a network that drops usemagpie.ai's packets would otherwise hold
 // the check for the client's ten minutes. A var for tests.
 var feedWait = 20 * time.Second
 
-// siteFeed is the default feed; a var for tests.
+// siteFeed is the default feed; a var for tests and fork builds, which set
+// it with -X.
 var siteFeed = Site + "/api/latest"
 
 // maxSmall bounds SHA256SUMS and its signature.

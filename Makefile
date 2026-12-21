@@ -10,7 +10,17 @@ endif
 # A tag may hold $, ( or `, which the shell lines below would run: the
 # version keeps only what a version is spelled with.
 VERSION ?= $(or $(shell git describe --tags --always --dirty 2>/dev/null | tr -cd 'A-Za-z0-9._+-'),dev)
-LDFLAGS  = -s -w -X main.version=$(VERSION)
+# A fork build points self-update at its own feed, release repository,
+# signing key and build-attestation workflow. The official build leaves
+# every one of them unset and keeps the defaults in internal/update.
+UPDATE_LDFLAGS = \
+	$(if $(strip $(UPDATE_FEED)),-X github.com/yetone/magpie/internal/update.siteFeed=$(UPDATE_FEED)) \
+	$(if $(strip $(UPDATE_NOTES_FEED)),-X github.com/yetone/magpie/internal/update.notesFeed=$(UPDATE_NOTES_FEED)) \
+	$(if $(strip $(UPDATE_RELEASE_REPO)),-X github.com/yetone/magpie/internal/update.releaseRepo=$(UPDATE_RELEASE_REPO)) \
+	$(if $(strip $(UPDATE_SIGNING_PUBLIC_KEY)),-X github.com/yetone/magpie/internal/update.signingKey=$(UPDATE_SIGNING_PUBLIC_KEY)) \
+	$(if $(strip $(UPDATE_ATTEST_REPO)),-X github.com/yetone/magpie/internal/update.attestRepo=$(UPDATE_ATTEST_REPO)) \
+	$(if $(strip $(UPDATE_ATTEST_WORKFLOW)),-X github.com/yetone/magpie/internal/update.attestWorkflow=$(UPDATE_ATTEST_WORKFLOW))
+LDFLAGS  = -s -w -X main.version=$(VERSION) $(UPDATE_LDFLAGS)
 TAGS     = production
 # Tags every build of the binary takes. grpcnotrace: sigstore's Rekor v2
 # client links gRPC, whose request tracing (golang.org/x/net/trace) renders
@@ -165,11 +175,13 @@ release-cli: assets-pack conpty-pair
 # commit in them every release wrote a new one though the launcher was the
 # same (TestLauncherSameAtEveryCommit).
 WINVER = $(shell echo $(VERSION) | sed -E 's/^v//; s/[^0-9.].*//')
+WINDOWS_ARCHES ?= amd64 arm64
+WINDOWS_RES_ARCH ?= amd64,arm64
 release-windows: assets-pack conpty-pair
 	@mkdir -p dist
-	@go run github.com/tc-hib/go-winres@v0.3.3 make --in build/windows/winres.json --arch amd64,arm64 --out rsrc \
+	@go run github.com/tc-hib/go-winres@v0.3.3 make --in build/windows/winres.json --arch $(WINDOWS_RES_ARCH) --out rsrc \
 		--file-version "$(or $(WINVER),0.0.0)" --product-version "$(or $(WINVER),0.0.0)"
-	@$(LEANDEPS) for arch in amd64 arm64; do \
+	@$(LEANDEPS) for arch in $(WINDOWS_ARCHES); do \
 		echo "  windows/$$arch (app)"; \
 		CGO_ENABLED=0 GOOS=windows GOARCH=$$arch go build -trimpath -buildvcs=false -ldflags="-s -w" -o internal/update/launcher-$$arch.com ./internal/update/launcher || exit 1; \
 		CGO_ENABLED=0 GOOS=windows GOARCH=$$arch go build $$M -tags production,comlauncher,packedassets,conptypair,$(LEAN) -trimpath -ldflags="$(LDFLAGS) -H windowsgui" -o dist/magpie-windows-$$arch.exe . || exit 1; \

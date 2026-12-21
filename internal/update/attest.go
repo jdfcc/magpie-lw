@@ -88,8 +88,12 @@ import (
 // (yetone/magpie-releases 9213fbd).
 const firstAttested = "0.1.3891"
 
-// attestRepo is where the attestations are stored and what they must name.
-const attestRepo = "yetone/magpie-releases"
+// attestRepo and attestWorkflow are where the attestations are stored and
+// what they must name. Fork builds override both at link time (-X).
+var (
+	attestRepo     = "yetone/magpie-releases"
+	attestWorkflow = "release.yml"
+)
 
 //go:embed attest_root.json
 var attestRootJSON []byte
@@ -105,12 +109,19 @@ var attestSite = Site
 // (site/files.js BUNDLES).
 const siteBundles = "attestations.jsonl"
 
-// attestID is the identity a bundle must show; a var for tests.
-var attestID = struct{ SAN, Issuer, Repo string }{
-	SAN:    `^https://github\.com/` + regexp.QuoteMeta(attestRepo) + `/\.github/workflows/release\.yml@refs/(heads/main|tags/v[0-9A-Za-z.+-]+)$`,
-	Issuer: "https://token.actions.githubusercontent.com",
-	Repo:   "https://github.com/" + attestRepo,
+type attestIdentity struct{ SAN, Issuer, Repo string }
+
+// buildAttestID is the identity a bundle from repo's workflow must show.
+func buildAttestID(repo, workflow string) attestIdentity {
+	return attestIdentity{
+		SAN:    `^https://github\.com/` + regexp.QuoteMeta(repo) + `/\.github/workflows/` + regexp.QuoteMeta(workflow) + `@refs/(heads/main|tags/v[0-9A-Za-z.+-]+)$`,
+		Issuer: "https://token.actions.githubusercontent.com",
+		Repo:   "https://github.com/" + repo,
+	}
 }
+
+// attestID is the identity a bundle must show; a var for tests.
+var attestID = buildAttestID(attestRepo, attestWorkflow)
 
 // errUnattested is a refusal: the attestation is there and wrong, or GitHub
 // says there is none.

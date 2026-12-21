@@ -1,6 +1,9 @@
 // Package update keeps magpie current. Builds are published as GitHub
 // releases of yetone/magpie-releases; usemagpie.ai/api/latest describes the
 // newest one: its version, notes, and every file with its SHA-256.
+// A fork build points the feed, release repository, signing key and
+// attestation identity elsewhere at link time (see the vars in fallback.go,
+// notes.go, signed.go and attest.go).
 //
 // The macOS app replaces its own bundle: the new zip is downloaded, checked
 // against its hash, unpacked, and accepted only if it is signed by the same

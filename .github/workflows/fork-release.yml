@@ -1,0 +1,278 @@
+name: Fork release
+
+# Mirrors the newest published official release into this fork. The
+# published fork release tag is the version record: once
+# vX.Y.Z-jdfcc.1 exists here, that official version is never built again.
+# A failed build leaves no published release, so the next run retries it.
+# See docs/fork-releases.md for the trust chain and bootstrap.
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Published official version to mirror (without v; blank uses the latest)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+concurrency:
+  group: fork-upstream-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: ${{ vars.FORK_UPSTREAM_REPO || 'yetone/magpie' }}
+  OFFICIAL_FEED: ${{ vars.FORK_OFFICIAL_FEED || 'https://usemagpie.ai/api/latest' }}
+  OFFICIAL_NOTES: ${{ vars.FORK_OFFICIAL_NOTES || 'https://usemagpie.ai/api/notes' }}
+  RELEASE_SUFFIX: ${{ vars.FORK_RELEASE_SUFFIX || 'jdfcc.1' }}
+
+jobs:
+  sync-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out the fork's default branch
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Resolve the official release
+        id: target
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          WORKFLOW_REF: ${{ github.ref }}
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$WORKFLOW_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::run this workflow from $DEFAULT_BRANCH so its attestation names that ref"
+            exit 1
+          fi
+          if [ -n "$INPUT_VERSION" ]; then
+            official="${INPUT_VERSION#v}"
+          else
+            curl -fsSL --retry 3 "$OFFICIAL_FEED" > "$RUNNER_TEMP/official-latest.json"
+            official=$(jq -r '.version // empty' "$RUNNER_TEMP/official-latest.json")
+          fi
+          [[ "$official" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::official version is not X.Y.Z: $official"
+            exit 1
+          }
+          [[ "$RELEASE_SUFFIX" =~ ^[0-9A-Za-z][0-9A-Za-z.-]*$ ]] || {
+            echo "::error::invalid RELEASE_SUFFIX: $RELEASE_SUFFIX"
+            exit 1
+          }
+          # The official release, not merely its tag, must already be published.
+          curl -fsSL --retry 3 "${OFFICIAL_NOTES}?upto=${official}&limit=1" > "$RUNNER_TEMP/official-notes.json"
+          jq -e --arg v "$official" '.releases[]? | select(.version == $v)' "$RUNNER_TEMP/official-notes.json" >/dev/null || {
+            echo "::error::official version $official is not published"
+            exit 1
+          }
+          version="${official}-${RELEASE_SUFFIX}"
+          tag="v${version}"
+          draft=$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || echo missing)
+          if [ "$draft" = "false" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "$tag is already published; nothing to build"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+          {
+            echo "official=$official"
+            echo "version=$version"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Merge the upstream release into the fork
+        if: steps.target.outputs.exists != 'true'
+        env:
+          OFFICIAL: ${{ steps.target.outputs.official }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          git checkout -B "$DEFAULT_BRANCH" "origin/$DEFAULT_BRANCH"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          upstream_ref="refs/tags/upstream-v${OFFICIAL}"
+          git fetch --no-tags upstream "+refs/tags/v${OFFICIAL}:${upstream_ref}"
+          if git merge-base --is-ancestor "$upstream_ref" HEAD; then
+            echo "upstream v${OFFICIAL} is already in $DEFAULT_BRANCH"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if ! git merge --no-ff --no-edit -m "merge upstream v${OFFICIAL}" "$upstream_ref"; then
+            git merge --abort || true
+            echo "::error::upstream v${OFFICIAL} conflicts with the fork; resolve it locally before the next run"
+            exit 1
+          fi
+
+      - name: Build the fork release
+        if: steps.target.outputs.exists != 'true'
+        env:
+          VERSION: ${{ steps.target.outputs.version }}
+          UPDATE_FEED: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download/latest.json
+          UPDATE_NOTES_FEED: ${{ github.server_url }}/${{ github.repository }}/releases/latest/download/notes.json
+          UPDATE_RELEASE_REPO: ${{ github.repository }}
+          UPDATE_SIGNING_PUBLIC_KEY: ${{ vars.FORK_UPDATE_SIGNING_PUBLIC_KEY }}
+          UPDATE_ATTEST_REPO: ${{ github.repository }}
+          UPDATE_ATTEST_WORKFLOW: fork-release.yml
+        run: |
+          set -euo pipefail
+          if [ -z "$UPDATE_SIGNING_PUBLIC_KEY" ]; then
+            echo "::error::set the repository variable FORK_UPDATE_SIGNING_PUBLIC_KEY first"
+            exit 1
+          fi
+          make release-windows release-cli \
+            WINDOWS_ARCHES=amd64 \
+            WINDOWS_RES_ARCH=amd64 \
+            TARGETS=windows/amd64 \
+            VERSION="$VERSION"
+
+      - name: Checksum and sign
+        if: steps.target.outputs.exists != 'true'
+        env:
+          VERSION: ${{ steps.target.outputs.version }}
+          UPDATE_SIGNING_KEY: ${{ secrets.FORK_UPDATE_SIGNING_KEY }}
+          EXPECTED_PUBLIC: ${{ vars.FORK_UPDATE_SIGNING_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$UPDATE_SIGNING_KEY" ]; then
+            echo "::error::set the repository secret FORK_UPDATE_SIGNING_KEY first"
+            exit 1
+          fi
+          if [ -z "$EXPECTED_PUBLIC" ]; then
+            echo "::error::set the repository variable FORK_UPDATE_SIGNING_PUBLIC_KEY first"
+            exit 1
+          fi
+          cd dist
+          sha256sum magpie-*.exe | LC_ALL=C sort -k2 > SHA256SUMS
+          key="$RUNNER_TEMP/fork-update-key.pem"
+          sig="$RUNNER_TEMP/fork-update-sig.bin"
+          msg="$RUNNER_TEMP/fork-update-msg"
+          pub="$RUNNER_TEMP/fork-update-pub.pem"
+          trap 'rm -f "$key" "$sig" "$msg" "$pub"' EXIT
+          umask 077
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$key"
+          got=$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | base64 -w0)
+          if [ "$got" != "$EXPECTED_PUBLIC" ]; then
+            echo "::error::FORK_UPDATE_SIGNING_KEY does not match FORK_UPDATE_SIGNING_PUBLIC_KEY"
+            exit 1
+          fi
+          { printf 'magpie release %s\n' "$VERSION"; cat SHA256SUMS; } > "$msg"
+          openssl pkeyutl -sign -inkey "$key" -rawin -in "$msg" -out "$sig"
+          openssl pkey -in "$key" -pubout -out "$pub"
+          openssl pkeyutl -verify -pubin -inkey "$pub" -rawin -in "$msg" -sigfile "$sig" >/dev/null
+          base64 -w0 < "$sig" > SHA256SUMS.sig
+          echo >> SHA256SUMS.sig
+
+      - name: Attest the Windows binaries
+        if: steps.target.outputs.exists != 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/magpie-windows-amd64.exe
+            dist/magpie-cli-windows-amd64.exe
+
+      - name: Prepare release notes
+        if: steps.target.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OFFICIAL: ${{ steps.target.outputs.official }}
+          VERSION: ${{ steps.target.outputs.version }}
+        run: |
+          set -euo pipefail
+          upstream="$RUNNER_TEMP/fork-upstream-notes.md"
+          notes="$RUNNER_TEMP/fork-notes.md"
+          jq -r --arg v "$OFFICIAL" '[.releases[]? | select(.version == $v)][0].notes // empty' \
+            "$RUNNER_TEMP/official-notes.json" > "$upstream"
+          if [ ! -s "$upstream" ]; then
+            echo "::error::official notes for $OFFICIAL are empty"
+            exit 1
+          fi
+          {
+            printf 'Fork build of upstream magpie v%s.\n\n' "$OFFICIAL"
+            printf 'Fork version: `%s`\n\n' "$VERSION"
+            printf 'Built from the merge of upstream `v%s` into `%s`.\n\n---\n\n' "$OFFICIAL" "$GITHUB_REPOSITORY"
+            cat "$upstream"
+          } > "$notes"
+          gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$RUNNER_TEMP/fork-releases.json"
+
+      - name: Generate the update feed
+        if: steps.target.outputs.exists != 'true'
+        env:
+          VERSION: ${{ steps.target.outputs.version }}
+          TAG: ${{ steps.target.outputs.tag }}
+        run: |
+          set -euo pipefail
+          go run ./build/forkfeed \
+            -dist dist \
+            -version "$VERSION" \
+            -tag "$TAG" \
+            -repo "$GITHUB_REPOSITORY" \
+            -web "$GITHUB_SERVER_URL" \
+            -notes-file "$RUNNER_TEMP/fork-notes.md" \
+            -releases-json "$RUNNER_TEMP/fork-releases.json" \
+            -out dist/latest.json \
+            -notes-out dist/notes.json
+
+      - name: Publish the fork release
+        if: steps.target.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.target.outputs.tag }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          git push origin "HEAD:${DEFAULT_BRANCH}"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            draft=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)
+            if [ "$draft" = "false" ]; then
+              echo "$TAG is already published; nothing to do"
+              exit 0
+            fi
+            gh release delete "$TAG" -R "$GITHUB_REPOSITORY" --yes --cleanup-tag
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            git push origin ":refs/tags/${TAG}"
+          fi
+          gh release create "$TAG" dist/* \
+            -R "$GITHUB_REPOSITORY" \
+            --target "$(git rev-parse HEAD)" \
+            --title "magpie ${TAG}" \
+            --notes-file "$RUNNER_TEMP/fork-notes.md" \
+            --draft
+          latest=true
+          current=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name 2>/dev/null || true)
+          if [ -n "$current" ] && [ "$(printf '%s\n%s\n' "$current" "$TAG" | sort -V | tail -1)" != "$TAG" ]; then
+            latest=false
+          fi
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --latest="$latest"
+          names=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          for name in \
+            magpie-windows-amd64.exe \
+            magpie-cli-windows-amd64.exe \
+            SHA256SUMS \
+            SHA256SUMS.sig \
+            latest.json \
+            notes.json
+          do
+            grep -qx "$name" <<<"$names" || {
+              echo "::error::$TAG is missing $name"
+              exit 1
+            }
+          done
+          echo "Published $TAG"
+          echo "Update feed: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/latest/download/latest.json"
