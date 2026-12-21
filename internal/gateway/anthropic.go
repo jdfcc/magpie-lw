@@ -97,8 +97,11 @@ type aRequest struct {
 	System       json.RawMessage `json:"system,omitempty"`
 	CacheControl json.RawMessage `json:"cache_control,omitempty"`
 	Messages     []struct {
-		Role    string          `json:"role"`
-		Content json.RawMessage `json:"content"`
+		Role string `json:"role"`
+		// read through and dropped within readAnthropicOpts, by readers
+		// that copy what they keep: shared with the body (viewRaw), as a
+		// copy of every message was more than the body itself again
+		Content viewRaw `json:"content"`
 	} `json:"messages"`
 	Tools []struct {
 		Type         string          `json:"type,omitempty"`
@@ -1006,8 +1009,13 @@ var anthropicModel = lazyre.New(`(?i)(?:^|[/.:-])claude-`)
 // reasoning.effort=none) is not allowed (2013)", and Volcengine Ark's
 // glm-5.3 "thinking.type `disabled` is not supported by this model"
 // (#1141). Kimi Code (China)'s K3.1 answers "…does not support disabled
-// thinking mode" (#3739).
-var alwaysThinks = lazyre.New(`(?i)always engages in thinking|thinking (?:can ?not|can't) be (?:disabled|turned off)|enable_thinking[^"]{0,60}restricted to true|始终(?:支持|开启|启用)?思考|思考[^"]{0,20}(?:不可|无法|不能)关闭|requires adaptive thinking\W+thinking\.type\W+disabled\W+\(including reasoning\.effort=none\) is not allowed|thinking\.type \x60disabled\x60 is not supported by this model|does not support disabled thinking mode`)
+// thinking mode" (#3739). MiniMax-M4 answers its own name and "requires
+// adaptive thinking" alone, on every API, for thinking disabled or effort
+// none (platform.minimax.io/docs/guides/text-generation, Limitations:
+// `model "MiniMax-M4" requires adaptive thinking`; xMopf7RF on X): read
+// only where thinking was asked off, where it can't mean the budget
+// adaptiveNeededRefusal is about.
+var alwaysThinks = lazyre.New(`(?i)always engages in thinking|thinking (?:can ?not|can't) be (?:disabled|turned off)|enable_thinking[^"]{0,60}restricted to true|始终(?:支持|开启|启用)?思考|思考[^"]{0,20}(?:不可|无法|不能)关闭|requires adaptive thinking|thinking\.type \x60disabled\x60 is not supported by this model|does not support disabled thinking mode`)
 
 // refusesThinkingOff is an Anthropic endpoint turning away a request
 // with thinking turned off (thinking.type disabled): a model that always
@@ -1044,6 +1052,35 @@ func withoutThinkingOff(body []byte) ([]byte, bool) {
 	delete(q, "thinking")
 	out, err := marshalJSON(q)
 	return out, err == nil
+}
+
+// withLeastEffort is body, its thinking off taken away for a model that
+// can't stop thinking (withoutThinkingOff) or turned on at the least
+// budget for one that must think (withThinkingEnabled), asking in
+// output_config.effort for the lowest level the model thinks at
+// (onEffort): the nearest it comes to the thinking off the request asked
+// for. Left to itself, such a model thinks at its own default, the
+// highest on GLM-5.4 and MiniMax-M4, for a title or an auto mode check
+// (xMopf7RF on X). Only where the effort is read there: a model that
+// takes it so (outputEffortAt), or a request that carries one already, as
+// Claude Code's titles and auto mode checks do, whose level beside
+// thinking off asked nothing of the thinking.
+func withLeastEffort(p provider.Provider, model string, body []byte) []byte {
+	if !outputEffortAt(p.VendorHost(), model) && !topGet(body, "output_config").Get("effort").Exists() {
+		return body
+	}
+	var v struct {
+		OutputConfig map[string]any `json:"output_config"`
+	}
+	if decodeJSON(body, &v) != nil {
+		return body
+	}
+	oc := v.OutputConfig
+	if oc == nil {
+		oc = map[string]any{}
+	}
+	oc["effort"] = onEffort(p, model)
+	return withFields(body, map[string]any{"output_config": oc})
 }
 
 // claudeVersion finds the family's version in a Claude model id however a
@@ -1304,8 +1341,11 @@ var asksBetweenTools = lazyre.New(`(?i)between_tools\W+instead of|use\W+thinking
 
 // thinkingOffRefused is a Claude refusing thinking turned off at any
 // effort, as Opus 5.5 does: ""thinking.type.disabled" is not supported for
-// this model. Use "thinking.type.adaptive"…".
-var thinkingOffRefused = lazyre.New(`(?i)thinking\.type\.disabled\W+is not supported`)
+// this model. Use "thinking.type.adaptive"…", or a relay saying no more
+// than "unsupported thinking.type" to it (#9833). refusesThinkingOff
+// reads it only for a request that turned thinking off, so the type it
+// names is disabled.
+var thinkingOffRefused = lazyre.New(`(?i)thinking\.type\.disabled\W+is not supported|\bunsupported thinking[._ ]type\b`)
 
 // withBetweenTools is body with its thinking turned off as Sonnet 5.5
 // asks it, at effort high at most; false when body doesn't turn it off.
@@ -1404,13 +1444,18 @@ func AdaptiveThinking(model string) bool { return adaptiveOnly(model) }
 // -Preview, which think at low…max (MiniMax Code's catalog: forced_on),
 // are asked the same way as MiniMax Code asks them: a budget alone gave
 // medium to max one budget under an 8192 cap, so the level was lost
-// (shin4 on plugins#316).
+// (shin4 on plugins#316). MiniMax-M4 takes it there too, at low…max, max
+// its default (platform.minimax.io/docs/guides/text-generation: the
+// Anthropic API's effort is output_config.effort), and GLM-5.4 is GLM-5.3's
+// successor on the same reasoning levels (max, high, low), so a title or
+// an auto mode check asked at the least reaches them at it, not at their
+// default max (xMopf7RF on X).
 //
 // GPT models are asked so too, on whatever Messages endpoint serves them (a
 // relay the user set up): a relay that maps Messages onto OpenAI reads the
 // level from output_config.effort, and a budget alone left every request at
 // its default, medium (zxz8009195489 on Discord, 2026-11-04).
-var effortInOutputConfig = lazyre.New(`(?i)glm-5\.[23](?:$|[-.:/\[])|minimax-m3\.1-flash(?:$|[-.:/\[])|(?:^|[^a-z0-9])gpt-\d`)
+var effortInOutputConfig = lazyre.New(`(?i)glm-5\.[2-4](?:$|[-.:/\[])|minimax-m(?:3\.1-flash|4)(?:$|[-.:/\[])|(?:^|[^a-z0-9])gpt-\d`)
 
 // deepseekHost is DeepSeek's own API, whose Anthropic endpoint
 // (api.deepseek.com/anthropic) takes the effort in output_config.
@@ -1472,7 +1517,8 @@ func AsksAdaptively(model string) bool {
 	return adaptiveOnly(model) || AdaptiveWithEffort(model) || geminiGeneration(strings.ToLower(model)) >= 3
 }
 
-// glmOutputEffort is effortInOutputConfig's Z.ai half.
+// glmOutputEffort is effortInOutputConfig's Z.ai half that takes
+// thinking adaptive: GLM-5.4 isn't, until it is tried.
 var glmOutputEffort = lazyre.New(`(?i)glm-5\.[23](?:$|[-.:/\[])`)
 
 // withOutputEffort is body asking, in output_config.effort, for the level
@@ -2199,6 +2245,32 @@ func decodeAnthropic(data string, emit func(Event)) error {
 	return decodeAnthropicDecoded(data, emit)
 }
 
+// deltaCountsPrompt is whether a message_delta, data, with usage u,
+// counts the reply's prompt, so its input, cache reads and writes stand
+// for the reply's in place of message_start's (Usage.restart), a zero
+// among them too. It does when its usage names input_tokens, at 0 too,
+// and its input, cache reads and writes come to more than 0. A
+// message_start may hold another magpie's estimate (startUsage), all of
+// it as input; a message_delta that then counts the prompt as read from
+// the cache, input 0, left the estimate standing as input beside the
+// read: a chained magpie's Chat client was told the estimate and the
+// read as its prompt, near twice the context, and compacted at half its
+// window, and the ledger booked the estimate as input (plugins#2699).
+// One naming no input_tokens (output alone, or the cache alone, as
+// Grok Build's upstream did, start_usage.go) or counting 0 in all three
+// leaves message_start's counts, the estimate too, as they were.
+func deltaCountsPrompt(data []byte, u aUsage) bool {
+	if u.InputTokens+u.CacheReadInputTokens+u.CacheCreationInputTokens == 0 {
+		return false
+	}
+	usage, found, ok := topMember(data, "usage")
+	if !found || !ok {
+		return false
+	}
+	_, named, _ := topMember(usage, "input_tokens")
+	return named
+}
+
 // decodeAnthropicDecoded is decodeAnthropic by decoding the event whole.
 func decodeAnthropicDecoded(data string, emit func(Event)) error {
 	var ev struct {
@@ -2294,7 +2366,9 @@ func decodeAnthropicDecoded(data string, emit func(Event)) error {
 		if r := ev.Delta.SafeguardResults; len(r) > 0 && string(r) != "null" {
 			review = r
 		}
-		emit(Event{Kind: KUsage, Usage: ev.Usage.usage(), SafeguardResults: review, StopDetails: stopDetails(ev.Delta.StopDetails)})
+		u := ev.Usage.usage()
+		u.restart = deltaCountsPrompt([]byte(data), ev.Usage)
+		emit(Event{Kind: KUsage, Usage: u, SafeguardResults: review, StopDetails: stopDetails(ev.Delta.StopDetails)})
 	case "error":
 		code, status, said := filterRefused(data)
 		if status == 0 {
@@ -2558,6 +2632,8 @@ type anthropicEncoder struct {
 	// req is the client's request, whose estimated prompt message_start
 	// tells when the upstream counted none by then (startUsage)
 	req *Request
+	// out is the buffer deltaOf writes each delta into, kept for the next
+	out []byte
 }
 
 // anthropicID is a reply's id as Anthropic's API gives one, msg_…: an
@@ -2678,12 +2754,45 @@ func (e *anthropicEncoder) thinking() {
 	// signed empty where it starts, as Anthropic's own stream starts one:
 	// its signature_delta, if any, comes before the block's stop, and a
 	// client that reads the field as required (Grok Build) turns a block
-	// without it away (thinking_signature.go)
-	e.openBlock(Thinking, map[string]any{"thinking": "", "signature": ""})
+	// without it away (thinking_signature.go). The block's map is made
+	// only to open one: made for every piece, it was garbage at once.
+	if e.open != Thinking {
+		e.openBlock(Thinking, map[string]any{"thinking": "", "signature": ""})
+	}
+}
+
+// openText makes the open block a text block, as openBlock does, with
+// the block's map made only when one opens.
+func (e *anthropicEncoder) openText() {
+	if e.open != Text {
+		e.openBlock(Text, map[string]any{"text": ""})
+	}
 }
 
 func (e *anthropicEncoder) delta(d map[string]any) {
 	e.w.event("content_block_delta", map[string]any{"type": "content_block_delta", "index": e.index, "delta": d})
+}
+
+// deltaOf is delta of {field: text, "type": kind}, written as json.Marshal
+// writes those maps (keys in order) into a buffer the encoder keeps: a
+// reply's every piece of text, thinking or tool arguments made two maps
+// and a Marshal of them, sorting their keys by reflection.
+func (e *anthropicEncoder) deltaOf(field, kind, text string) {
+	const head = "event: content_block_delta\ndata: {\"delta\":{\""
+	const tail = `,"type":"content_block_delta"}` + "\n\n"
+	b := slices.Grow(e.out[:0], len(head)+len(field)+2+jsonStringSize(text)+
+		len(`,"type":""},"index":`)+len(kind)+20+len(tail))
+	b = append(b, head...)
+	b = append(b, field...)
+	b = append(b, '"', ':')
+	b = appendJSONString(b, text)
+	b = append(b, `,"type":"`...)
+	b = append(b, kind...)
+	b = append(b, `"},"index":`...)
+	b = strconv.AppendInt(b, int64(e.index), 10)
+	b = append(b, tail...)
+	e.out = b
+	e.w.raw(b)
 }
 
 // sayCited says a line of text after a search (citer): a line that cites
@@ -2705,10 +2814,10 @@ func (e *anthropicEncoder) sayCited(text string, cites []map[string]any, tail bo
 		if e.cited {
 			e.close()
 		}
-		e.openBlock(Text, map[string]any{"text": ""})
+		e.openText()
 		e.cited = false
 	}
-	e.delta(map[string]any{"type": "text_delta", "text": text})
+	e.deltaOf("text", "text_delta", text)
 }
 
 func (e *anthropicEncoder) event(ev Event) {
@@ -2732,8 +2841,8 @@ func (e *anthropicEncoder) event(ev Event) {
 			e.cite.feed(ev.Text, e.sayCited)
 			break
 		}
-		e.openBlock(Text, map[string]any{"text": ""})
-		e.delta(map[string]any{"type": "text_delta", "text": ev.Text})
+		e.openText()
+		e.deltaOf("text", "text_delta", ev.Text)
 	case KThinkStart:
 		// opened with what it says first: one that says nothing isn't
 		e.fresh = true
@@ -2752,16 +2861,16 @@ func (e *anthropicEncoder) event(ev Event) {
 			return
 		}
 		e.thinking()
-		d := map[string]any{"type": "thinking_delta", "thinking": ev.Text}
-		if ev.Estimated != nil {
-			d["estimated_tokens"] = *ev.Estimated
+		if ev.Estimated == nil {
+			e.deltaOf("thinking", "thinking_delta", ev.Text)
+			break
 		}
-		e.delta(d)
+		e.delta(map[string]any{"type": "thinking_delta", "thinking": ev.Text, "estimated_tokens": *ev.Estimated})
 	case KSig:
 		// a block signed with no text goes as it came, signed (#1445)
 		if e.open == Thinking || e.fresh {
 			e.thinking()
-			e.delta(map[string]any{"type": "signature_delta", "signature": ev.Text})
+			e.deltaOf("signature", "signature_delta", ev.Text)
 		}
 	case KSealed:
 		if ev.Name == sealAnthropic {
@@ -2781,7 +2890,7 @@ func (e *anthropicEncoder) event(ev Event) {
 	case KToolArgs:
 		if e.open == ToolCall && ev.Text != "" {
 			e.args = true
-			e.delta(map[string]any{"type": "input_json_delta", "partial_json": ev.Text})
+			e.deltaOf("partial_json", "input_json_delta", ev.Text)
 		}
 	case KSearch:
 		// as Anthropic's own web search tells it, which Claude Code's

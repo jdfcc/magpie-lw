@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/yetone/magpie/internal/access"
@@ -15,6 +14,7 @@ import (
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/groupshare"
+	"github.com/yetone/magpie/internal/lazy"
 	"github.com/yetone/magpie/internal/middleware"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
@@ -238,6 +238,11 @@ type memberJSON struct {
 	// chat (provider.MakesOnly): "image" or "video". A chat sent to the
 	// group never reaches it, which the Routing page says on its row.
 	Makes string `json:"makes,omitempty"`
+	// Decides is true when this member is a decision model (System One /
+	// Decisions API), kept on memberInfo so a member whose provider is
+	// switched off or whose model is unexposed is still recognised as a
+	// decider by the Routing page's editor (#10483).
+	Decides bool `json:"decides,omitempty"`
 	// Of is the model's id without the effort the member is fixed at, and
 	// Effort that effort ("provider/model:low"); "" for one without
 	Of     string `json:"of,omitempty"`
@@ -550,7 +555,7 @@ func groupsState() groupsJSON {
 	served := provider.Served()
 	chat := map[string]bool{}
 	set := settings.Shared() // the prices the user set, for each model's free tag
-	ultra := sync.OnceValue(provider.UltraModels)
+	ultra := lazy.Value(provider.UltraModels)
 	for _, e := range served {
 		if e.Group == "" {
 			chat[e.ID] = true
@@ -636,7 +641,7 @@ func groupsState() groupsJSON {
 				}
 			}
 		}
-		ultraModels := sync.OnceValue(provider.UltraModels)
+		ultraModels := lazy.Value(provider.UltraModels)
 		for _, id := range g.Members {
 			m := memberJSON{ID: id}
 			if gid, ok := strings.CutPrefix(id, provider.GroupPrefix); ok {
@@ -652,6 +657,18 @@ func groupsState() groupsJSON {
 						m.Efforts = e.Efforts
 						gj.Ready = gj.Ready || !g.IsOff(id)
 						break
+					}
+				}
+				// a group magpie found stays linked to its model when it
+				// finds the model under other ids since (a release told
+				// apart, a provider gone): those count here too
+				if strings.HasPrefix(gid, "auto-") {
+					if lg, on, ok := provider.LinkedGroup(gid); ok && on > 0 && (!m.Ready || on > m.On) {
+						if !m.Ready {
+							m.Ready, m.Name = true, lg.Name
+							gj.Ready = gj.Ready || !g.IsOff(id)
+						}
+						m.On = on
 					}
 				}
 				if m.Name == "" {
@@ -694,6 +711,7 @@ func groupsState() groupsJSON {
 					}
 				}
 				m.Makes = provider.MakesOnly(p, model, outputs)
+				m.Decides = effort == "" && p.DecidesModel(model) && (gj.Decides || !p.ChatsToo(model))
 				gj.Ready = gj.Ready || !g.IsOff(id)
 			} else if drawn, ok := draws[of]; ok && effort == "" {
 				p := *drawn
@@ -707,10 +725,13 @@ func groupsState() groupsJSON {
 				m.Makes = cmp.Or(provider.MakesOnly(p, model, nil), provider.KindImage)
 				gj.Ready = gj.Ready || !g.IsOff(id)
 			} else if pid, model, ok := strings.Cut(of, "/"); ok {
-				if p, err := provider.Find(pid); err == nil && !p.On() {
-					m.ProviderOff, m.Provider, m.Name, m.Icon, m.Model = true, p.ID, p.Name, p.Icon, model
-					m.OffWhy, m.KeptTo = offWhy(*p)
-					m.ModelTest = testWhyOf(*p, model)
+				if p, err := provider.Find(pid); err == nil {
+					m.Decides = effort == "" && p.DecidesModel(model) && (gj.Decides || !p.ChatsToo(model))
+					if !p.On() {
+						m.ProviderOff, m.Provider, m.Name, m.Icon, m.Model = true, p.ID, p.Name, p.Icon, model
+						m.OffWhy, m.KeptTo = offWhy(*p)
+						m.ModelTest = testWhyOf(*p, model)
+					}
 				}
 			}
 			gj.Info = append(gj.Info, m)
@@ -898,6 +919,11 @@ func groupRoutes(mux *http.ServeMux) {
 			// a Manual group's member every request goes to, and nothing
 			// else of it (#2489: the tray panel switches it)
 			err = provider.PickGroup(in.ID, in.Pick)
+		case "first":
+			// the account a click on the Routing page put ahead of the
+			// group's own order, "" to let that order go first again
+			// (xiaoyumuxi on Discord), and nothing else of it
+			err = provider.FirstInGroup(in.ID, in.First)
 		default:
 			http.NotFound(rw, r)
 			return

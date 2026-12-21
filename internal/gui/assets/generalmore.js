@@ -38,6 +38,11 @@ window.drawFallbackFont = function drawFallbackFont(s) {
 
 window.drawGeneralMore = function drawGeneralMore(s, keep) {
   sayNoNamesInSettings();
+  // Tray icon shows requests in progress (normalcoder_ on X): the
+  // menu bar's bird held mid-flap while the gateway has requests in
+  // flight (traybusy.go). The Mac's alone (body.mac).
+  $("#trayActivityRow").hidden = !document.body.classList.contains("mac");
+  $("#trayActivitySegs").replaceChildren(segsOO(!s.trayNoActivity, (on) => savePrefs({ ...keep, trayNoActivity: !on })));
   // Linux's app alone: whether WebKitGTK draws on the GPU, read at the
   // next start (webkit_linux.go; ZDegress on X). Unchosen it follows
   // magpie's pick, and a choice equal to it is saved as none, so a
@@ -104,14 +109,6 @@ window.drawGeneralMore = function drawGeneralMore(s, keep) {
     writingPrefs(api("settings/group-tokens", { on }))
       .then((ns) => { prefs = state.settings = ns; renderSettings(); window.routingSavedShown?.(); })
       .catch(settingsErr)));
-  // Add button under the provider list: Add provider at the foot of
-  // Providers' list too, unrolling the sheet there, as it was before it
-  // went to the page's head (chen on Discord, 12-16)
-  const footAdd = !!s.providersFootAdd;
-  $("#pvFootAddSegs").replaceChildren(segsOO(footAdd, (on) =>
-    writingPrefs(api("settings/providers-foot-add", { on }))
-      .then((ns) => { prefs = state.settings = ns; renderSettings(); window.pvFootLay?.(); })
-      .catch(settingsErr)));
   // Names open their settings: the group, provider and model names on
   // Routing and Routing groups that open their settings (chen on Discord,
   // 12-15); Off, they are plain words (routing/client.js dress)
@@ -123,5 +120,5 @@ window.drawGeneralMore = function drawGeneralMore(s, keep) {
   // the fallback font's row is in every mode, so the fold is too
   const fallback = drawFallbackFont(s);
   $("#generalMore").hidden = false;
-  if (((ids || first) && !gatewayMode) || fallback || groupsOff || tokensOff || footAdd || linksOff || tray) $("#generalMore").open = true;
+  if (((ids || first) && !gatewayMode) || fallback || groupsOff || tokensOff || linksOff || tray) $("#generalMore").open = true;
 };

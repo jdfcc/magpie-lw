@@ -3,11 +3,14 @@ package gateway
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tidwall/gjson"
@@ -809,26 +812,31 @@ func toolResultItem(t string) bool {
 // whole exchanges stays where it is, and a request with nothing inside a
 // run comes back byte for byte.
 func joinToolRuns(body []byte) []byte {
+	var t *toolItems
+	b, _ := joinToolRunsIn(body, &t)
+	return b
+}
+
+// joinToolRunsIn is joinToolRuns of body, read as *t (toolItemsOf);
+// changed says the body it gives is a new one.
+func joinToolRunsIn(body []byte, t **toolItems) ([]byte, bool) {
 	if !bodyHas(body, `_call"`) {
-		return body
+		return body, false
 	}
-	var q map[string]json.RawMessage
-	if decodeJSONView(body, &q) != nil {
-		return body
+	read := toolItemsOf(body, t)
+	if read == nil {
+		return body, false
 	}
-	input, isList := inputList(q["input"])
-	if !isList {
-		return body
-	}
+	q, input := read.q, read.input
 	type item struct {
-		Type   string `json:"type"`
-		Role   string `json:"role"`
-		CallID string `json:"call_id"`
+		Type   string
+		Role   string
+		CallID string
 	}
 	items := make([]item, len(input))
-	for i, raw := range input {
-		if decodeJSONView(raw, &items[i]) != nil {
-			items[i] = item{}
+	for i, it := range read.items {
+		if !it.joinBad {
+			items[i] = item{Type: it.Type, Role: it.Role, CallID: it.CallID}
 		}
 	}
 	result := func(it item) bool { return it.CallID != "" && strings.HasSuffix(it.Type, "_output") }
@@ -900,28 +908,41 @@ func joinToolRuns(body []byte) []byte {
 	}
 	out = append(out, held...)
 	if !moved {
-		return body
+		return body, false
 	}
+	return inputWith(body, q, out)
+}
+
+// inputWith is body, decoded as q, with out as its input; changed is
+// false when it can't be written.
+func inputWith(body []byte, q map[string]json.RawMessage, out []json.RawMessage) ([]byte, bool) {
+	was := q["input"]
 	q["input"], _ = marshalPlain(out)
 	encoded, err := marshalPlain(q)
 	if err != nil {
-		return body
+		q["input"] = was
+		return body, false
 	}
-	return encoded
+	return encoded, true
 }
 
 // orphanedToolOutputs turns a tool result with no call ID into a user message.
 // Codex uses standalone outputs for cross-thread notifications. Backends
 // requiring paired outputs still need the delivered text, without a fake call ID.
 func orphanedToolOutputs(body []byte) []byte {
-	var q map[string]json.RawMessage
-	if decodeJSONView(body, &q) != nil {
-		return body
+	var t *toolItems
+	b, _ := orphanedToolOutputsIn(body, &t)
+	return b
+}
+
+// orphanedToolOutputsIn is orphanedToolOutputs of body, read as *t
+// (toolItemsOf); changed says the body it gives is a new one.
+func orphanedToolOutputsIn(body []byte, t **toolItems) ([]byte, bool) {
+	read := toolItemsOf(body, t)
+	if read == nil {
+		return body, false
 	}
-	input, isList := inputList(q["input"])
-	if !isList {
-		return body
-	}
+	q, input := read.q, read.input
 	changed := false
 	out := make([]json.RawMessage, 0, len(input))
 	var pending []json.RawMessage
@@ -930,13 +951,9 @@ func orphanedToolOutputs(body []byte) []byte {
 		out = append(out, pending...)
 		pending = nil
 	}
-	for _, raw := range input {
-		var item struct {
-			Type   string          `json:"type"`
-			CallID string          `json:"call_id"`
-			Output json.RawMessage `json:"output"`
-		}
-		if decodeJSONView(raw, &item) != nil {
+	for i, raw := range input {
+		item := read.items[i]
+		if item.bad {
 			flush()
 			inCalls = false
 			out = append(out, raw)
@@ -985,14 +1002,9 @@ func orphanedToolOutputs(body []byte) []byte {
 	}
 	flush()
 	if !changed {
-		return body
+		return body, false
 	}
-	q["input"], _ = marshalPlain(out)
-	encoded, err := marshalPlain(q)
-	if err != nil {
-		return body
-	}
-	return encoded
+	return inputWith(body, q, out)
 }
 
 // pairToolItems gives a Responses request's tool call that no result after
@@ -1019,25 +1031,30 @@ func orphanedToolOutputs(body []byte) []byte {
 // (previous_response_id) stays as it is. A request whose every call is
 // answered after it comes back byte for byte.
 func pairToolItems(body []byte) []byte {
+	var t *toolItems
+	b, _ := pairToolItemsIn(body, &t)
+	return b
+}
+
+// pairToolItemsIn is pairToolItems of body, read as *t (toolItemsOf);
+// changed says the body it gives is a new one.
+func pairToolItemsIn(body []byte, t **toolItems) ([]byte, bool) {
 	if !bodyHas(body, `_call"`) {
-		return body
+		return body, false
 	}
-	var q map[string]json.RawMessage
-	if decodeJSONView(body, &q) != nil {
-		return body
+	read := toolItemsOf(body, t)
+	if read == nil {
+		return body, false
 	}
-	input, isList := inputList(q["input"])
-	if !isList {
-		return body
-	}
+	q, input := read.q, read.input
 	type item struct {
-		Type   string `json:"type"`
-		CallID string `json:"call_id"`
+		Type   string
+		CallID string
 	}
 	items := make([]item, len(input))
-	for i, raw := range input {
-		if decodeJSONView(raw, &items[i]) != nil {
-			items[i] = item{}
+	for i, it := range read.items {
+		if !it.bad {
+			items[i] = item{Type: it.Type, CallID: it.CallID}
 		}
 	}
 	// resultOf is the kind of result a call of type t is answered by, ""
@@ -1097,7 +1114,7 @@ func pairToolItems(body []byte) []byte {
 		}
 	}
 	if len(owed) == 0 {
-		return body
+		return body, false
 	}
 	exchange := func(t string) bool {
 		return toolCallItem(t) || toolResultItem(t)
@@ -1126,12 +1143,7 @@ func pairToolItems(body []byte) []byte {
 			due = nil
 		}
 	}
-	q["input"], _ = marshalPlain(out)
-	encoded, err := marshalPlain(q)
-	if err != nil {
-		return body
-	}
-	return encoded
+	return inputWith(body, q, out)
 }
 
 // withoutSearchCalls is a Responses request with its input's
@@ -1189,7 +1201,8 @@ func withoutSearchCalls(body []byte) []byte {
 // message Codex sends next after a turn that ended on its tool results —
 // interrupted, or failed with no answer — is the user's next turn, as a
 // message after a Chat tool message or an Anthropic tool_result message
-// is, and turnIn tells it so.
+// is, and turnIn tells it so. Each user message joined onto the one
+// before it is marked where it begins (starts), for buildChat.
 //
 // Each run of messages it joins gets one slice of its parts' sum, and out
 // is made for the runs: grown an append at a time they were copied again
@@ -1235,8 +1248,11 @@ func mergeTurns(msgs []Message) []Message {
 		for k, m := range msgs[i:j] {
 			at := len(parts)
 			parts = append(parts, m.Parts...)
-			if k > 0 && m.Role == "user" && len(m.Parts) > 0 && !slices.ContainsFunc(m.Parts, isResult) && slices.ContainsFunc(parts[:at], isResult) {
-				parts[at].opens = true
+			if k > 0 && m.Role == "user" && len(m.Parts) > 0 {
+				parts[at].starts = true
+				if !slices.ContainsFunc(m.Parts, isResult) && slices.ContainsFunc(parts[:at], isResult) {
+					parts[at].opens = true
+				}
 			}
 		}
 		out = append(out, Message{Role: msgs[i].Role, Parts: parts})
@@ -1277,6 +1293,40 @@ func responseInstructions(r *Request) *Request {
 	}
 	out.Messages = mergeTurns(out.Messages)
 	return &out
+}
+
+// imageURL is an image part's image_url, a string or an object with a url
+// (Chat's spelling, which some clients send a Responses input_image in), and
+// the detail an object names: "", when the part has neither kind's URL.
+func imageURL(raw json.RawMessage) (string, string) {
+	var u string
+	if decodeJSON(raw, &u) == nil {
+		return u, ""
+	}
+	var o struct {
+		URL    string `json:"url"`
+		Detail string `json:"detail"`
+	}
+	decodeJSON(raw, &o)
+	return o.URL, o.Detail
+}
+
+// objectURLIn is whether raw, an image_url that is not a string, is an
+// object with a non-empty string url.
+func objectURLIn(raw []byte) bool {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' {
+		return false
+	}
+	found := false
+	eachMember(raw, func(k, v []byte) bool {
+		if keyIs(k, "url") {
+			found = jsonStringNonEmpty(v)
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 // responsesFactParts reads the part kinds and text of a Responses message for
@@ -1362,7 +1412,7 @@ func responsesFactParts(raw json.RawMessage) []Part {
 			}
 			out = append(out, Part{Kind: Text, Text: t})
 		case "input_image":
-			if jsonStringNonEmpty(imgRaw) {
+			if jsonStringNonEmpty(imgRaw) || objectURLIn(imgRaw) {
 				out = append(out, Part{Kind: Image})
 			}
 		case "input_file":
@@ -1432,14 +1482,14 @@ func responsesParts(raw json.RawMessage) []Part {
 		return []Part{{Kind: Text, Text: s}}
 	}
 	var items []struct {
-		Type     string `json:"type"`
-		Text     string `json:"text"`
-		ImageURL string `json:"image_url"`
-		Detail   string `json:"detail"`
-		FileData string `json:"file_data"`
-		FileURL  string `json:"file_url"`
-		FileID   string `json:"file_id"`
-		Filename string `json:"filename"`
+		Type     string          `json:"type"`
+		Text     string          `json:"text"`
+		ImageURL json.RawMessage `json:"image_url"`
+		Detail   string          `json:"detail"`
+		FileData string          `json:"file_data"`
+		FileURL  string          `json:"file_url"`
+		FileID   string          `json:"file_id"`
+		Filename string          `json:"filename"`
 		File     struct {
 			FileData string `json:"file_data"`
 			FileID   string `json:"file_id"`
@@ -1458,9 +1508,9 @@ func responsesParts(raw json.RawMessage) []Part {
 		case "input_text", "output_text", "text":
 			out = append(out, Part{Kind: Text, Text: it.Text})
 		case "input_image":
-			if it.ImageURL != "" {
-				im := imagePart(it.ImageURL)
-				im.Detail = it.Detail
+			if u, detail := imageURL(it.ImageURL); u != "" {
+				im := imagePart(u)
+				im.Detail = cmp.Or(it.Detail, detail)
 				out = append(out, im)
 			}
 		case "input_audio":
@@ -1485,14 +1535,39 @@ func responsesParts(raw json.RawMessage) []Part {
 	return out
 }
 
+// sealReaders are the hosts whose Responses models read only the reasoning
+// they sealed themselves: a summary is all they are shown of a turn, and
+// an item's text, theirs or another vendor's, they take only empty
+// (#1411, #2855).
+var sealReaders = []string{"chatgpt.com", "api.openai.com", "api.x.ai", "api.githubcopilot.com"}
+
+// sealReader is whether host is one of sealReaders', OpenAI's or Azure
+// OpenAI's among them.
+func sealReader(host string) bool {
+	return slices.Contains(sealReaders, host) || provider.OpenAIHost(host) || provider.AzureHost(host)
+}
+
 // replaysReasoning is whether model, served by host's Responses API, wants
 // a turn's reasoning text back between tool calls (DeepSeek: "The
 // reasoning_text in the thinking mode must be passed back", #388). OpenAI's,
 // xAI's, Copilot's and Azure's read only their own sealed reasoning.
 func replaysReasoning(model, host string) bool {
-	return strings.Contains(strings.ToLower(model), "deepseek") &&
-		!slices.Contains([]string{"chatgpt.com", "api.openai.com", "api.x.ai", "api.githubcopilot.com"}, host) &&
-		!strings.HasSuffix(host, ".openai.azure.com")
+	return strings.Contains(strings.ToLower(model), "deepseek") && !sealReader(host)
+}
+
+// replaysReasoningOffered is whether host, a Responses upstream outside
+// the seal-readers, may be given the text of a turn of its own back
+// (#10761). Magpie hands a client an item a Responses upstream wrote with
+// its text in it as one it makes, the text a summary and nothing sealed
+// (#2855), and an upstream that reads raw reasoning — Shale's and Qwen4's
+// do, DeepSeek's refuses their absence — reads nothing of such an item
+// back. The text such an item rides with as a summary is one the
+// upstream itself wrote, so it goes back as reasoning_text; a summary a
+// seal-reader's model wrote is none such, nor is one an item carries
+// beside a seal, which replays to the upstream that sealed it as it came
+// (#1445).
+func replaysReasoningOffered(host string) bool {
+	return !sealReader(host)
 }
 
 // withReasoningText gives each reasoning item in a Responses request that
@@ -1505,30 +1580,54 @@ func replaysReasoning(model, host string) bool {
 // all. DeepSeek refuses the whole request over any of them, and over an
 // empty reasoning_text, with "The `reasoning_text` in the thinking mode must
 // be passed back to the API" (#1104, #1592, #1822). A body with nothing to
-// give comes back byte for byte.
-func withReasoningText(body []byte) []byte {
+// give comes back byte for byte. placed says a step was given
+// noReasoningItem, which neither the client nor the upstream wrote: a turn
+// that carries on from the last is matched against that reply without
+// them (placedNoReasoning, #10684).
+//
+// An upstream outside the seal-readers that does not refuse the text's
+// absence is only offered it (required false): the summary an item of the
+// conversation's own rides with is text the upstream itself wrote, the
+// reply tidies having made it a summary (#2855), and it goes back as
+// reasoning_text (#10761). An item that rides a seal, carries its text
+// already, or has no text to give, goes as it came, and no step is given
+// a placeholder.
+func withReasoningText(body []byte, required bool) (_ []byte, placed bool) {
 	if !bodyHas(body, `"reasoning"`) && !bodyHas(body, `_call"`) &&
 		!bodyHas(body, `_output"`) {
-		return body
+		return body, false
 	}
 	var q map[string]json.RawMessage
 	if decodeJSONView(body, &q) != nil {
-		return body
+		return body, false
 	}
 	items, isList := inputList(q["input"])
 	if !isList {
-		return body
+		return body, false
 	}
 	changed := false
 	kinds := make([]stepKind, len(items))
 	for i, raw := range items {
+		if !required {
+			// only a reasoning item can change, and kinds are read for a
+			// required step alone: its type is read first, so no message's
+			// texts are decoded (copied) only to be passed over. A type
+			// that isn't a string fails both decodes
+			var t struct {
+				Type string `json:"type"`
+			}
+			if decodePart(raw, &t, shareRaw) != nil || t.Type != "reasoning" {
+				continue
+			}
+		}
 		var it struct {
 			Type    string  `json:"type"`
 			Role    string  `json:"role"`
 			Summary []rText `json:"summary"`
 			Content []rText `json:"content"`
+			Enc     string  `json:"encrypted_content"`
 		}
-		if decodeJSONView(raw, &it) != nil {
+		if decodePart(raw, &it, shareRaw) != nil {
 			continue
 		}
 		kinds[i] = stepKindOf(it.Type, it.Role)
@@ -1536,11 +1635,23 @@ func withReasoningText(body []byte) []byte {
 			slices.ContainsFunc(it.Content, func(c rText) bool { return c.Type == "reasoning_text" && c.Text != "" }) {
 			continue
 		}
+		// the offer stops at an item that rides a seal: it replays to the
+		// upstream that sealed it as it came (#1445), and a summary beside
+		// a seal is no text of the conversation's own
+		if !required && it.Enc != "" {
+			continue
+		}
 		var b strings.Builder
 		for _, s := range it.Summary {
 			b.WriteString(s.Text)
 		}
 		if b.Len() == 0 {
+			if !required {
+				// an item with no text to give goes as it came: no
+				// placeholder is put in for an upstream that reads what
+				// it is given without refusing its absence
+				continue
+			}
 			b.WriteString(noReasoning)
 		}
 		var m map[string]json.RawMessage
@@ -1552,19 +1663,24 @@ func withReasoningText(body []byte) []byte {
 			items[i], changed = nb, true
 		}
 	}
-	none, _ := json.Marshal(noReasoningItem())
-	if led, ok := reasonFirst(items, kinds, json.RawMessage(none)); ok {
-		items, changed = led, true
+	if required {
+		// a step that needs one leads with a reasoning item: DeepSeek
+		// refuses the request over a step without (#1592, #1822)
+		none, _ := json.Marshal(noReasoningItem())
+		if led, ok := reasonFirst(items, kinds, json.RawMessage(none)); ok {
+			placed = len(led) > len(items)
+			items, changed = led, true
+		}
 	}
 	if !changed {
-		return body
+		return body, false
 	}
 	q["input"], _ = marshalJSON(items)
 	nb, err := marshalJSON(q)
 	if err != nil {
-		return body
+		return body, false
 	}
-	return nb
+	return nb, placed
 }
 
 // stepKind is what a Responses input item is to a step of the model's: its
@@ -1602,6 +1718,43 @@ func stepKindOf(typ, role string) stepKind {
 func noReasoningItem() map[string]any {
 	return map[string]any{"type": "reasoning", "summary": []any{},
 		"content": []map[string]any{{"type": "reasoning_text", "text": noReasoning}}}
+}
+
+// placedReasoningKey marks a Responses turn whose input withReasoningText
+// gave a step noReasoningItem to lead with. A turn magpie built itself
+// (rebuiltSocketInputKey) may hold them too, from buildResponses'
+// reasonFirst.
+type placedReasoningKey struct{}
+
+func withPlacedReasoning(ctx context.Context) context.Context {
+	return context.WithValue(ctx, placedReasoningKey{}, true)
+}
+
+func placedReasoning(ctx context.Context) bool {
+	placed, _ := ctx.Value(placedReasoningKey{}).(bool)
+	return placed
+}
+
+// noReasoningSum is noReasoningItem's digest as codexSocketItem has it.
+var noReasoningSum = sync.OnceValue(func() itemSum {
+	b, _ := json.Marshal(noReasoningItem())
+	sum, _ := codexSocketItem(b)
+	return sum
+})
+
+// placedNoReasoning says raw is noReasoningItem as magpie puts it ahead of
+// a step that has no reasoning of its own: no id, no seal, no summary, its
+// one text noReasoning. Neither the client nor the upstream wrote it, so a
+// turn that carries on from a reply of a call alone is matched against
+// that reply without it (#10684, ati121: an opencode-go reply of one
+// function_call, replayed as it came, sent 350 KB whole because "reasoning
+// is" next in the input where the reply had the call).
+func placedNoReasoning(raw []byte) bool {
+	if !bytes.Contains(raw, []byte(`"reasoning"`)) || topGet(raw, "id").Exists() {
+		return false
+	}
+	sum, ok := codexSocketItem(raw)
+	return ok && sum == noReasoningSum()
 }
 
 // reasonFirst has each step of the model's (a run of its reasoning, what it
@@ -1965,13 +2118,13 @@ func buildResponses(r *Request, model, host string, rejectTemp bool) []byte {
 	// a strict upstream reads the run as ended there and refuses the
 	// call's own answer "No tool output found for tool call <id>", every
 	// turn of the conversation after (#7975)
-	b = joinToolRuns(b)
-	// a call the client left unanswered (a turn it interrupted) gets its
-	// synthetic result, as buildChat's pairToolMessages and
+	//
+	// and a call the client left unanswered (a turn it interrupted) gets
+	// its synthetic result, as buildChat's pairToolMessages and
 	// buildAnthropic's pairToolBlocks give one: the Responses API refuses
 	// the lone call, "No tool output found for function call <id>", on
 	// every turn after it too (#2222)
-	return pairToolItems(b)
+	return mendToolItems(b, true, false)
 }
 
 // responsesTool is t as a Responses function tool. strict is said, as
@@ -2356,9 +2509,10 @@ func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
 			d.thought = false
 			emit(Event{Kind: KThink, Text: "\n\n"})
 		}
-	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
+	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta",
+		"response.reasoning.delta", "response.reasoning_summary.delta":
 		d.endCall(emit)
-		if ev.Delta != "" && ev.Type == "response.reasoning_summary_text.delta" {
+		if ev.Delta != "" && (ev.Type == "response.reasoning_summary_text.delta" || ev.Type == "response.reasoning_summary.delta") {
 			d.thought = true
 		}
 		emit(Event{Kind: KThink, Text: ev.Delta})
@@ -2553,6 +2707,14 @@ func saidError(failed map[string]any, said json.RawMessage) {
 	e := topGet(said, "error")
 	for _, k := range []string{"type", "code", "param"} {
 		if v := e.Get(k); v.Type == gjson.String && v.String() != "" {
+			// filterRefused maps invalid_prompt to content_filter when called
+			// without the message; keep invalid_prompt when the streamed message
+			// already carries the flagged-policy wording (#10412).
+			if k == "code" && v.String() == "content_filter" && failed[k] == "invalid_prompt" {
+				if msg, _ := failed["message"].(string); flaggedWords.MatchString(msg) {
+					continue
+				}
+			}
 			failed[k] = v.String()
 		}
 	}
@@ -2610,6 +2772,8 @@ type responsesEncoder struct {
 	heldMsg  map[string]any
 	held     []heldEvent
 	searches int // web_search_call items emitted so far
+	// out is the buffer deltaOf writes each delta into, kept for the next
+	out []byte
 }
 
 type heldEvent struct {
@@ -2670,6 +2834,53 @@ func (e *responsesEncoder) send(typ string, fields map[string]any) {
 		return
 	}
 	e.write(typ, fields)
+}
+
+// deltaOf sends a text, reasoning summary or arguments delta of the open
+// item as write would marshal its map (keys in order: index is
+// "content_index", "summary_index" or none, logprobs an empty list for
+// text), written by hand into e.out: a reply is thousands of them. While
+// a message waits for its phase the delta waits with it, as a map.
+func (e *responsesEncoder) deltaOf(typ, index, delta string, logprobs bool) {
+	if e.heldMsg != nil {
+		f := map[string]any{"item_id": e.itemID, "output_index": e.item, "delta": delta}
+		if index != "" {
+			f[index] = 0
+		}
+		if logprobs {
+			f["logprobs"] = []any{}
+		}
+		e.send(typ, f)
+		return
+	}
+	b := slices.Grow(e.out[:0], len("event: \ndata: {")+2*len(typ)+len(`"content_index":0,"delta":,"item_id":,"logprobs":[],"output_index":,"sequence_number":,"summary_index":0,"type":""}`)+
+		jsonStringSize(delta)+jsonStringSize(e.itemID)+40+2)
+	b = append(b, "event: "...)
+	b = append(b, typ...)
+	b = append(b, "\ndata: {"...)
+	if index == "content_index" {
+		b = append(b, `"content_index":0,`...)
+	}
+	b = append(b, `"delta":`...)
+	b = appendJSONString(b, delta)
+	b = append(b, `,"item_id":`...)
+	b = appendJSONString(b, e.itemID)
+	if logprobs {
+		b = append(b, `,"logprobs":[]`...)
+	}
+	b = append(b, `,"output_index":`...)
+	b = strconv.AppendInt(b, int64(e.item), 10)
+	b = append(b, `,"sequence_number":`...)
+	b = strconv.AppendInt(b, int64(e.seq), 10)
+	e.seq++
+	if index == "summary_index" {
+		b = append(b, `,"summary_index":0`...)
+	}
+	b = append(b, `,"type":"`...)
+	b = append(b, typ...)
+	b = append(b, "\"}\n\n"...)
+	e.out = b
+	e.w.raw(b)
 }
 
 func (e *responsesEncoder) write(typ string, fields map[string]any) {
@@ -2829,7 +3040,7 @@ func (e *responsesEncoder) event(ev Event) {
 				"part": map[string]any{"type": "output_text", "text": "", "annotations": []any{}, "logprobs": []any{}}})
 		}
 		e.text.WriteString(ev.Text)
-		e.send("response.output_text.delta", map[string]any{"item_id": e.itemID, "output_index": e.item, "content_index": 0, "delta": ev.Text, "logprobs": []any{}})
+		e.deltaOf("response.output_text.delta", "content_index", ev.Text, true)
 	case KThink:
 		if ev.Text == "" {
 			return
@@ -2843,7 +3054,7 @@ func (e *responsesEncoder) event(ev Event) {
 				"part": map[string]any{"type": "summary_text", "text": ""}})
 		}
 		e.text.WriteString(ev.Text)
-		e.send("response.reasoning_summary_text.delta", map[string]any{"item_id": e.itemID, "output_index": e.item, "summary_index": 0, "delta": ev.Text})
+		e.deltaOf("response.reasoning_summary_text.delta", "summary_index", ev.Text, false)
 	case KThinkStart:
 		e.thinkNew, e.thinkID, e.thinkUp = true, "", ev.ID
 		if strings.HasPrefix(ev.ID, "rs_") {
@@ -2929,13 +3140,14 @@ func (e *responsesEncoder) event(ev Event) {
 				// arguments: what the model writes of a patch is seen as
 				// it writes it, as from OpenAI
 				if in := e.input.feed(ev.Text); in != "" {
-					e.send("response.custom_tool_call_input.delta", map[string]any{"item_id": e.itemID, "output_index": e.item, "delta": in})
+					e.deltaOf("response.custom_tool_call_input.delta", "", in, false)
 				}
 			default:
-				e.send("response.function_call_arguments.delta", map[string]any{"item_id": e.itemID, "output_index": e.item, "delta": ev.Text})
+				e.deltaOf("response.function_call_arguments.delta", "", ev.Text, false)
 			}
 		}
 	case KError:
+		e.dropIncompleteCustom()
 		e.closeItem()
 		e.release("")
 		failed := map[string]any{"code": cmp.Or(ev.Code, ev.VendorCode, responsesCodeFor(ev.Status, ev.Text)), "message": ev.Text}
@@ -2944,6 +3156,22 @@ func (e *responsesEncoder) event(ev Event) {
 		e.send("response.failed", map[string]any{"response": e.response("failed", map[string]any{"error": failed})})
 	}
 	e.col.add(ev)
+}
+
+// dropIncompleteCustom discards an open translated custom tool call whose
+// JSON argument wrapper is empty or incomplete, so a failed or truncated
+// stream emits response.failed / response.incomplete without marking a
+// broken wrapper as a completed custom tool call (#10476).
+func (e *responsesEncoder) dropIncompleteCustom() {
+	if e.open != ToolCall || !e.named[e.call.Name].Custom {
+		return
+	}
+	if args := strings.TrimSpace(e.text.String()); args != "" && json.Valid([]byte(args)) {
+		return
+	}
+	e.open, e.text, e.thinkUp = "", strings.Builder{}, ""
+	e.sig, e.bare = strings.Builder{}, false
+	e.input = customStream{}
 }
 
 // keepalive is response.in_progress again: Codex's idle timeout counts
@@ -2961,8 +3189,11 @@ func (e *responsesEncoder) finish() {
 	if !e.started {
 		e.start(Event{})
 	}
-	e.closeItem()
 	res := e.col.finish()
+	if res.Stop == "length" || res.Stop == "filter" {
+		e.dropIncompleteCustom()
+	}
+	e.closeItem()
 	status, typ := "completed", "response.completed"
 	extra := map[string]any{"usage": res.Usage.responses(), "incomplete_details": nil}
 	if res.Stop == "length" || res.Stop == "filter" {

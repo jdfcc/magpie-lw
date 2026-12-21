@@ -78,18 +78,22 @@ type Cost struct {
 
 // Model is a model a plugin's provider serves, as OpenCode lists it.
 type Model struct {
-	ID        string   `json:"id"`
-	Name      string   `json:"name"`
-	NPM       string   `json:"npm"` // the AI SDK package it is spoken to with
-	URL       string   `json:"url"`
-	APIID     string   `json:"apiId"`
-	Context   int      `json:"context"`
-	Input     int      `json:"input"`
-	Output    int      `json:"output"`
-	Reasoning bool     `json:"reasoning"`
-	Image     bool     `json:"image"`
-	Released  string   `json:"released"`
-	Variants  []string `json:"variants"`
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	NPM     string `json:"npm"` // the AI SDK package it is spoken to with
+	URL     string `json:"url"`
+	APIID   string `json:"apiId"`
+	Context int    `json:"context"`
+	// MaxContext is the longest window the vendor offers above Context when
+	// asked for, as the plugin gives it (m.maxContext; MiniMax Code's
+	// DeepSeek-Flash is 400K by default and offers 1M at higher usage).
+	MaxContext int      `json:"maxContext,omitempty"`
+	Input      int      `json:"input"`
+	Output     int      `json:"output"`
+	Reasoning  bool     `json:"reasoning"`
+	Image      bool     `json:"image"`
+	Released   string   `json:"released"`
+	Variants   []string `json:"variants"`
 	// Free is set by the plugin on a model the plan serves at no cost to
 	// its allowance (WorkBuddy's "credits": "x0.00")
 	Free bool `json:"free"`
@@ -135,6 +139,8 @@ type Model struct {
 	// offered them, and a request asking for one reaches the plugin's
 	// fetch with its service_tier (#2514)
 	ServiceTiers []string `json:"serviceTiers,omitempty"`
+	// AgentsV1 asks Codex to hand subagents plain text tasks on this model.
+	AgentsV1 bool `json:"agentsV1,omitempty"`
 	// Decides is set by the plugin on a model that answers System One's
 	// questions rather than a conversation (m.decides: a decision model
 	// not named jev-…, Clef or a vendor's own). It counts only where the
@@ -172,12 +178,18 @@ type Model struct {
 
 // Provider is a provider a plugin signs in to.
 type Provider struct {
-	ID      string   `json:"id"`   // OpenCode's: google, github-copilot
-	Spec    string   `json:"spec"` // the plugin
-	Name    string   `json:"name"`
-	NPM     string   `json:"npm"`
-	API     string   `json:"api"`
-	Website string   `json:"website,omitempty"`
+	ID      string `json:"id"`   // OpenCode's: google, github-copilot
+	Spec    string `json:"spec"` // the plugin
+	Name    string `json:"name"`
+	NPM     string `json:"npm"`
+	API     string `json:"api"`
+	Website string `json:"website,omitempty"`
+	// KeysURL is the page where the provider's API keys are made, as the
+	// plugin names it (the auth hook's keysUrl, else its config's): an
+	// http(s) URL with a host and no user name or password, as the host
+	// checked it (keysUrlOf). The GUI opens it only after the user has
+	// seen its host, never on the plugin's word for whose page it is.
+	KeysURL string   `json:"keysUrl,omitempty"`
 	Methods []Method `json:"methods"`
 	// Icon is the picture the plugin gives the provider, as it said it:
 	// an https URL or a data:image URI (internal/provider keeps it)
@@ -238,11 +250,20 @@ type Provider struct {
 	// with the agent's bytes (the model alone named as the plugin knows
 	// it), its path's query and its headers, none of magpie's changes;
 	// the reply goes back as it came (gateway/plugin_as_sent.go).
-	Passthrough bool    `json:"passthrough,omitempty"`
-	SignedIn    bool    `json:"signedIn"`
-	AuthType    string  `json:"authType"`
-	AccountID   string  `json:"accountId"`
-	Models      []Model `json:"models"`
+	Passthrough bool `json:"passthrough,omitempty"`
+	// Compaction declares support for Responses compaction_trigger and sealed items.
+	// The user still enables it with provider.Provider.NativeCompaction.
+	Compaction bool `json:"compaction,omitempty"`
+	// Seals says the provider's upstream seals a Codex V2 lead's subagent
+	// tasks as the ChatGPT backend does and opens them again on any of its
+	// accounts (encrypted_function_args, an agent_message's
+	// encrypted_content): its config hook set seals on it. A sealed task
+	// then goes back to it as to a relay of that backend (#10456).
+	Seals     bool    `json:"seals,omitempty"`
+	SignedIn  bool    `json:"signedIn"`
+	AuthType  string  `json:"authType"`
+	AccountID string  `json:"accountId"`
+	Models    []Model `json:"models"`
 	// ListKept says Models are the last good list, kept because this
 	// answer fell back (keepListed). The relist loop asks soon once, then
 	// leaves a plugin that keeps falling back on its normal interval.
@@ -415,6 +436,9 @@ type Account struct {
 	Key       string `json:"key"`
 	Type      string `json:"type"`
 	AccountID string `json:"accountId"`
+	// Plan is the subscription plan kept in plugin-auth.json (metadata.plan
+	// or plan), when the plugin records one.
+	Plan string `json:"plan,omitempty"`
 	// Hint tells an account with no id from another: the end of its key.
 	Hint string `json:"hint,omitempty"`
 	// Models are the ids of the provider's models this account has, when
@@ -950,31 +974,39 @@ var ListingOff func() []string
 // only been added in magpie (🙌DPRK🙌 on Discord), and a listing asks
 // each account's models of the vendor, renewing its sign-in first. They
 // are listed on a sign-in to them (the host's auth event) and when the
-// user fetches their models (ProvidersAsking), never in a listing magpie
-// begins itself: at start, every hour, after a plugin's update.
+// user fetches their models (ProvidersAsking). A listing magpie begins
+// itself (at start, every hour, after a plugin's update) asks one only
+// for the list its plugin makes of what it keeps on this computer, when
+// the plugin says it makes one (provider.localModels): no renewal, no
+// fetch, and none at all of a plugin that doesn't say so. A plugin's
+// update brought new capabilities (agy-tui's PDF input) to none of them
+// until the user fetched the list (#10574).
 var ListingAskedOnly func() []string
 
 // listingArgs is what a providers call is given: the proxies each list is
-// asked through, and the providers not to ask, which keep the list they
-// told last (keepListed): those switched off (ListingOff), those that act
-// only when asked unless scope asks them, and with scope.some those of
-// the plugins it doesn't name (only) but for the providers it does
-// (with, ask).
+// asked through; the providers not to ask, which keep the list they told
+// last (keepListed): those switched off (ListingOff), and with scope.some
+// those of the plugins it doesn't name (only) but for the providers it
+// does (with, ask); and those that act only when asked, unless scope asks
+// them, to be asked only what their plugin keeps (local).
 func listingArgs(scope listScope) map[string]any {
 	args := map[string]any{"proxies": listingProxies()}
-	var off []string
+	var off, local []string
 	if ListingOff != nil {
 		off = ListingOff()
 	}
 	if ListingAskedOnly != nil {
 		for _, id := range ListingAskedOnly() {
 			if !scope.ask[id] && !slices.Contains(off, id) {
-				off = append(off, id)
+				local = append(local, id)
 			}
 		}
 	}
 	if len(off) > 0 {
 		args["off"] = off
+	}
+	if len(local) > 0 {
+		args["local"] = local
 	}
 	if scope.some {
 		only := slices.Sorted(maps.Keys(scope.specs))
@@ -1424,9 +1456,11 @@ type storedAuth struct {
 	Expires   json.RawMessage `json:"expires"`
 	AccountID string          `json:"accountId"`
 	Email     string          `json:"email"`
+	Plan      string          `json:"plan"`
 	Key       string          `json:"key"`
 	Metadata  struct {
 		Email string `json:"email"`
+		Plan  string `json:"plan"`
 	} `json:"metadata"`
 }
 
@@ -1500,7 +1534,8 @@ func accountsOf(auth map[string]storedAuth, provider string) []Account {
 			continue
 		}
 		who := firstNonEmpty(a.AccountID, a.Metadata.Email, a.Email)
-		acct := Account{Key: k, Type: a.Type, AccountID: who}
+		plan := strings.TrimSpace(firstNonEmpty(a.Metadata.Plan, a.Plan))
+		acct := Account{Key: k, Type: a.Type, AccountID: who, Plan: plan}
 		if a.Type == "api" && len(a.Key) >= 12 {
 			acct.Hint = a.Key[len(a.Key)-4:]
 		}
@@ -1642,6 +1677,8 @@ type Authorization struct {
 	// Opened is a page the plugin (its vendor's CLI) opened already, not
 	// to be opened again
 	Opened bool `json:"opened"`
+	// Parallel is a code method that keeps each authorization independent.
+	Parallel bool `json:"parallel"`
 }
 
 // NewAccount is the account a sign-in goes to when it is a new one: the
@@ -1685,6 +1722,19 @@ func authorize(ctx context.Context, provider string, method int, inputs map[stri
 		return Authorization{}, failure(r.Error)
 	}
 	return r.Authorization, nil
+}
+
+// CancelAuthorization releases a code the user never submitted. A stopped
+// host took all its sessions with it; don't start one for cleanup.
+func CancelAuthorization(session string) {
+	hostMu.Lock()
+	h := current
+	hostMu.Unlock()
+	if h != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = h.call(ctx, "cancelAuthorization", map[string]string{"session": session}, nil)
+	}
 }
 
 // Saved is where a sign-in was kept: the provider (a plugin may sign in
@@ -1801,7 +1851,68 @@ func CLIInstalled(ctx context.Context, provider string) (bool, error) {
 // through the proxy ctx carries; it returns once the plugin says it is
 // there, or why not.
 func InstallCLI(ctx context.Context, provider string) error {
+	return InstallCLIProgress(ctx, provider, nil)
+}
+
+// InstallCLIProgress is InstallCLI, telling progress how much the plugin
+// has downloaded of how much (total 0 when it can't say) while it installs,
+// so a sign-in shows more than a spinner through OpenCode's 113 MB
+// (tmr11235 on X). progress is called on the host's reader: it only notes
+// the numbers.
+func InstallCLIProgress(ctx context.Context, provider string, progress func(done, total int64)) error {
+	if progress != nil {
+		stop := listenCLIProgress(provider, progress)
+		defer stop()
+	}
 	return Call(ctx, "installCli", map[string]any{"provider": provider, "proxy": proxyOf(ctx)}, nil)
+}
+
+// cliProgress are the installs under way that want the host's
+// "cliProgress" events, by provider: two sign-ins to one subscription may
+// wait on one install.
+var cliProgress struct {
+	sync.Mutex
+	next int
+	m    map[string]map[int]func(done, total int64)
+}
+
+func listenCLIProgress(provider string, f func(done, total int64)) (stop func()) {
+	cliProgress.Lock()
+	defer cliProgress.Unlock()
+	if cliProgress.m == nil {
+		cliProgress.m = map[string]map[int]func(done, total int64){}
+	}
+	if cliProgress.m[provider] == nil {
+		cliProgress.m[provider] = map[int]func(done, total int64){}
+	}
+	cliProgress.next++
+	n := cliProgress.next
+	cliProgress.m[provider][n] = f
+	return func() {
+		cliProgress.Lock()
+		defer cliProgress.Unlock()
+		delete(cliProgress.m[provider], n)
+		if len(cliProgress.m[provider]) == 0 {
+			delete(cliProgress.m, provider)
+		}
+	}
+}
+
+// toldCLIProgress hands a "cliProgress" event to each install of
+// provider's that waits on it.
+func toldCLIProgress(provider string, done, total int64) {
+	if done < 0 || total < 0 {
+		return
+	}
+	cliProgress.Lock()
+	fs := make([]func(done, total int64), 0, len(cliProgress.m[provider]))
+	for _, f := range cliProgress.m[provider] {
+		fs = append(fs, f)
+	}
+	cliProgress.Unlock()
+	for _, f := range fs {
+		f(done, total)
+	}
 }
 
 // SignOut forgets one account of the provider's, every one when account
@@ -1995,6 +2106,9 @@ func Restore(ctx context.Context, provider, key string, auth map[string]any) err
 // Usage is how much of its allowance one account has used, as the
 // plugin's auth.usage tells it (host.js has the shape).
 type Usage struct {
+	// Kind is how quota outputs report this account: "subscription",
+	// "plan" or "balance"; "" defaults to "subscription" (#10794).
+	Kind    string        `json:"kind,omitempty"`
 	Plan    string        `json:"plan"`
 	Until   string        `json:"until"` // RFC 3339, "" when not told
 	Renew   string        `json:"renew"`

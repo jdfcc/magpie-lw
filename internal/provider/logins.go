@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -78,6 +79,10 @@ type Login struct {
 	// (codex_access_only.go): magpie never renews its sign-in, nor signs
 	// Codex in to it.
 	AccessOnly bool `json:"accessOnly,omitempty"`
+	// Pi is the ChatGPT account pi's own login uses, which the user
+	// picked (pi_login.go): renewed in pi's auth.json, and not one to
+	// switch Codex to while pi has it.
+	Pi bool `json:"pi,omitempty"`
 	// OffUntil is when an account the user stopped using for a while is
 	// used again by itself (login_off_until.go); nil for one that is on,
 	// or off until turned on again.
@@ -105,10 +110,15 @@ type savedLogin struct {
 	ID string `json:"id,omitempty"`
 	// Order is the user-arranged routing order within this agent. Zero keeps
 	// the original alphabetical order for accounts not arranged yet.
-	Order     int       `json:"order,omitempty"`
-	Agent     string    `json:"agent"`
-	User      string    `json:"user"`
-	Plan      string    `json:"plan,omitempty"`
+	Order int    `json:"order,omitempty"`
+	Agent string `json:"agent"`
+	User  string `json:"user"`
+	Plan  string `json:"plan,omitempty"`
+	// AuthPlan is the last plan copied from plugin-auth.json (metadata.plan
+	// or plan), so an older sign-in plan never overwrites a newer plan kept
+	// from a usage reading (keepPluginPlan), while an updated metadata.plan
+	// still propagates.
+	AuthPlan  string    `json:"authPlan,omitempty"`
 	AccessSKU string    `json:"accessSku,omitempty"`
 	Seen      time.Time `json:"seen"`
 	// On puts the account in use beside the one the agent is signed in to:
@@ -138,10 +148,20 @@ type savedLogin struct {
 	// is never refreshed, which would sign out the place it came from
 	// (codex_access_only.go).
 	AccessOnly bool `json:"accessOnly,omitempty"`
+	// Pi: the user signed pi's own ChatGPT login in to this account
+	// (pi_login.go). Its sign-in lives in pi's auth.json then, renewed
+	// there, and this copy follows it.
+	Pi bool `json:"pi,omitempty"`
 	// Refused is the Claude credential Anthropic refused (its version, in
 	// claude_auth.go): Lapsed holds while the account has that one, and
 	// says nothing of the one it is refreshed or signed in to next.
 	Refused string `json:"refused,omitempty"`
+	// RetryAt is when a Claude refusal that isn't known to be one (Claude
+	// Code's words, its sign-in still in the account's directory) is next
+	// tried, and Retries how often it has been (claude_auth.go,
+	// doubtClaudeLogin); zero for a refusal for good.
+	RetryAt time.Time `json:"retryAt,omitzero"`
+	Retries int       `json:"retries,omitempty"`
 	// Hidden is the agent's own sign-in removed in magpie, with the mark
 	// of the sign-in it was (side_logins.go): it is listed and tried no
 	// more until the agent signs in anew. The agent's files stay as they are.
@@ -502,6 +522,7 @@ func upsertLogin(ls []savedLogin, l savedLogin) []savedLogin {
 			// one the account has
 			if l.Agent == "claude" && l.Lapsed == "" && ls[i].Refused != "" && ls[i].Refused == claudeLoginVersion(l) {
 				l.Lapsed, l.Refused = ls[i].Lapsed, ls[i].Refused
+				l.RetryAt, l.Retries = ls[i].RetryAt, ls[i].Retries
 			}
 			// so does a revoked sign-in's mark (signin_revoked.go), while
 			// the credential is the same: a sign-in anew or a refresh
@@ -765,10 +786,10 @@ func CodexAPIKeySignedIn() bool {
 // signed-in account's identity next to much else.
 func claudeProfilePath() string {
 	if dir := appdir.Getenv("CLAUDE_CONFIG_DIR"); dir != "" {
-		return filepath.Join(dir, ".claude.json")
+		return appdir.Join(dir, ".claude.json")
 	}
 	home, _ := os.UserHomeDir()
-	return filepath.Join(home, ".claude.json")
+	return appdir.Join(home, ".claude.json")
 }
 
 func readClaudeProfile() (map[string]any, error) {
@@ -901,40 +922,51 @@ func savedButSignedOut() []Exclusion {
 				continue
 			}
 		}
-		n := "1 account is"
+		// in sentences the GUI has words for (Exclusion.Say), with the
+		// count and the paths in slots: built whole here, a Chinese window
+		// showed it in English (saddestasianman on X)
+		lead := Words{Text: "1 account is saved in magpie, and it is only offered beside the account Codex is signed in to."}
 		if saved[a] > 1 {
-			n = fmt.Sprintf("%d accounts are", saved[a])
+			lead = Words{"{n} accounts are saved in magpie, and they are only offered beside the account Codex is signed in to.", map[string]string{"n": strconv.Itoa(saved[a])}}
 		}
 		_, _, err := readCodexLogin(codexHome(), false)
+		say := []Words{lead, codexSignedOutWhy()}
 		out = append(out, Exclusion{Agent: a, SignedOut: true, Users: users[a], Retry: codexKeychainUnread(err),
-			Why: fmt.Sprintf("%s saved in magpie, and they are only offered beside the account Codex is signed in to. %s", n, codexSignedOutWhy())})
+			Why: say[0].String() + " " + say[1].String(), Say: say})
 	}
 	return out
 }
 
 // codexSignedOutWhy says why magpie sees no Codex sign-in: none where
 // Codex's config.toml keeps it, or one kept where magpie couldn't read it
-// (#2312, #2367, Dony2050), and what to do.
-func codexSignedOutWhy() string {
+// (#2312, #2367, Dony2050), and what to do. Each is a sentence of its own
+// in i18n.js (TestSignedOutWhySaidInEveryLanguage).
+func codexSignedOutWhy() Words {
 	_, _, err := readCodexLogin(codexHome(), false)
 	var se *codexStoreError
 	if !errors.As(err, &se) {
-		where := codexAuthPath()
+		vars := map[string]string{"file": codexAuthPath()}
 		if s, serr := readCodexStoreSetting(codexHome()); serr == nil && s.keychainItem() {
-			where = fmt.Sprintf("the keychain item %q for %s", codexKeychainService, codexHome())
+			vars["item"], vars["home"] = strconv.Quote(codexKeychainService), codexHome()
 			if s.Mode == "auto" {
-				where += " nor " + codexAuthPath()
+				return Words{"Codex isn't signed in here (nothing in the keychain item {item} for {home} nor {file}). Sign in (codex login) with this HOME.", vars}
 			}
+			delete(vars, "file")
+			return Words{"Codex isn't signed in here (nothing in the keychain item {item} for {home}). Sign in (codex login) with this HOME.", vars}
 		}
-		return fmt.Sprintf("Codex isn't signed in here (nothing in %s). Sign in (codex login) with this HOME.", where)
+		return Words{"Codex isn't signed in here (nothing in {file}). Sign in (codex login) with this HOME.", vars}
 	}
+	w := se.words()
 	switch {
 	case se.Setting.Mode == "ephemeral":
-		return se.Error() + ". Set cli_auth_credentials_store = \"file\" there and sign in again (codex login)."
+		w.Text += ". Set cli_auth_credentials_store = \"file\" there and sign in again (codex login)."
 	case se.Cause != nil:
-		return se.Error() + ". Allow magpie when macOS asks for the keychain (\"Always Allow\" lets /usr/bin/security read that item from then on, so macOS stops asking each time Codex changes it), or set cli_auth_credentials_store = \"file\" there and sign in again (codex login)."
+		w.Text += ". Allow magpie when macOS asks for the keychain (\"Always Allow\" lets /usr/bin/security read that item from then on, so macOS stops asking each time Codex changes it), or set cli_auth_credentials_store = \"file\" there and sign in again (codex login)."
+	default:
+		w.Text += ": here it reads only {file}. Set cli_auth_credentials_store = \"file\" there and sign in again (codex login)."
+		w.Vars["file"] = codexAuthPath()
 	}
-	return se.Error() + fmt.Sprintf(": here it reads only %s. Set cli_auth_credentials_store = \"file\" there and sign in again (codex login).", codexAuthPath())
+	return w
 }
 
 // liveLogin reads the account an agent is signed in to now.
@@ -1198,6 +1230,11 @@ func rememberLogins(force bool) {
 		ls = upsertLogin(ls, l)
 		changed = true
 	}
+	// the account pi's own login uses, brought up to the tokens pi
+	// renewed it to (pi_login.go)
+	if piReadBack(ls) {
+		changed = true
+	}
 	// every magpie run from a terminal is a new process, which the 30
 	// seconds above don't hold for: one that would only move Seen on, and
 	// that recently, writes nothing (#1674)
@@ -1435,6 +1472,9 @@ func loginsNow(agent string) []Login {
 		if !using {
 			if l.Agent != "claude" {
 				lg.Lapsed = l.Lapsed
+			}
+			if l.Agent == "codex" && l.Pi {
+				lg.Pi = true
 			}
 			if l.Agent == "codex" && l.AccessOnly {
 				lg.AccessOnly = true
@@ -1705,6 +1745,10 @@ func switchSavedLogin(agent, user string) (from string, _ error) {
 	if agent == "codex" && target.AccessOnly {
 		return "", fmt.Errorf(errCodexAccessOnlySwitch, target.User)
 	}
+	if agent == "codex" && piHolds(*target) {
+		// one refresh token, one holder: Codex and pi would each spend it
+		return "", fmt.Errorf(errPiHolds, target.User)
+	}
 	if agent == "claude" {
 		// as Claude Code keeps it, if it has run on the account beside the
 		// one it is signed in to; never one that can't be used, which
@@ -1952,8 +1996,8 @@ func nextOnForget(agent, user string) string {
 // Claude setup-token one, which Claude Code is switched to by the user
 // alone (claude_token_env.go: its allowance can't be read, so magpie
 // can't tell when to move off or back), nor a ChatGPT account Codex
-// keeps in another folder (codexHeldIn).
-func switchable(l Login) bool { return !l.Token && !l.AccessOnly && l.home == "" }
+// keeps in another folder (codexHeldIn), nor one pi uses (pi_login.go).
+func switchable(l Login) bool { return !l.Token && !l.AccessOnly && !l.Pi && l.home == "" }
 
 func forgetLogin(agent, user string) (signedOut bool, err error) {
 	loginsMu.Lock()

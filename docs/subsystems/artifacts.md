@@ -523,7 +523,18 @@ The viewer shell:
   ⌘↩ posts, ⌘⇧↩ sends to the agent picked.
 - `<page>/_api/shell?t=<shell token>` is its stream: `{"comments":true}`
   when threads change, in this process or another, and `{"version":n}`
-  when one is published, so a shell on the newest loads it.
+  when one is published, so a shell on the newest loads it and reloads
+  its list (which also carries `versions`, newest first, with `n`, `at`,
+  `label`, `agent` and `agentName` — no local paths).
+- Version switcher (requested on X): when an artifact has more than one
+  version (or is opened at a pinned version), the bar shows a `v<n>`
+  button beside Comments (after Add comments and Comments, before
+  Install as app). Its menu lists every version newest first with a
+  Latest tag on the newest, label, agent name (or "Saved from the page")
+  and relative time; picking an older version navigates to
+  `<base><id>@<n>/` and picking the newest navigates to `<base><id>/`
+  (unpinned, following future publishes), using `ShellConfig.Base`
+  (`/a/` locally, or `ArtifactViewer.At` when signed in to `magpie web`).
 
 The store and API:
 
@@ -927,7 +938,9 @@ the list's head, opens the app's menu (`openRowMenu`) with *Hide in
 panel*, which saves `panelArtHidden` (`POST /api/settings/panel-art`,
 kept through a save of the Settings page by `settingsapi.Merge`,
 `TestPanelArtHidden`). While it is set the tab isn't there and nothing is
-read. The first read waits for the settings: `load()` calls
+read. The tab goes and the status line says so at the click, before the
+write answers (chen on Discord, 12-18, of the Routing panel's Hide); a
+write that fails brings it back and says why. The first read waits for the settings: `load()` calls
 `window.panelArt` once the kept state is drawn and again with the fresh
 one, so a panel opened with it hidden reads nothing, and a show after the
 window brought it back reads again. Settings › General has a row beside

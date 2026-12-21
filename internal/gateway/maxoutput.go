@@ -69,22 +69,44 @@ func askedOutput(p provider.Provider, model string) int {
 // Anthropic's API for a model whose limit isn't known.
 const defaultMaxTokens = 16384
 
+// DshDefaultOutput is the defaultMaxTokens magpie puts on a DeepSeek Harness
+// llm-pi-ai route when no model on it whose maxTokens is omitted lists a
+// larger reply limit, and the cap a DSH request to a model of unknown output
+// limit is held to when a larger model shares the route (#9522, #10288).
+const DshDefaultOutput = 32768
+
+// withDshOutput lowers a DeepSeek Harness request's reply limit to p's
+// model's own published limit (askedOutput), or DshDefaultOutput when none
+// is known. Magpie omits per-model maxTokens on DSH's llm-pi-ai routes so
+// DSH reserves none before compacting, and raises the route's
+// defaultMaxTokens to the largest omitted model on it (#9522, #10288);
+// without this cap, a smaller or unknown model on the same route would be
+// sent that larger route default. A request asking for less (including a
+// per-model maxTokens the user typed into DSH) goes as it is, and a Max
+// output set in magpie is handled first by userOutput.
+func withDshOutput(p provider.Provider, model string, proto provider.Protocol, body []byte) []byte {
+	if bodyOutput(proto, body) <= 0 {
+		return body
+	}
+	limit := askedOutput(p, model)
+	if limit <= 0 {
+		limit = DshDefaultOutput
+	}
+	return withMaxOutput(proto, body, limit)
+}
+
 // withMaxOutput is body, in proto's words, asking for a reply of at most
 // limit tokens: a request that asks for more is lowered to limit, and
 // Anthropic's thinking budget, which must be under it, with it. A request
 // that asks for limit or less, or names no limit, goes as it is.
+//
+// The body is read with decodeJSONView, which knows a request's body
+// valid and split at its top level from the decodes before it: with
+// json.Unmarshal each request a group or a Max output lowered was checked
+// and walked again whole, its conversation included.
 func withMaxOutput(proto provider.Protocol, body []byte, limit int) []byte {
-	var v struct {
-		MaxTokens           int `json:"max_tokens"`
-		MaxCompletionTokens int `json:"max_completion_tokens"`
-		MaxOutputTokens     int `json:"max_output_tokens"`
-		Thinking            *struct {
-			Type   string `json:"type"`
-			Budget int    `json:"budget_tokens"`
-		} `json:"thinking"`
-		GenerationConfig map[string]any `json:"generationConfig"`
-	}
-	if limit <= 0 || json.Unmarshal(body, &v) != nil {
+	var v maxOutputAsk
+	if limit <= 0 || decodeJSONView(body, &v) != nil {
 		return body
 	}
 	fields := map[string]any{}
@@ -123,6 +145,20 @@ func withMaxOutput(proto provider.Protocol, body []byte, limit int) []byte {
 		return body
 	}
 	return withFields(body, fields)
+}
+
+// maxOutputAsk is what withMaxOutput reads of a request: the reply
+// limits each API names, Anthropic's thinking budget and Gemini's
+// generationConfig.
+type maxOutputAsk struct {
+	MaxTokens           int `json:"max_tokens"`
+	MaxCompletionTokens int `json:"max_completion_tokens"`
+	MaxOutputTokens     int `json:"max_output_tokens"`
+	Thinking            *struct {
+		Type   string `json:"type"`
+		Budget int    `json:"budget_tokens"`
+	} `json:"thinking"`
+	GenerationConfig map[string]any `json:"generationConfig"`
 }
 
 // replyLeft reads, from a refusal that counts the reply asked for in the

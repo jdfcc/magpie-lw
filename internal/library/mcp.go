@@ -103,6 +103,10 @@ type Server struct {
 	// off, for a server that reads its project from the folder it is
 	// started in, or keeps a session's state (#4382, cuipengcx90).
 	Hub string `json:"hub,omitempty"`
+	// PassClient opts this server in to receiving _meta["magpie/client"]
+	// (the calling agent/client name, never workspace roots) on tools/call
+	// through the MCP router (#10906).
+	PassClient bool `json:"passClient,omitempty"`
 	// Note is the user's own word on what the server is for (youyo.p on
 	// Discord: with many of them, which is which). Only the library keeps
 	// it, and a sync carries it; no agent is given it (TestNoteNeverGiven).
@@ -441,6 +445,19 @@ const (
 	// fmtFx is fx's ~/.fx/mcp.json (fx.go): a command with no type, a url
 	// with type http or sse, under "mcp" or mcpServers (key)
 	fmtFx
+	// fmtAnte is Ante's ~/.ante/mcp.json ($ANTE_HOME/mcp.json), the file
+	// shared by every profile that Ante reads and never writes: mcpServers
+	// of command/args/env or url/headers, no type or transport (v0.4 says
+	// to remove them), a url streamable HTTP and legacy SSE unsupported
+	// (docs.antigma.ai, extend/mcp)
+	fmtAnte
+	// fmtDeepTutor is Open DeepTutor's data/user/settings/mcp.json in its
+	// runtime home, the deployment's own servers: servers of a type
+	// (stdio, sse or streamableHttp) with command/args/env or url/headers,
+	// and a tool_timeout in seconds, 1 to 600. One name or value its
+	// pydantic model refuses empties the whole file for it (DeepTutor
+	// v1.7.7 deeptutor/services/mcp/config.py load_mcp_config)
+	fmtDeepTutor
 )
 
 // mcpFile is the file an agent keeps its user-wide MCP servers in.
@@ -508,7 +525,7 @@ func (f *mcpFile) key() string {
 		return f.Key
 	}
 	switch f.Format {
-	case fmtOi:
+	case fmtOi, fmtDeepTutor:
 		return "servers"
 	case fmtCodex, fmtHermes, fmtGrok, fmtFreehand:
 		return "mcp_servers"
@@ -524,6 +541,15 @@ func (f *mcpFile) key() string {
 	return "mcpServers"
 }
 
+// deeptutorServerName is a server name DeepTutor takes
+// (services/mcp/config.py _SERVER_NAME_RE): one it refuses empties its
+// whole mcp.json, the user's own servers with it (load_mcp_config).
+var deeptutorServerName = lazyre.New(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
+
+// errDeepTutorName is what the page says of a server whose name DeepTutor
+// can't take.
+var errDeepTutorName = errors.New("DeepTutor takes a server name that starts with a letter or digit, of at most 64 letters, digits, - and _")
+
 // supports says why the agent can't reach a server, or nil when it can.
 func (f *mcpFile) supports(s *Server) error {
 	if f.Format == fmtDesktop && s.Remote() {
@@ -536,7 +562,7 @@ func (f *mcpFile) supports(s *Server) error {
 			return errDesktopURL
 		}
 	}
-	if s.Transport == "sse" && (f.Format == fmtCodex || f.Format == fmtGoose || f.Format == fmtDsh || f.Format == fmtPiNative || f.Format == fmtGrok || f.Format == fmtCommandCode || f.Format == fmtZed || f.Format == fmtKiro || f.Format == fmtTrae || f.Format == fmtLiveAgent || f.Format == fmtPIDesktop || f.Format == fmtOi || f.Format == fmtFreehand) {
+	if s.Transport == "sse" && (f.Format == fmtCodex || f.Format == fmtGoose || f.Format == fmtDsh || f.Format == fmtPiNative || f.Format == fmtGrok || f.Format == fmtCommandCode || f.Format == fmtZed || f.Format == fmtKiro || f.Format == fmtTrae || f.Format == fmtLiveAgent || f.Format == fmtPIDesktop || f.Format == fmtOi || f.Format == fmtFreehand || f.Format == fmtAnte) {
 		return errNoSSE
 	}
 	if f.Format == fmtOi {
@@ -556,6 +582,9 @@ func (f *mcpFile) supports(s *Server) error {
 	}
 	if f.Format == fmtDsh && s.Name != "" && !dshServerName.MatchString(s.Name) {
 		return errDshName
+	}
+	if f.Format == fmtDeepTutor && s.Name != "" && !deeptutorServerName.MatchString(s.Name) {
+		return errDeepTutorName
 	}
 	if f.Format == fmtPIDesktop {
 		if s.Name != "" && !piDesktopIDRe.MatchString(s.Name) {
@@ -905,6 +934,15 @@ var callKeys = map[mcpFormat]callKey{
 	// request's (amazon-q-developer-cli custom_tool.rs, 120000 unless
 	// set)
 	fmtKiro: {key: "timeout", per: 1000},
+	// docs.antigma.ai extend/mcp: timeout, in milliseconds, how long one
+	// tool call may run (ten minutes when unset or 0)
+	fmtAnte: {key: "timeout", per: 1000},
+	// DeepTutor's tool_timeout, in seconds, how long one tool call may
+	// run: 30 unless set, 1 to 600, and a value past either end empties
+	// the whole file (services/mcp/config.py MCPServerConfig, manager.py
+	// call_tool), so magpie's own slow servers are given theirs, held to
+	// 600
+	fmtDeepTutor: {key: "tool_timeout", per: 1, most: 600, self: true},
 	// fx's operation_timeout_ms: how long a request may go without an
 	// answer, in milliseconds (mcp_host/config.zig idle_ms, five minutes
 	// unless set)
@@ -1318,15 +1356,34 @@ func (f *mcpFile) encode(s *Server) ordered {
 				add("env", oiRefs(s.Env))
 			}
 		}
-	case fmtKiro, fmtTrae, fmtFreehand:
+	case fmtKiro, fmtTrae, fmtFreehand, fmtAnte:
 		// as the docs show them: command/args/env, or url/headers — no
 		// type, the entry's shape saying which (kiro.dev/docs/mcp/
 		// configuration); an SSE server never comes this far. FreeHand's
-		// own example writes the same keys (freehand/mcp.py)
+		// own example writes the same keys (freehand/mcp.py), and Ante's
+		// docs (docs.antigma.ai, extend/mcp)
 		if s.Remote() {
 			add("url", s.URL)
 			optional("headers", s.Headers)
 		} else {
+			add("command", s.Command)
+			add("args", list(s.Args))
+			optional("env", s.Env)
+		}
+	case fmtDeepTutor:
+		// as DeepTutor's own settings page saves one, the type named:
+		// stdio, sse or streamableHttp (services/mcp/config.py
+		// MCPServerConfig); never a null, which its model refuses
+		if s.Remote() {
+			t := "streamableHttp"
+			if s.Transport == "sse" {
+				t = "sse"
+			}
+			add("type", t)
+			add("url", s.URL)
+			optional("headers", s.Headers)
+		} else {
+			add("type", "stdio")
 			add("command", s.Command)
 			add("args", list(s.Args))
 			optional("env", s.Env)
@@ -1729,15 +1786,39 @@ func (f *mcpFile) decode(name string, m map[string]any) (*Server, bool) {
 		} else {
 			local(str(m, "command"), m["args"], env)
 		}
-	case fmtKiro, fmtTrae, fmtFreehand:
+	case fmtKiro, fmtTrae, fmtFreehand, fmtAnte:
 		// a url is streamable HTTP: the docs give no way to name SSE
 		// (kiro.dev/docs/mcp/configuration), so no transport in the entry
 		// is read as one; FreeHand speaks streamable HTTP to a url too
-		// (freehand/mcp.py)
+		// (freehand/mcp.py), and so does Ante, which ignores a type or
+		// transport (docs.antigma.ai, extend/mcp)
 		if u := str(m, "url"); u != "" {
 			remote("http", u, m["headers"])
 		} else {
 			local(str(m, "command"), m["args"], m["env"])
+		}
+	case fmtDeepTutor:
+		// the type DeepTutor works out (MCPServerConfig.resolved_type): the
+		// one named, else a command is stdio and a url SSE when it ends in
+		// /sse, streamable HTTP otherwise
+		t, u, c := str(m, "type"), strings.TrimSpace(str(m, "url")), strings.TrimSpace(str(m, "command"))
+		if t == "" {
+			switch {
+			case c != "":
+				t = "stdio"
+			case strings.HasSuffix(strings.TrimRight(u, "/"), "/sse"):
+				t = "sse"
+			case u != "":
+				t = "streamableHttp"
+			}
+		}
+		switch t {
+		case "stdio":
+			local(c, m["args"], m["env"])
+		case "sse":
+			remote("sse", u, m["headers"])
+		case "streamableHttp":
+			remote("http", u, m["headers"])
 		}
 	case fmtOpenClaw:
 		// streamable HTTP when the transport (or the type alias `openclaw
@@ -2093,9 +2174,17 @@ var owned = map[mcpFormat][]string{
 	// FreeHand reads neither a type nor a transport: the entry's shape
 	// says which, and a url is streamable HTTP (freehand/mcp.py)
 	fmtFreehand: {"url", "headers", "command", "args", "env"},
+	// enabled_tools and a timeout magpie didn't write (callKeys) are the
+	// user's; Ante ignores a type or transport, and its v0.4 notes say to
+	// remove them (docs.antigma.ai, start/update)
+	fmtAnte: {"type", "transport", "url", "headers", "command", "args", "env"},
 	// description and oauth are the user's; a type or transport names
 	// only SSE to oi, which it refuses
 	fmtOi: {"type", "transport", "url", "headers", "command", "args", "env"},
+	// cwd, enabled, enabled_tools, disabled_tools, auth, catalog_entry,
+	// allow_private_network and a tool_timeout magpie didn't write are
+	// the user's, set in DeepTutor's settings
+	fmtDeepTutor: {"type", "url", "headers", "command", "args", "env"},
 	// enabled, and the id's description, docsUrl, cwd, timeoutMs,
 	// workspaceRoots, policy and auth, are the user's
 	fmtLiveAgent: {"transport", "url", "headers", "command", "args", "env"},

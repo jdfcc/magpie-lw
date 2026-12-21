@@ -123,6 +123,10 @@
     set(!g.folded);
     try { await api("providers/groups/fold", id ? { id, folded: !g.folded } : { ungrouped: true, folded: !g.folded }); } catch (e) { set(g.folded); statusErr(e); }
   }
+  window.pvUnfoldGroup = (id) => {
+    const g = id ? groups().find((x) => x.id === id) : { folded: !!providers.providerUngroupedFolded };
+    if (g?.folded) fold(id);
+  };
   // named: a group's name box (renameIn's) refuses the name the providers
   // in none go by, in this language or English, and says why: Enter keeps
   // the box open, a blur leaves the name as it was. A group that already
@@ -289,7 +293,7 @@
       if (!it.isConnected) return finish(false);
       const dt = Math.min(32, last ? time - last : 16), speed = sc.speedAt(y);
       last = time;
-      if (speed) sc.scroll.scrollTop += speed * dt * .6;
+      if (speed) sc.by(speed * dt * .6);
       it.style.top = y - grab + "px";
       const to = aim(y, slot);
       if (to && !same(to)) slide(() => place(to), it);
@@ -354,8 +358,12 @@
         undo.reverse().forEach((f) => f());
       }
       providerArranging = false;
-      then?.();
-      if (accountRenderPending && !accountArranging) { accountRenderPending = false; renderProviders(); }
+      // what waited for the drag is drawn with it, where the page was let go
+      const done = () => {
+        then?.();
+        if (accountRenderPending && !accountArranging) { accountRenderPending = false; renderProviders(); }
+      };
+      if (on) sc.drop(done); else done();
       dragDone(handle, ev);
     };
     const off = dragListen(handle, move, finish);

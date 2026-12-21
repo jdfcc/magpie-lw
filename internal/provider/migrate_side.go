@@ -139,7 +139,7 @@ func init() {
 
 	movers[CommandCodePlanID] = &mover{
 		pkg:    "@magpie-community/opencode-commandcode-auth",
-		min:    "0.1.31", // 0.1.31: speak as command-code 1.96.1 with x-cli-surface: cli and /v1/* CLI routes so Go keys pass Command Code's >= 1.96.0 gate (plugins#2531); earlier mins in git history
+		min:    "0.1.34", // 0.1.34: a model on chat and Responses lists both, so a Responses client goes native; earlier mins in git history
 		agents: []string{CommandCodePlanID},
 		out: func() ([]Moving, error) {
 			var out []Moving
@@ -210,7 +210,7 @@ func init() {
 	// the plugin reads cursor-agent's token as the built-in does.
 	movers["cursor"] = &mover{
 		pkg:    "@magpie-community/opencode-cursor-auth",
-		min:    "0.2.87", // 0.2.87: a sign-in with the account the Cursor desktop app is signed in to, read from its state.vscdb (Discord); the reasons for earlier mins are in this line's git history
+		min:    "0.2.88", // 0.2.88: cursor-agent's sign-in read from the OS secret store (Windows auth.dpapi, Linux Secret Service), and cursor-agent.cmd run through cmd.exe (plugins#2598); the reasons for earlier mins are in this line's git history
 		agents: []string{"cursor"},
 		out: func() ([]Moving, error) {
 			if CursorExecutable() == "" || cursorSignedOut() {

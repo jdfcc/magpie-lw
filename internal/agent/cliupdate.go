@@ -9,6 +9,7 @@ package agent
 // the version is shown and nothing offered.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -137,19 +138,23 @@ var cliSpecs = map[string]cliSpec{
 	// the latest, which Claude Code tells a brew user to move to
 	"claude": {npm: []string{"@anthropic-ai/claude-code"}, brew: []string{"claude-code", "claude-code@latest"}, scripts: true,
 		self: func(bin, real string) []string {
-			// ~/.local/bin/claude → ~/.local/share/claude/versions/2.1.3;
-			// on Windows the binary itself, in ~/.local/bin
-			if strings.Contains(real, "/.local/share/claude/versions/") || strings.HasSuffix(strings.ToLower(real), "/.local/bin/claude.exe") {
+			// ~/.local/bin/claude → ~/.local/share/claude/versions/2.1.3,
+			// or $XDG_DATA_HOME/claude/versions/…, where Claude Code puts
+			// them with XDG_DATA_HOME set (and how it tells its own native
+			// install: a link into a claude/versions folder); on Windows
+			// the binary itself, in ~/.local/bin
+			if strings.Contains(real, "/claude/versions/") || strings.HasSuffix(strings.ToLower(real), "/.local/bin/claude.exe") {
 				return []string{bin, "update"}
 			}
 			return nil
 		}},
 	"codex": {npm: []string{"@openai/codex"}, brew: []string{"codex"},
 		self: func(bin, real string) []string {
-			// its standalone installer's ~/.codex/packages/standalone/releases/…,
+			// its standalone installer's ~/.codex/packages/standalone/releases/…
+			// ($CODEX_HOME/packages/standalone with CODEX_HOME set),
 			// reached on Windows through install.ps1's junctions
 			// (%LOCALAPPDATA%\Programs\OpenAI\Codex\bin → …\current\bin)
-			if strings.Contains(real, "/.codex/packages/standalone/") {
+			if strings.Contains(real, "/packages/standalone/") {
 				return []string{bin, "update"}
 			}
 			return nil
@@ -208,6 +213,17 @@ var cliSpecs = map[string]cliSpec{
 	"grok": {at: ".grok/bin/grok", latest: grokLatest, brew: []string{"grok-build"},
 		self: func(bin, real string) []string {
 			if l := strings.ToLower(real); strings.Contains(l, "/.grok/bin/") || strings.Contains(l, "/.grok/downloads/") {
+				return []string{bin, "update"}
+			}
+			return nil
+		}},
+	// ante: install.sh puts its own binary in ~/.ante/bin, which ante
+	// update replaces from the channel's manifest; brew install
+	// antigmalabs/tap/ante is the tap's ante formula (docs.antigma.ai,
+	// start/update)
+	"ante": {latest: anteLatest, brew: []string{"ante"},
+		self: func(bin, real string) []string {
+			if strings.Contains(strings.ToLower(real), "/.ante/bin/") {
 				return []string{bin, "update"}
 			}
 			return nil
@@ -295,6 +311,9 @@ type updater struct {
 	// wsl is the distro the CLI is in and the update runs in, "" for this
 	// machine's (cliupdate_wsl.go)
 	wsl string
+	// out is told what the update prints as it prints it (the row's last
+	// line, liveOut), nil for none
+	out io.Writer
 }
 
 // shown is the update as a person would type it.
@@ -441,12 +460,25 @@ func fromNodeModules(pkg string, scripts bool, bin, real string) *updater {
 			}
 		}
 		return &updater{via: "bun", pkg: pkg, cmd: withScripts([]string{bun, "add", "-g"}, "bun", pkg, scripts)}
-	case strings.Contains(lower, "/pnpm/") || strings.Contains(lower, "/.pnpm/"):
+	case strings.Contains(lower, "/pnpm/") || strings.Contains(lower, "/.pnpm/") || modules == "" && shimSays(bin, "/.pnpm/"):
+		// the last: pnpm's shim in a PNPM_HOME of another name
+		// (~/.pnpm-global), naming its store (global/5/.pnpm/…). The pnpm a
+		// terminal runs, else the one pnpm's own installer put beside it.
 		pnpm, err := proc.Look("pnpm")
 		if err != nil {
-			return nil
+			if pnpm = filepath.Join(filepath.Dir(bin), exe("pnpm")); !isFile(pnpm) {
+				return nil
+			}
 		}
-		return &updater{via: "pnpm", pkg: pkg, cmd: withScripts([]string{pnpm, "add", "-g"}, "pnpm", pkg, scripts)}
+		u := &updater{via: "pnpm", pkg: pkg, cmd: withScripts([]string{pnpm, "add", "-g"}, "pnpm", pkg, scripts)}
+		if d := filepath.Dir(bin); modules == "" && isDir(filepath.Join(d, "global")) {
+			// the shim's folder is pnpm's global bin (PNPM_HOME, its
+			// store in global/): pnpm add -g refuses to run without it
+			// set and on PATH, and a GUI launch has neither
+			// (ERR_PNPM_NO_GLOBAL_BIN_DIR); updateEnv gives it both
+			u.path = d
+		}
+		return u
 	case strings.Contains(lower, "/.volta/") || strings.Contains(lower, "/yarn/") || strings.Contains(lower, "/.yarn/"):
 		return nil // installed by a manager of its own, which magpie leaves to it
 	}
@@ -474,11 +506,11 @@ func fromNodeModules(pkg string, scripts bool, bin, real string) *updater {
 		// prefix was left there (新v学员 on Discord)
 		u.admin = true
 	}
-	if isFile(npm) {
+	if isFile(npm) && !staleNPMShim(npm) {
 		u.path = filepath.Dir(npm) // its own node, not another on PATH
 	} else {
 		var err error
-		if npm, err = proc.Look("npm"); err != nil {
+		if npm, err = lookWorkingNPM(); err != nil {
 			return nil
 		}
 	}
@@ -523,17 +555,68 @@ func bunxNames(bin, pkg string) bool {
 	return strings.Contains(named, "node_modules/"+pkg+"/")
 }
 
+// lookWorkingNPM finds npm on PATH, skipping a leftover Windows cmd-shim
+// whose relative node_modules/npm/bin/npm-cli.js is gone by falling back
+// to the npm.cmd beside node on PATH (#10562).
+func lookWorkingNPM() (string, error) {
+	npm, err := proc.Look("npm")
+	if err != nil {
+		return "", err
+	}
+	if !staleNPMShim(npm) {
+		return npm, nil
+	}
+	// The same leftover can come first on PATH, ahead of Node's npm.
+	node, err := proc.Look("node")
+	if err != nil {
+		return "", err
+	}
+	npm = filepath.Join(filepath.Dir(node), "npm.cmd")
+	if !isFile(npm) || staleNPMShim(npm) {
+		return "", os.ErrNotExist
+	}
+	return npm, nil
+}
+
+// npm installed globally on Windows can leave npm.cmd behind when its
+// package is removed. Only its own cmd-shim or bundled npm.cmd needs this
+// relative target.
+func staleNPMShim(bin string) bool {
+	return staleNPMShimAt(bin, runtime.GOOS)
+}
+
+func staleNPMShimAt(bin, goos string) bool {
+	if goos != "windows" || !strings.EqualFold(filepath.Ext(bin), ".cmd") {
+		return false
+	}
+	const target = "node_modules/npm/bin/npm-cli.js"
+	_, err := os.Stat(filepath.Join(filepath.Dir(bin), target))
+	if !os.IsNotExist(err) {
+		return false
+	}
+	text := strings.ToLower(shimText(bin))
+	return strings.Contains(text, `"%dp0%/`+target+`"`) ||
+		strings.Contains(text, `%~dp0/`+target) ||
+		strings.Contains(text, `%~dp0`+target)
+}
+
 // shimNames says whether bin is a small script naming pkg's folder.
-func shimNames(bin, pkg string) bool {
+func shimNames(bin, pkg string) bool { return shimSays(bin, "node_modules/"+pkg+"/") }
+
+// shimSays says whether bin is a small script with what in it, its
+// backslashes read as slashes.
+func shimSays(bin, what string) bool { return strings.Contains(shimText(bin), what) }
+
+func shimText(bin string) string {
 	st, err := os.Stat(bin)
 	if err != nil || st.Size() > 64<<10 {
-		return false
+		return ""
 	}
 	b, err := os.ReadFile(bin)
 	if err != nil {
-		return false
+		return ""
 	}
-	return strings.Contains(strings.ReplaceAll(string(b), `\`, "/"), "node_modules/"+pkg+"/")
+	return strings.ReplaceAll(string(b), `\`, "/")
 }
 
 func exe(name string) string {
@@ -779,6 +862,59 @@ func grokLatest() string {
 		}
 		return "", err
 	})
+}
+
+// anteReleases is where Ante's install.sh and ante update read a channel's
+// manifest (<base><channel>/manifest.json); a var so tests can serve one.
+var anteReleases = "https://download.ante.run/channels/"
+
+// anteLatest is the newest Ante of the channel it follows, as ante update
+// reads it: "channel" in its settings.json, stable when empty, missing or
+// the retired "latest" (docs.antigma.ai, start/update). Nightly's versions
+// are builds (v20261215-0724-014006c), not numbers a release can be told
+// newer than, so its newest is left unknown, as is any other channel's.
+func anteLatest() string {
+	dir := appdir.Getenv("ANTE_HOME")
+	if dir == "" {
+		home, _ := os.UserHomeDir()
+		dir = filepath.Join(home, ".ante")
+	}
+	channel, _ := edit.GetJSON(filepath.Join(dir, "settings.json"), "channel")
+	switch strings.TrimSpace(channel) {
+	case "", "stable", "latest":
+	default:
+		return ""
+	}
+	return latests.get("ante:stable", "", latestFresh, 15*time.Minute, func() (string, error) {
+		return manifestVersion(anteReleases + "stable/manifest.json")
+	})
+}
+
+// manifestVersion is the version a release manifest names:
+// {"version":"v0.4.9","binaries":{…}}.
+func manifestVersion(url string) (string, error) {
+	c := &http.Client{Timeout: 8 * time.Second}
+	req, _ := http.NewRequest("GET", url, nil)
+	req.Header.Set("User-Agent", "magpie")
+	resp, err := source.Do(c, req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("%s answered %s", url, resp.Status)
+	}
+	var m struct {
+		Version string `json:"version"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&m); err != nil {
+		return "", fmt.Errorf("%s: %w", url, err)
+	}
+	v := strings.TrimSpace(m.Version)
+	if v == "" || parseVersion(" "+v) != strings.TrimPrefix(v, "v") {
+		return "", fmt.Errorf("%s: no version", url)
+	}
+	return strings.TrimPrefix(v, "v"), nil
 }
 
 // channelVersion is the version a release channel's pointer file names.
@@ -1122,14 +1258,22 @@ func (e *AdminError) Error() string {
 
 func (e *AdminError) Unwrap() error { return e.Err }
 
-// runUpdate runs an update with nothing to answer it; a var so tests never
-// run a real one.
+// runUpdate runs an update with nothing to answer it, and says what it
+// printed, which u.out is told as it comes; a var so tests never run a
+// real one.
 var runUpdate = func(ctx context.Context, u *updater) ([]byte, error) {
 	cmd := proc.CommandContext(ctx, u.cmd[0], u.cmd[1:]...)
 	cmd.Stdin = nil
 	cmd.Dir, _ = os.UserHomeDir()
 	cmd.Env = updateEnv(u)
-	return cmd.CombinedOutput()
+	var b bytes.Buffer
+	w := io.Writer(&b)
+	if u.out != nil {
+		w = io.MultiWriter(&b, u.out)
+	}
+	cmd.Stdout, cmd.Stderr = w, w
+	err := cmd.Run()
+	return b.Bytes(), err
 }
 
 // npmEnv is env with the npm registry in use told to npm where it
@@ -1138,8 +1282,9 @@ var npmEnv = plugin.NPMEnv
 
 // updateEnv is the environment an update runs in: the proxy magpie's own
 // requests take (a SOCKS5 one bridged for bun, which can't use it: #1409),
-// npm's and pnpm's registry the one in use (npmEnv, #8233), and u's PATH
-// first.
+// npm's and pnpm's registry the one in use (npmEnv, #8233), u's PATH
+// first, and pnpm's global bin (PNPM_HOME) where the CLI's shim is when
+// magpie wasn't started with one.
 func updateEnv(u *updater) []string {
 	env := netproxy.Env(os.Environ())
 	switch u.via {
@@ -1147,6 +1292,9 @@ func updateEnv(u *updater) []string {
 		env = netproxy.EnvForBun(env)
 	case "npm", "pnpm":
 		env = npmEnv(env)
+	}
+	if u.via == "pnpm" && u.path != "" && os.Getenv("PNPM_HOME") == "" {
+		env = append(env, "PNPM_HOME="+u.path)
 	}
 	if u.path != "" {
 		for i, kv := range env {
@@ -1218,6 +1366,9 @@ func (a *Agent) UpdateCLI() (CLI, error) {
 			u.cmd = append(u.cmd, v)
 		}
 	}
+	live, done := startLive(a.ID, u.shown())
+	defer done()
+	u.out = live
 	ctx, cancel := context.WithTimeout(context.Background(), updateTimeout)
 	defer cancel()
 	if updateGOOS == "windows" && (u.via == "npm" || u.via == "bun" || u.via == "pnpm") {
@@ -1246,7 +1397,7 @@ func (a *Agent) UpdateCLI() (CLI, error) {
 		if msg == "" || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			msg = strings.TrimSpace(msg + " " + err.Error())
 		}
-		return c, fmt.Errorf("%s: %s", u.shown(), msg)
+		return c, &UpdateError{Command: u.shown(), Output: tail(out), msg: fmt.Sprintf("%s: %s", u.shown(), msg)}
 	}
 	if updateGOOS == "windows" && !isFile(bin) {
 		// npm took the old shims away and stopped before it wrote the new
@@ -1256,7 +1407,7 @@ func (a *Agent) UpdateCLI() (CLI, error) {
 		return c, fmt.Errorf("%s was updated, but %s is gone (a copy of it still running keeps %s from finishing): quit it, and %s", a.Name, bin, u.via, mendHint(u, c.Version))
 	}
 	if c.Update && c.Version == before {
-		return c, fmt.Errorf("%s is still %s after %s; %s is out", a.Name, c.Version, u.shown(), c.Latest)
+		return c, &UpdateError{Command: u.shown(), Output: tail(out), msg: fmt.Sprintf("%s is still %s after %s; %s is out", a.Name, c.Version, u.shown(), c.Latest)}
 	}
 	// the package says its new version, but that isn't the CLI running: npm
 	// leaves out an optional dependency it couldn't fetch and still exits 0,
@@ -1274,6 +1425,7 @@ func (a *Agent) UpdateCLI() (CLI, error) {
 		}
 		again.cmd[len(again.cmd)-1] = u.pkg + "@" + at
 		again.cmd = append(again.cmd, "--include=optional")
+		live.setCommand(again.shown())
 		if _, err := runUpdate(ctx, &again); err == nil {
 			versions.forget(real)
 			shimTargets.forget(bin)

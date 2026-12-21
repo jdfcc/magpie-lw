@@ -361,6 +361,9 @@ func setModelReasonless(ref string, on bool) (bool, error) {
 // Reasonless reports whether the user said pid's model takes no reasoning
 // ask (SetModelReasonless).
 func Reasonless(pid, model string) bool {
+	if s := heldSettingsRef(); s != nil {
+		return s.ModelReasonless[pid+"/"+model]
+	}
 	return heldSettings().ModelReasonless[pid+"/"+model]
 }
 
@@ -570,10 +573,30 @@ func (p Provider) decideSetModels() []catalog.Model {
 	return out
 }
 
+// WithModelAPIs returns a copy of p whose per-model API overrides take
+// precedence over saved settings for in-memory probes (testing a model in the
+// editor after changing its API and before clicking Save). An empty protocol
+// clears a saved override back to Auto.
+func (p Provider) WithModelAPIs(apis map[string]Protocol) Provider {
+	if len(apis) == 0 {
+		return p
+	}
+	p.modelAPIs = maps.Clone(apis)
+	return p
+}
+
 // apiSet is the API the user set model to be asked on, false with
 // none.
 func (p Provider) apiSet(model string) (Protocol, bool) {
-	proto := Protocol(heldSettings().ModelAPIs[p.ID+"/"+model])
+	if proto, ok := p.modelAPIs[model]; ok {
+		return proto, proto != ""
+	}
+	var proto Protocol
+	if s := heldSettingsRef(); s != nil {
+		proto = Protocol(s.ModelAPIs[p.ID+"/"+model])
+	} else {
+		proto = Protocol(heldSettings().ModelAPIs[p.ID+"/"+model])
+	}
 	return proto, proto != ""
 }
 
@@ -863,7 +886,7 @@ func setModelSame(ref, same string) (bool, error) {
 // (StudyingPython on X). It is in KeyRatesKey, as the request index's own
 // files are what its disk cache is named by (rowSource).
 func priceLinksKey() string {
-	same := settings.Shared().ModelSameAs
+	same := heldSettings().ModelSameAs
 	if len(same) == 0 {
 		return ""
 	}
@@ -913,7 +936,7 @@ func SetPriceLike(model, like string) error {
 
 // ImageOverride is the user's answer for whether pid's model takes images.
 func ImageOverride(pid, model string) (bool, bool) {
-	return ImageOverrideIn(settings.Shared(), pid, model)
+	return ImageOverrideIn(heldSettings(), pid, model)
 }
 
 // ImageOverrideIn is ImageOverride from settings s already read: a list of
@@ -1188,9 +1211,13 @@ func countNames(es []Entry) map[string]NameCount {
 // shows ("" every agent's), for magpie's window to say what a group or a
 // model is called there: the Routing page said a group named as a model
 // was listed as its name alone, under Off, while the agents' lists said
-// "GPT 6.1 Sol · routing group" (an X user).
+// "GPT 6.1 Sol · routing group" (an X user). Kept with the catalog it
+// counts (keptOf), shared and only for reading: counted again for every
+// Providers poll, it was ~6% of what the page allocated.
 func NamesListed(agent string) map[string]NameCount {
-	return countNames(catalogKept(agent).shown)
+	return keptOf("names-listed\x00"+agent, func() map[string]NameCount {
+		return countNames(catalogKept(agent).shown)
+	})
 }
 
 // idLabels are Labels by the ids models are asked for by (SuffixID,

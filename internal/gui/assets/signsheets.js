@@ -5,6 +5,20 @@
 // riskNoteOf
 import "./riskmark.js";
 
+// A Copilot account with data residency signs in at <name>.ghe.com (#723).
+const GHE_HOST = /^(https?:\/\/)?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.ghe\.com\/?$/i;
+
+// A sign-in goes through its account's proxy (#1663); another can be
+// picked. proxyShown hides the name and password. modelorder.js names
+// proxies too, and imports this file for it.
+window.proxyShown = function (u) {
+  if (String(u || "").startsWith("@")) return savedProxyName(u);
+  return String(u || "").replace(/^([a-z][a-z0-9+.-]*:\/\/)[^@/]*@/i, "$1");
+};
+window.proxyName = function (v) {
+  return !v ? t("Global proxy") : v === "direct" ? t("Direct") : proxyShown(v);
+};
+
 // Copilot's enterprise on GHE.com: its host, asked before its sign-in starts
 window.copilotGHESheet = function () {
   const box = el("div", "signing copilot-ghe");
@@ -326,4 +340,12 @@ window.signProxyRow = function (sub, tt, acts = el("span", "acts"), late) {
   if (signing.askProxy) tt.append(signInProxyForm(sub));
   const line = signTestLine(sub);
   if (line) tt.append(line);
+};
+
+// cliGot: how far the download of the CLI a sign-in installs first is,
+// under "Installing {cli}…" (tmr11235 on X: OpenCode is 113 MB, and the
+// spinner alone read as stuck)
+window.cliGot = function (tt, st) {
+  const done = fmtBytes(st.installDone), total = fmtBytes(st.installTotal);
+  tt.append(el("span", "s cli-got", st.installTotal > 0 ? t("{done} of {total} downloaded", { done, total }) : t("{done} downloaded", { done })));
 };

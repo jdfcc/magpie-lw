@@ -5,13 +5,14 @@
 // (GET /v1/magpie/library), so with no agent here, or in gateway mode, the
 // Library has Instructions and Skills beside MCP: the sets and the skills,
 // the line saying who takes them, the box to install one, and nothing of
-// agents (no chips, no agents' own skills, no projects, no Agents list).
+// agents (no chips, no agents' own skills or part for them, no projects,
+// no Agents list).
 // The page still opens on MCP unless the reader picked another tab. In
 // every language, both engines, the app with no agents at 1100px and a
 // browser in gateway mode at 420px: no sideways scroll, no native select.
 // No backend: the API is faked here.
 // new_niu_ma on X: in the Docker instance the Skills tab had no Update by
-// themselves. Under the list, Advanced holds it with no agent here too
+// themselves. In the Skill router's part, Advanced holds it with no agent here too
 // (what it fetches again is what the other magpies take), and none of the
 // agents' settings: how and where they get skills, an agent's own by the
 // same name. Switched on, it posts at once, with no sheet about agents.
@@ -38,6 +39,7 @@ const fixture = (st) => ({
   projects: st.gateway ? [{ path: `${HOME}/code/app`, skills: { pdf: ["claude"] } }] : [],
   problems: [], foundServers: [], servers: [],
   autoUpdateSkills: !!st.on,
+  skillRouter: !!st.router,
   // left from agents this page doesn't show: not counted, not asked about
   ...st.gateway ? { copySkills: true, skillOwnWay: "", sameNameSkills: [{ name: "pdf", same: false, given: ["claude"], path: `${HOME}/.claude/skills/pdf`, libPath: `${HOME}/.magpie/library/skills/pdf` }] } : {},
 });
@@ -67,6 +69,10 @@ function server(lang, st) {
       st.posts.push(body);
       st.on = body.on;
       return json({ ...fixture(st), result: { changed: [], updated: [] } });
+    }
+    if (url.pathname === "/api/library/skills/router") {
+      st.router = req.postDataJSON().on;
+      return json({ ...fixture(st), result: { changed: [] } });
     }
     if (url.pathname === "/api/plugins") return json({ plugins: [] });
     if (url.pathname === "/api/usage/quotas") return json([]);
@@ -134,6 +140,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
         // Skills: the skill, who takes it, and nothing of agents
         await pick(page, w("Skills"));
+        // its parts: no In your agents with no agent here; the library's opened
+        const seg = (k) => v.locator(`.lib-skillparts .opt[data-seg="${k}"]`);
+        await seg("library").waitFor();
+        assert.deepEqual(await v.locator(".lib-skillparts .opt").evaluateAll((os) => os.map((o) => o.dataset.seg)), ["router", "library", "discover"], `${where}: the parts`);
+        await seg("library").click();
+        await v.locator(".lib-intro").first().waitFor();
         await page.waitForFunction(() => !!document.querySelector("#view-library .lib-row:not(.lib-hub)"));
         assert.equal(await tabName(v), w("Skills"));
         assert.equal((await v.locator(".lib-intro").first().textContent()).trim(), w("A magpie on another computer that adds this one as a provider, with Use its skills and prompts on, takes these skills and gives them to its agents."), where);
@@ -141,11 +153,16 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await v.locator(".lib-ag").count(), 0, `${where}: agent chips`);
         let text = await v.textContent();
         for (const gone of [w("In your agents"), w("Project skills"), "Claude Code", "agent-own"]) assert.ok(!text.includes(gone), `${where}: ${gone} is shown`);
-        assert.ok(await v.locator('.mk[data-market="skills"]').count(), `${where}: no Discover`);
         assert.equal(await page.locator("select").count(), 0);
         assert.deepEqual(await sideways(page), [], `${where}: sideways scroll, skills`);
+        // Discover, a part of its own
+        await seg("discover").click();
+        await v.locator('.mk[data-market="skills"]').waitFor();
+        assert.deepEqual(await sideways(page), [], `${where}: sideways scroll, Discover`);
 
-        // Advanced under the list: Update by themselves, and nothing of agents
+        // Advanced in the router's part: Update by themselves, and nothing of agents
+        await seg("router").click();
+        await v.locator(".lib-skillrouter").waitFor();
         const more = v.locator(".lib-skillmore");
         await more.waitFor({ state: "attached" });
         assert.equal(await more.evaluate((d) => d.open), false, `${where}: Advanced open with the switch off`);
@@ -161,6 +178,17 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.waitForFunction(() => document.querySelector('#view-library .lib-skillauto [role="switch"]')?.getAttribute("aria-checked") === "true");
         assert.equal(await page.locator(".lib-ownwayask").count(), 0, `${where}: asked about agents' own skills`);
         assert.deepEqual(st.posts, [{ on: true }], where);
+
+        // With Skill router on too, still one Advanced fold holding both rows (#9872)
+        await v.locator('.lib-skillrouter [role="switch"]').evaluate((e) => { e.scrollIntoView({ block: "center" }); e.click(); });
+        await more.locator("input.lib-routername").waitFor();
+        assert.equal(await v.locator("details.adv-fold").count(), 1, `${where}: one Advanced fold with router on`);
+        assert.equal(await v.locator(".lib-routermore").count(), 0, `${where}: no duplicate router fold`);
+        const nb = await more.locator(".lib-routername-list").boundingBox();
+        const ab = await more.locator(".lib-skillauto").boundingBox();
+        assert.ok(ab.y - (nb.y + nb.height) >= 10, `${where}: gap between router name and auto-update cards: ${ab.y - (nb.y + nb.height)}`);
+        for (const gone of ["#lib-skillhow", "#lib-skillwhere", ".lib-ownway"]) assert.equal(await more.locator(gone).count(), 0, `${where}: ${gone} is shown with router on`);
+        assert.deepEqual(await sideways(page), [], `${where}: sideways scroll, Advanced with router on`);
 
         // Instructions: the sets, who takes them, and no Agents list
         await pick(page, w("Instructions"));

@@ -190,6 +190,11 @@ func (f *mcpFile) refsOf() envSyntax {
 		// (#1435): the server got the token, and with the variable unset
 		// dsh left the server out, saying its config is invalid.
 		return envSyntax{refDsh, refDsh}
+	case fmtAnte:
+		// Ante fills ${NAME} and ${NAME:-default} in command, each of args,
+		// env and headers values and url as a server connects, and fails a
+		// server with one unset and no default (docs.antigma.ai, extend/mcp)
+		return envSyntax{refDollar, refDollar}
 	case fmtKiro:
 		// Kiro expands ${VARIABLE_NAME} in mcp.json as it reads it
 		// (kiro.dev/docs/mcp/configuration), the ones its Mcp Approved Env
@@ -235,7 +240,10 @@ func (f *mcpFile) refsOf() envSyntax {
 	// whole file, every setting with it (docs/gateway/configuration.md),
 	// so a server that references one isn't written there. Devin's docs name ${env:NAME} for OAuth
 	// fields only (extensibility/mcp/configuration.mdx), so its headers
-	// and env aren't known to read one.
+	// and env aren't known to read one. DeepTutor fills only its own
+	// ${secret:server/field}, from its secrets store, and passes ${NAME}
+	// on as written (v1.7.7 services/mcp/manager.py _materialize,
+	// secrets.py).
 	return envSyntax{}
 }
 

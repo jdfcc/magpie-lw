@@ -58,7 +58,7 @@ function serve(lang, panel, asked, copied) {
   };
 }
 
-const KEYS = ["Hide accounts", "Accounts hidden", "Mask the accounts on every page — email addresses, account names, and the addresses you gave providers — for a screenshot to share", "Accounts are masked for a screenshot — click to show them", "Email addresses, account names, and the addresses you gave providers are blurred on every page, for a screenshot to share"];
+const KEYS = ["Hide accounts", "Accounts hidden", "Mask the accounts on every page — email addresses, account names, and the names and addresses you gave providers — for a screenshot to share", "Accounts are masked for a screenshot — click to show them", "Email addresses, account names, and the names and addresses you gave providers are blurred on every page, for a screenshot to share"];
 const BTNS = { routing: "#rtMask", usage: "#usageMask", providers: "#pvMask" };
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
@@ -155,21 +155,16 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await page.evaluate(() => localStorage.getItem("magpie.maskEmails")), "1");
         assert.equal(await page.evaluate(() => localStorage.getItem("magpie.maskProviders")), null);
 
-        // placed as Routing's: in the page's head row, after the search,
-        // with Add provider last; in a narrow window the tools are a row
-        // and the search a line of its own under them, across the page
-        // (German's "Konten verborgen" leaves Add provider a line of its
-        // own, under the rest, at the right)
-        const box = await page.locator("#pvMask").boundingBox(), q = await page.locator("#pvQ").boundingBox();
-        const add = await page.locator("#addProvider").boundingBox();
-        const row = Math.abs((box.y + box.height / 2) - (add.y + add.height / 2)) < 4;
-        if (width > 900 || lang !== "de") assert.ok(row, `beside Add provider: ${JSON.stringify([box, add])}`);
-        if (row) assert.ok(box.x + box.width <= add.x + 1, `before Add provider: ${JSON.stringify([box, add])}`);
-        else assert.ok(add.y >= box.y + box.height - 1 && add.x + add.width >= width - 24, `Add provider under it, at the right: ${JSON.stringify([box, add])}`);
-        if (width > 900) {
+        // placed in the page's head row: beside the search box on wide windows,
+        // and on the actions line above the full-width search on narrow ones
+        const box = await page.locator("#pvMask").boundingBox(), q = await page.locator("#pvQ").boundingBox(), add = await page.locator("#addProvider").boundingBox();
+        if (width > 600) {
           assert.ok(Math.abs((box.y + box.height / 2) - (q.y + q.height / 2)) < 4, `beside the search box: ${JSON.stringify([box, q])}`);
-          assert.ok(box.x >= q.x + q.width - 1, `after the search box: ${JSON.stringify([box, q])}`);
-        } else assert.ok(q.y >= Math.max(box.y + box.height, add.y + add.height) - 1, `the search under the tools: ${JSON.stringify([box, add, q])}`);
+          assert.ok(box.x >= q.x + q.width - 1, `right of the search box: ${JSON.stringify([box, q])}`);
+        } else {
+          assert.ok(box.y + box.height <= q.y + 1, `above the narrow search row: ${JSON.stringify([box, q])}`);
+        }
+        assert.ok(box.x + box.width <= add.x + 1, `before Add provider: ${JSON.stringify([box, add])}`);
         assert.ok(add.x + add.width <= width, "inside the window");
 
         assert.equal(await page.locator("select").count(), 0, "no native select");
