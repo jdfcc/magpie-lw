@@ -2666,7 +2666,13 @@ function cliTag(a) {
   if (c.version) {
     // beside its desktop app's version, the CLI's says it is the CLI's
     const v = el("span", "ag-ver", c.app ? t("CLI {v}", { v: c.version }) : c.version);
-    v.title = !c.via ? t("{agent} {v} · magpie can't tell how it was installed — update it the way you installed it", { agent: a.name, v: c.version })
+    // the copy magpie downloaded for its own runs (#7584): magpie keeps it
+    // current, except past releases that don't load its tap (#9445), so
+    // an older version than Claude Code's newest says why (wallance)
+    v.title = c.managed ? (c.heldBack
+        ? t("{agent} {v}, which magpie downloaded for its own runs. It stays at {v}: with newer releases, up to {held}, the Claude subscription's replies would arrive only once finished, not as they are written", { agent: a.name, v: c.version, held: c.heldBack })
+        : t("{agent} {v}, which magpie downloaded for its own runs and keeps current", { agent: a.name, v: c.version }))
+      : !c.via ? t("{agent} {v} · magpie can't tell how it was installed — update it the way you installed it", { agent: a.name, v: c.version })
       : c.update ? t("{agent} {v} is installed · {latest} is out", { agent: a.name, v: c.version, latest: c.latest })
       : t("{agent} {v} · up to date", { agent: a.name, v: c.version });
     box.append(v);
@@ -6496,10 +6502,11 @@ function renderProviders(quiet) {
     const lapsed = inUse.length > 0 && inUse.every((l) => l.lapsed);
     const sub = el("div", "sub", (p.account ? t(lapsed ? "{user} is signed out" : "signed in as {user}", { user: shownText(p, p.account.user) }) : p.host) + " · " + models), ru = p.remoteUpdate;
     if (ru) sub.append(" · ", Object.assign(el("span", "rup", t(ru.say, ru)), { title: t(ru.tip, ru) }));
-    // an account its vendor disabled, named on the row (restLineOf)
+    // an account its vendor disabled, or OpenAI won't let share its plan,
+    // named on the row (restLineOf)
     for (const [user, rs] of Object.entries(p.accountRests || {})) {
-      const r = rs.find((x) => x.by === "disabled" && !x.notice && restShown(x));
-      if (r) sub.append(" · ", el("span", "acct-off", t("{user} disabled by {vendor}", { user: shownText(p, user), vendor: r.vendor || t("the vendor") })));
+      const r = rs.find((x) => (x.by === "disabled" || x.by === "ineligible") && !x.notice && restShown(x)), u = shownText(p, user);
+      if (r) sub.append(" · ", el("span", "acct-off", r.by === "ineligible" ? t("{user} not eligible for subscription sharing", { user: u }) : t("{user} disabled by {vendor}", { user: u, vendor: r.vendor || t("the vendor") })));
     }
     who.append(name, sub);
     const uses = window.agentModelUses?.(p, lapsed) || el("div", "uses");
