@@ -78,3 +78,36 @@ once. It is a normal release version (`X.Y.Z-jdfcc.1`), so subsequent runs of
 this workflow appear in Settings as available updates and replace it in
 place. The app's configured check interval still applies; `magpie update
 check` checks immediately.
+
+## Replacing a locally running build
+
+`scripts/restart-fork-magpie.ps1` replaces a locally running Windows magpie
+with the newest published fork release:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\restart-fork-magpie.ps1
+```
+
+The default path reads the fork's `latest.json`, downloads
+`magpie-windows-amd64.exe`, verifies its SHA-256 and GitHub build attestation,
+and checks that the executable reports the feed's release version. A local
+file can be installed instead with `-SourceBinary <path>`; the script refuses
+source-build versions such as `dev`, which cannot update themselves.
+
+The command returns before magpie stops. A detached hidden worker waits,
+stops the old app and its helper processes, keeps a timestamped backup beside
+the installed executable, installs the replacement, and starts it with the old
+command-line arguments from the install directory. It waits for the gateway's
+`gateway.json` to name the new process and version. If that fails, it restores
+the backup and starts the old version again.
+
+The installed executable and its install directory are detected from the
+running app. Pass `-TargetBinary` or `-InstallDir` when magpie is not running
+or when several copies are present. `-StartArguments` overrides the preserved
+arguments, `-NoRestart` installs without starting magpie, and
+`-SkipAttestation` skips the `gh attestation verify` check for an environment
+without GitHub CLI (the SHA-256 check still runs).
+
+Progress is in `%LOCALAPPDATA%\magpie\logs\fork-switch.log`; the detached
+worker's standard streams are in `fork-switch.worker.out.log` and
+`fork-switch.worker.err.log` beside it.
