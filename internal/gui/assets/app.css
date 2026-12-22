@@ -3753,7 +3753,7 @@ body.panel .row.provider.pv-added::before { border-radius: 10px; }
 .accts > .none { padding: 13px 14px; color: var(--muted); font-size: 11.5px; line-height: 1.45; }
 /* every row of the box ruled off from the one above it, a setting's too
    (the owner, 10-29: Add another sat unruled under Only switch) */
-.accts > :is(.auto-switch, .switch-only, .restart-app, .pool-ends) + .acc { border-top: 1px solid var(--line-2); }
+.accts > :is(.auto-switch, .switch-only, .restart-app, .codex-continue, .pool-ends) + .acc { border-top: 1px solid var(--line-2); }
 /* Select at the box's head, and its mode (accountsbox.js) */
 .accts .login-pick-start { align-self: flex-end; height: 24px; margin: 3px 5px; padding: 0 8px; font-size: 12px; }
 .accts .login-pick-start + .acc { border-top: 1px solid var(--line-2); }
@@ -3798,7 +3798,7 @@ body.panel .row.provider.pv-added::before { border-radius: 10px; }
 .acct-proxy-tick { margin: 0 6px 0 0; vertical-align: -2px; accent-color: var(--fg); }
 .editor .accts .agy-on { display: flex; align-items: flex-start; gap: 7px; padding: 8px 11px; font-size: 12px; line-height: 18px; border-top: 1px solid var(--line-2); overflow-wrap: anywhere; }
 .editor .accts .agy-on::before { content: ""; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--amber); margin-top: 6px; }
-.editor .accts .switch-only, .editor .accts .restart-app, .editor .accts .pool-ends { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-height: 34px; padding: 6px 11px; font-size: 12px; border-top: 1px solid var(--line-2); }
+.editor .accts .switch-only, .editor .accts .restart-app, .editor .accts .codex-continue, .editor .accts .pool-ends { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-height: 34px; padding: 6px 11px; font-size: 12px; border-top: 1px solid var(--line-2); }
 .editor .accts .auto-switch { display: flex; flex-direction: column; gap: 6px; padding: 8px 11px; font-size: 12px; border-top: 1px solid var(--line-2); }
 .editor .accts .auto-switch .as-head { display: flex; text-align: left; padding-top: 0; align-items: center; gap: 8px; min-height: 18px; cursor: pointer; }
 .editor .accts .auto-switch .as-name { flex: 1; min-width: 0; }
@@ -5528,6 +5528,12 @@ body.panel #find { display: none; }
 .plugin-panel-frame { flex: none; min-height: 0; height: 48px; }
 .plugin-panel-broke { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; padding: 12px 14px; }
 .plugin-panel-broke .note { flex: 1 1 200px; color: var(--muted); overflow-wrap: anywhere; }
+/* a panel on a page (Settings, Agents, Usage) is inset in its card, as a
+   built-in card's rows are: Gray's and ShyPie's panels pad their own body
+   2px a side, and their title and button sat on the card's edge. A
+   provider editor's panel is a field of its row and stays flush. */
+.plugin-slot:not([data-slot="provider"]) .plugin-panel-body { padding: 8px 14px; }
+.plugin-slot:not([data-slot="provider"]) .plugin-panel-broke { padding: 4px 0; }
 /* a provider's panels are rows of its editor: the title in the names'
    column, the panel in the fields'. Set in the editor's grid as one item,
    the slot fell in the names' column, 132px wide (Marvis's first line,
@@ -7092,8 +7098,8 @@ body .row.agent .ag-prefs .row.pref .who { display: block; }
 .server-pin .pin-acts { display: flex; flex-wrap: wrap; gap: 12px; }
 .server-pin .pin-peek.busy { pointer-events: none; opacity: .6; }
 /* a Remote magpie's Update row (remotemagpie.js) */
-.push-update { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; min-width: 0; }
-.push-update .push-go.busy { pointer-events: none; opacity: .6; }
+.push-update, .taken-out { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; min-width: 0; }
+.push-update .push-go.busy, .taken-out .taken-back.busy { pointer-events: none; opacity: .6; }
 /* WebKitGTK draws without accelerated compositing (webkit_linux.go), or on
    integrated GPUs where every backdrop blur repaints its whole box on every
    frame (Lsheng2012 on X, KDE; xiy1591077 on X, Linux iGPU): a full-window

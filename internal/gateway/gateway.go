@@ -1196,6 +1196,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		// and signs Codex and Claude Code in to their next account when the
 		// one they are on is spent
 		bg.Go("provider.KeepOnAnAccountWithRoom", func() { provider.KeepOnAnAccountWithRoom(ctx) })
+		bg.Go("provider.KeepCodexContinuing", func() { provider.KeepCodexContinuing(ctx) })
 		// and has the Codex app read its provider again as magpie becomes it
 		// for a used-up ChatGPT account, and after (its Send greys otherwise)
 		bg.Go("provider.KeepCodexAppOnItsProvider", func() { provider.KeepCodexAppOnItsProvider(ctx, s.CodexBusy) })
@@ -1452,6 +1453,7 @@ func (s *Server) routes() *routeMux {
 	mux.HandleFunc("POST "+provider.RemoteRefreshPath, s.quotaCardsRefresh)
 	mux.HandleFunc("POST "+provider.RemoteCodexResetPath, s.codexReset)
 	mux.HandleFunc("GET /v1/magpie/route", s.sessionRoute)
+	mux.HandleFunc("GET "+provider.RemotePlanPath, s.remotePlan)
 	mux.HandleFunc("GET "+StatuslinePath, s.statusline)
 	mux.HandleFunc("POST "+StatuslinePath, s.statusline)
 	mux.HandleFunc("GET /v1/magpie/trace", s.gatewayTrace)
@@ -1625,7 +1627,7 @@ var catalogSize stamped[struct{}, int]
 
 func (s *Server) info(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"name": "magpie", "version": Version, "models": catalogSize.get(struct{}{}, func() int { return len(provider.Catalog()) }), "window": Window,
-		"apis": []string{"/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/systemone", "/v1beta/models/{model}:generateContent", interactionsPath, interactionsQuotaPath, "/v1/images/generations", "/v1/images/edits", "/v1/videos", NativePath + "{provider}/{path}", "/v1/embeddings", "/v1/rerank", "/v1/decisions", "/v1/audio/transcriptions", "/v1/audio/translations", "/v1/audio/speech", "/v1/realtime", "/v1/magpie/quotas", "/v1/magpie/quotas/history", AccountsPath, "/v1/magpie/usage", "/v1/magpie/usage/requests", "/v1/magpie/route", StatuslinePath, "/v1/magpie/trace", OwnMCPPath, SearchMCPPath, VisionMCPPath, MemoryMCPPath, SessionsMCPPath, SettingsMCPPath, MailboxMCPPath, ArtifactsMCPPath, ImageMCPPath, BrowserMCPPath, ToolsMCPPath, HubMCPAll, HubMCPPath + "{agent}"}}
+		"apis": []string{"/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/systemone", "/v1beta/models/{model}:generateContent", interactionsPath, interactionsQuotaPath, "/v1/images/generations", "/v1/images/edits", "/v1/videos", NativePath + "{provider}/{path}", "/v1/embeddings", "/v1/rerank", "/v1/decisions", "/v1/audio/transcriptions", "/v1/audio/translations", "/v1/audio/speech", "/v1/realtime", "/v1/magpie/quotas", "/v1/magpie/quotas/history", AccountsPath, "/v1/magpie/usage", "/v1/magpie/usage/requests", "/v1/magpie/route", provider.RemotePlanPath, StatuslinePath, "/v1/magpie/trace", OwnMCPPath, SearchMCPPath, VisionMCPPath, MemoryMCPPath, SessionsMCPPath, SettingsMCPPath, MailboxMCPPath, ArtifactsMCPPath, ImageMCPPath, BrowserMCPPath, ToolsMCPPath, HubMCPAll, HubMCPPath + "{agent}"}}
 	// whether this is the magpie that asked (selfproof.go): told to anyone,
 	// as it proves nothing to one without the secret
 	if n := r.URL.Query().Get(SelfParam); n != "" && len(n) <= 128 {
@@ -2657,7 +2659,12 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			// these fields (cursorLocalModel), Grok Build's agent host
 			// on its own key too (#8838)
 			cursorRuntime := cursorUA(r.Header.Get("User-Agent"))
+			asker := callerOf(r).selves
 			for i, e := range rows {
+				if magpie && listedBack(e, membersOf, asker) {
+					// it would go back to the magpie asking (remote_loop.go)
+					continue
+				}
 				m := rs.row(e, labels[i])
 				id, bare := ids[i]
 				if bare {
@@ -2762,7 +2769,11 @@ func (s *Server) listModels(w http.ResponseWriter, r *http.Request) {
 			deciders[i].Name = cmp.Or(deciders[i].Name, deciders[i].Model)
 		}
 		labels := provider.LabelsFor(agentOf(r), deciders)
+		asker := callerOf(r).selves
 		for i, e := range deciders {
+			if listedBack(e, nil, asker) {
+				continue
+			}
 			m := modelObject(e)
 			m["kind"], m["magpie_label"] = "decision", labels[i]
 			m["native_endpoints"] = []string{"/v1/systemone"}
@@ -4395,6 +4406,19 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			fastPick(cands, pl, p.ID, model, tier == "ultrafast")
 		}
 	}
+	if selves := callerOf(r).selves; len(selves) > 0 {
+		// passed on from another magpie: never back to one it came
+		// through, a member found from it in a group here (@eachg0 on X,
+		// remote_loop.go)
+		had := len(cands) > 0
+		var left bool
+		if cands, pl, left = notBack(cands, pl, selves); left && had && len(cands) == 0 && len(pl.held) == 0 && len(pl.capped) == 0 {
+			call.Status, call.Error = http.StatusLoopDetected, "every way goes back to a magpie it came through"
+			writeError(w, from, http.StatusLoopDetected, cameBackError)
+			turnedAway()
+			return
+		}
+	}
 	agentPick := provider.AgentEffort(agent)
 	if sealedTask {
 		cands, pl = s.sealedReaders(cands, pl, sealers)
@@ -4660,7 +4684,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		if hit != nil {
 			picked = hit.Pick
 		}
-		nested, nestedAt, cands, pl = s.nestedRules(ruleAt, ruleReq, ruleAgent, ask, ruled, cands, pl, aff, picked)
+		// a group in it the turn is moved into part way through decides
+		// then, when this group saw the turn begin (ruleIn)
+		nested, nestedAt, cands, pl = s.nestedRules(ruleAt, ruleReq, ruleAgent, ask, ruled, cands, pl, aff, picked, hit != nil && !hit.Waits)
 	}
 	if anyRefused() {
 		// who refused this conversation before goes after the others,
@@ -5239,6 +5265,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// its vendor said it doesn't serve the model, and its rest
 			// isn't over: skip while another candidate is left
 			skipped = append(skipped, c.label()+": model not served, resting")
+			continue
+		}
+		if i < len(cands)-1 && creditResting(c) {
+			// an account out of its credit, its rest not over nor asked
+			// again by a reading (accountCredit): skip while another
+			// candidate is left, whatever it rests for. Asked as the one
+			// back soonest, a WorkBuddy account out of its package was
+			// refused again on each request its group's other member
+			// failed (FarSignalX on X). The last one left is answered
+			// from its rest (quotaHeld)
+			skipped = append(skipped, c.label()+": out of credit, resting")
 			continue
 		}
 		if by := accountSkipped(r.Context(), c.p, c.model); by != "" {
@@ -7141,6 +7178,17 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				other = &Try{Status: call.Status, Error: call.Error, errType: call.Usage.ErrType}
 			}
 			try.Fail = failOffline
+			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+			skipped = append(skipped, c.label()+": "+call.Error)
+			continue
+		}
+		if !last && hw.failed() && loopedBack(c, hw.code()) {
+			// a remote magpie the request came back to through it: that
+			// way is closed for this request, which says nothing of it,
+			// and the next is asked (remote_loop.go)
+			if other == nil {
+				other = &Try{Status: call.Status, Error: call.Error, errType: call.Usage.ErrType}
+			}
 			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
 			skipped = append(skipped, c.label()+": "+call.Error)
 			continue

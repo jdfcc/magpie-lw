@@ -406,6 +406,9 @@ type providerJSON struct {
 	BalanceURL    string `json:"balanceURL,omitempty"`
 	BalancePath   string `json:"balancePath,omitempty"`
 	BalanceMethod string `json:"balanceMethod,omitempty"`
+	// BalanceEvery is the least time, in minutes, between two reads of
+	// one key's balance (provider.BalanceEvery), 0 for magpie's pace
+	BalanceEvery int `json:"balanceEvery,omitempty"`
 	// QuotaGroups are a custom provider's named allowances
 	// (provider.QuotaGroup), each a window on its card
 	QuotaGroups []provider.QuotaGroup `json:"quotaGroups,omitempty"`
@@ -587,6 +590,10 @@ type providerJSON struct {
 	// PiPool: optional list of ChatGPT accounts Pi's automatic rotation picks
 	// from; empty means all eligible enabled accounts not held by Codex.
 	PiPool []string `json:"piPool,omitempty"`
+	// CodexContinue: the word magpie sends in a Codex session whose task
+	// the used-up account stopped, once it switched Codex to another
+	// (provider.Provider.CodexContinue); "" is off
+	CodexContinue string `json:"codexContinue,omitempty"`
 	// AgyWait: the switch AutoSwitch waits to make until agy and the
 	// Antigravity app have quit (provider.AgyWaiting)
 	AgyWait *provider.AgyWait `json:"agyWait,omitempty"`
@@ -606,6 +613,11 @@ type providerJSON struct {
 	// read said went wrong or was left as the user's (KoiLx0 on X)
 	LibraryShared bool   `json:"libraryShared,omitempty"`
 	LibraryNote   string `json:"libraryNote,omitempty"`
+	// LibraryTakenOut and LibraryTakenSets: what was taken from it and
+	// the user took out here since, which it doesn't take again until
+	// Bring back (library.TakenOut, Blues on Discord)
+	LibraryTakenOut  []string `json:"libraryTakenOut,omitempty"`
+	LibraryTakenSets int      `json:"libraryTakenSets,omitempty"`
 	// ConnectAgents: a Remote magpie whose connected agents are
 	// connected here too, those installed here (agent.ConnectsAgents)
 	ConnectAgents bool `json:"connectAgents,omitempty"`
@@ -720,7 +732,15 @@ type providerJSON struct {
 	// those of the four kinds unticked in its editor
 	// (provider.HiddenAPIModels)
 	HiddenAPIModels []string `json:"hiddenApiModels,omitempty"`
-	// whether it has any of those four kinds: the core's one test for
+	// its OpenAI Decisions models (provider.OpenAIDecisionModels; new_niu_ma
+	// on X), its editor's Decisions row, and of them those the user added
+	// by hand (provider.DecisionIDs); those unticked are in HiddenAPIModels
+	DecisionModels []string `json:"decisionModels,omitempty"`
+	DecisionIDs    []string `json:"decisionIds,omitempty"`
+	// where they are asked, its Endpoints' Decisions row, tested with
+	// the others (provider.OpenAIDecisionsURL)
+	DecisionsURL string `json:"decisionsUrl,omitempty"`
+	// whether it has any of those kinds: the core's one test for
 	// drawing their rows (retrievalRows), which costs it no room
 	APIModels bool `json:"apiModels,omitempty"`
 	// its video models (gateway.Videomakers), listed apart in its editor
@@ -1519,9 +1539,9 @@ func providerInfoIn(p provider.Provider, ls provider.Listing, agents []agentUse,
 		ID: p.ID, Name: p.Name, Icon: p.Icon, IconFrom: p.IconFrom, Preset: p.Preset, Host: p.Host(),
 		Chat: p.Chat, Responses: p.Responses, Decisions: p.Decisions, TakesDecisions: p.TakesDecisions(), Anthropic: p.Anthropic, Gemini: p.Gemini, Decide: p.Decide, BaseAPI: p.BaseAPI, ModelTest: p.ModelTest(), TestsAs: p.TestClients(), TestPicks: p.TestPicks(), DecideTest: p.AsksDecideModels(), MarksKinds: p.MarksKinds(),
 		Catalog: p.Catalog, Website: p.Website, KeysURL: p.KeysURL,
-		Proxy: p.Proxy, AccountProxies: p.AccountProxies, AccountModels: p.AccountModels, AccountAdded: p.AccountAdded, AccountCaps: accountCaps, AccountWindowCaps: windowCaps, AccountWindowAmounts: p.AccountWindowAmounts, AccountNames: p.AccountNames, Headers: p.Headers, ExtraBody: p.ExtraBody, ReplyHeaders: p.ReplyHeaders, PassHeaders: p.PassHeaders, Searches: p.Searches, Cline: p.ClinePinnable(), PinUpstream: p.PinUpstream, Unredacted: p.Unredacted, ReplayReasoning: p.ReplayReasoning, CountFree: p.CountFree, Billing: p.Billing, BillingKind: p.BillingKind(), InsecureTLS: p.InsecureTLS, TakesInsecureTLS: p.TakesInsecureTLS(), HTTP1: p.HTTP1, TakesHTTP1: p.TakesHTTP1(), ClientCert: tilde(p.ClientCert), ClientKey: tilde(p.ClientKey), ServerCA: tilde(p.ServerCA), TakesClientCert: p.TakesClientCert(), ServerPin: p.ServerPin, TakesServerPin: p.TakesServerPin(), Resolve: p.Resolve, TakesResolve: p.TakesResolve(), Addresses: p.Addresses, TakesAddresses: p.TakesAddresses(), Socket: p.Socket, TakesSocket: p.TakesSocket(), SocketDefault: p.SocketByDefault(), SocketFallback: socketFallbackFor(p), LimitRestOff: p.LimitRestOff, TakesLimitRestOff: p.TakesLimitRestOff(), LimitRestCap: p.LimitRestCap, RetryInPlaceOff: p.RetryInPlaceOff, RetryCount: p.RetryCount, RetryCodes: p.RetryCodes, PassCodes: p.PassCodes, UpstreamProviders: p.UpstreamProviders, ImageFilesOff: p.ImageFilesOff, TakesImageFiles: p.TakesImageFiles(), NativeFetch: p.NativeFetch, TakesNativeFetch: p.TakesNativeFetch(), Flex: p.Flex, TakesFlex: p.TakesFlex(), TakesCheckin: provider.RelayCheckinTakes(p), NativeCompaction: p.NativeCompaction, CarriesCompaction: p.CarriesCompaction(), PassUserAgent: !p.MagpieUserAgent, OwnClient: p.OwnClient(), PassErrors: p.PassErrors, TakesPassErrors: p.TakesPassErrors(), StreamOff: p.StreamOff, StreamOnly: p.StreamOnly, AuthHeader: p.AuthHeader, BothAuth: p.BothAuth(), BalanceURL: p.BalanceURL, BalancePath: p.BalancePath, BalanceMethod: p.BalanceMethod, QuotaGroups: p.QuotaGroups, NoBalanceProbe: p.NoBalanceProbe, ModelsURL: p.ModelsURL, MediaURL: p.MediaURL, MediaAPI: p.MediaAPI, ListOff: p.ListsOff(), TakesListOff: p.Account == nil && !p.IsPlugin() && !p.DecideOnly(), TakesModelHeaders: p.Account == nil, PicksUpstream: p.PicksUpstream(), DecideAPIKind: p.DecideAPIKind(),
+		Proxy: p.Proxy, AccountProxies: p.AccountProxies, AccountModels: p.AccountModels, AccountAdded: p.AccountAdded, AccountCaps: accountCaps, AccountWindowCaps: windowCaps, AccountWindowAmounts: p.AccountWindowAmounts, AccountNames: p.AccountNames, Headers: p.Headers, ExtraBody: p.ExtraBody, ReplyHeaders: p.ReplyHeaders, PassHeaders: p.PassHeaders, Searches: p.Searches, Cline: p.ClinePinnable(), PinUpstream: p.PinUpstream, Unredacted: p.Unredacted, ReplayReasoning: p.ReplayReasoning, CountFree: p.CountFree, Billing: p.Billing, BillingKind: p.BillingKind(), InsecureTLS: p.InsecureTLS, TakesInsecureTLS: p.TakesInsecureTLS(), HTTP1: p.HTTP1, TakesHTTP1: p.TakesHTTP1(), ClientCert: tilde(p.ClientCert), ClientKey: tilde(p.ClientKey), ServerCA: tilde(p.ServerCA), TakesClientCert: p.TakesClientCert(), ServerPin: p.ServerPin, TakesServerPin: p.TakesServerPin(), Resolve: p.Resolve, TakesResolve: p.TakesResolve(), Addresses: p.Addresses, TakesAddresses: p.TakesAddresses(), Socket: p.Socket, TakesSocket: p.TakesSocket(), SocketDefault: p.SocketByDefault(), SocketFallback: socketFallbackFor(p), LimitRestOff: p.LimitRestOff, TakesLimitRestOff: p.TakesLimitRestOff(), LimitRestCap: p.LimitRestCap, RetryInPlaceOff: p.RetryInPlaceOff, RetryCount: p.RetryCount, RetryCodes: p.RetryCodes, PassCodes: p.PassCodes, UpstreamProviders: p.UpstreamProviders, ImageFilesOff: p.ImageFilesOff, TakesImageFiles: p.TakesImageFiles(), NativeFetch: p.NativeFetch, TakesNativeFetch: p.TakesNativeFetch(), Flex: p.Flex, TakesFlex: p.TakesFlex(), TakesCheckin: provider.RelayCheckinTakes(p), NativeCompaction: p.NativeCompaction, CarriesCompaction: p.CarriesCompaction(), PassUserAgent: !p.MagpieUserAgent, OwnClient: p.OwnClient(), PassErrors: p.PassErrors, TakesPassErrors: p.TakesPassErrors(), StreamOff: p.StreamOff, StreamOnly: p.StreamOnly, AuthHeader: p.AuthHeader, BothAuth: p.BothAuth(), BalanceURL: p.BalanceURL, BalancePath: p.BalancePath, BalanceMethod: p.BalanceMethod, BalanceEvery: p.BalanceEvery, QuotaGroups: p.QuotaGroups, NoBalanceProbe: p.NoBalanceProbe, ModelsURL: p.ModelsURL, MediaURL: p.MediaURL, MediaAPI: p.MediaAPI, ListOff: p.ListsOff(), TakesListOff: p.Account == nil && !p.IsPlugin() && !p.DecideOnly(), TakesModelHeaders: p.Account == nil, PicksUpstream: p.PicksUpstream(), DecideAPIKind: p.DecideAPIKind(),
 		Ready: p.Ready(), Chosen: p.PicksOf(avail), Agents: make([]providerAgent, 0, len(agents)),
-		Fallback: p.Fallback, Routing: p.Routing, Sink: p.Sink, UseFirst: p.UseFirst, NoStandIn: p.NoStandIn, Affinity: p.Affinity, KeepLogin: p.KeepLogin, KeepLoginAs: p.KeepLoginAs, SwitchOnly: p.SwitchOnly, Isolated: p.Isolated, RestartApp: p.RestartApp, AutoSwitch: p.AutoSwitchOn(), PiAutoSwitch: p.PiAutoSwitch, PiPool: p.PiPool, Self: p.SelfAnswered(), KeepSelf: p.KeepSelf, ThisDevice: p.OnThisDevice(), CapStop: p.CapStop, CapCareful: p.CapCareful, Unlisted: p.Unlisted, NoModels: p.ServesNone(), BestInFamily: p.BestInFamily && !p.Picking() && !p.NoModels, FreeOnly: p.FreeOnly && !p.Picking() && !p.NoModels, Off: p.Off, OffUntil: p.OffUntilAt(), Contexts: p.Contexts,
+		Fallback: p.Fallback, Routing: p.Routing, Sink: p.Sink, UseFirst: p.UseFirst, NoStandIn: p.NoStandIn, Affinity: p.Affinity, KeepLogin: p.KeepLogin, KeepLoginAs: p.KeepLoginAs, SwitchOnly: p.SwitchOnly, Isolated: p.Isolated, RestartApp: p.RestartApp, AutoSwitch: p.AutoSwitchOn(), PiAutoSwitch: p.PiAutoSwitch, PiPool: p.PiPool, CodexContinue: p.CodexContinue, Self: p.SelfAnswered(), KeepSelf: p.KeepSelf, ThisDevice: p.OnThisDevice(), CapStop: p.CapStop, CapCareful: p.CapCareful, Unlisted: p.Unlisted, NoModels: p.ServesNone(), BestInFamily: p.BestInFamily && !p.Picking() && !p.NoModels, FreeOnly: p.FreeOnly && !p.Picking() && !p.NoModels, Off: p.Off, OffUntil: p.OffUntilAt(), Contexts: p.Contexts,
 		MaxConcurrency: p.MaxConcurrency, PluginConcurrency: p.PluginConcurrency(), MaxAccounts: p.MaxAccounts, PluginAccounts: p.PluginAtOnce(), PriceRate: p.PriceRate, KeyPriceRates: p.KeyPriceRates, TopUpRate: p.TopUpRate, RateReadHours: p.RateReadHours, KeyGroupRates: keyGroupRatesOf(p), KeyRateFactors: p.KeyRateFactors, EndpointPriceRates: p.EndpointPriceRates, RateEndpoints: rateEndpointsOf(p), AgentAccounts: p.AgentAccounts,
 		RateWindows: p.RateWindows, RateNow: rateNowOf(p, time.Now()),
 		AccountConcurrency: p.AccountConcurrency, AccountWeights: p.AccountWeights, QueueLimit: p.QueueLimit, QueueWait: p.QueueWait, NoQueue: p.NoQueue, FirstToken: p.FirstToken, MaxRPM: p.MaxRPM, MaxSessions: p.MaxSessions, MaxImages: p.MaxImages, ImageSide: p.ImageSide,
@@ -2125,8 +2145,10 @@ func providerInfoIn(p provider.Provider, ls provider.Listing, agents []agentUse,
 			out.AudioNames[m.ID] = m.Name
 		}
 	}
-	out.APIModels = len(out.EmbedIDs)+len(out.RerankIDs)+len(out.TranscribeIDs)+len(out.SpeechIDs) > 0
-	for _, ids := range [][]string{out.EmbedIDs, out.RerankIDs, out.TranscribeIDs, out.SpeechIDs} {
+	out.DecisionModels, out.DecisionIDs = p.OpenAIDecisionModels(), p.DecisionIDs
+	out.DecisionsURL = p.OpenAIDecisionsURL()
+	out.APIModels = len(out.EmbedIDs)+len(out.RerankIDs)+len(out.TranscribeIDs)+len(out.SpeechIDs)+len(out.DecisionModels) > 0
+	for _, ids := range [][]string{out.EmbedIDs, out.RerankIDs, out.TranscribeIDs, out.SpeechIDs, out.DecisionModels} {
 		for _, id := range ids {
 			if p.APIModelHidden(id) {
 				out.HiddenAPIModels = append(out.HiddenAPIModels, id)
@@ -2421,6 +2443,9 @@ func providersStateIn(rows *modelRows) providersJSON {
 			info.LibraryMCP = remoteMCP[p.ID]
 			info.LibraryShared = library.BorrowedOn()[p.ID]
 			info.LibraryNote = library.BorrowNote(p.ID)
+			if info.LibraryShared {
+				info.LibraryTakenOut, info.LibraryTakenSets = library.TakenOut(p.ID)
+			}
 			if connects == nil {
 				connects = agent.ConnectsAgents()
 			}
@@ -2846,6 +2871,10 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 			// leaves either out keeps it
 			LimitRestCap    *int  `json:"limitRestCap"`
 			RetryInPlaceOff *bool `json:"retryInPlaceOff"`
+			// BalanceEvery is the least time, in minutes, between two
+			// reads of one key's balance, 0 for magpie's pace; a save that
+			// leaves it out keeps it
+			BalanceEvery *int `json:"balanceEvery"`
 			// RetryCount, RetryCodes and PassCodes are its own retry
 			// rules (#10287): a count of -1, or "", is Settings'; a save
 			// that leaves one out keeps it
@@ -3312,7 +3341,7 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 				// the models unticked in its editor; a body that leaves a
 				// kind out (its editor drew without modelorder.js, whose
 				// mediaHidden sends them) keeps it, and [] clears it
-				for _, h := range []struct{ to, in *[]string }{{&pr.HiddenDrawers, &in.HiddenDrawers}, {&pr.HiddenVideomakers, &in.HiddenVideomakers}, {&pr.HiddenAPIModels, &in.HiddenAPIModels}} {
+				for _, h := range []struct{ to, in *[]string }{{&pr.HiddenDrawers, &in.HiddenDrawers}, {&pr.HiddenVideomakers, &in.HiddenVideomakers}, {&pr.HiddenAPIModels, &in.HiddenAPIModels}, {&pr.DecisionIDs, &in.DecisionIDs}} {
 					if *h.in != nil {
 						*h.to = *h.in
 					}
@@ -3527,6 +3556,9 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 				if req.LimitRestCap != nil {
 					in.LimitRestCap = *req.LimitRestCap
 				}
+				if req.BalanceEvery != nil {
+					in.BalanceEvery = *req.BalanceEvery
+				}
 				if req.ImageSide != nil {
 					in.ImageSide = *req.ImageSide
 				}
@@ -3623,6 +3655,11 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 					in.LimitRestCap = *req.LimitRestCap
 				} else if old != nil {
 					in.LimitRestCap = old.LimitRestCap
+				}
+				if req.BalanceEvery != nil {
+					in.BalanceEvery = *req.BalanceEvery
+				} else if old != nil {
+					in.BalanceEvery = old.BalanceEvery
 				}
 				if req.ImageSide != nil {
 					in.ImageSide = *req.ImageSide
@@ -3827,6 +3864,11 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 				if in.HiddenAPIModels == nil && old != nil {
 					in.HiddenAPIModels = old.HiddenAPIModels
 				}
+				// and the Decisions models added by hand, which an editor
+				// without the Decisions row leaves out: [] clears them
+				if in.DecisionIDs == nil && old != nil {
+					in.DecisionIDs = old.DecisionIDs
+				}
 				// a Zhipu key's team likewise: {} clears it
 				if in.ZhipuTeam == nil && old != nil {
 					in.ZhipuTeam = old.ZhipuTeam
@@ -3919,6 +3961,7 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 					in.SwitchOnly, in.RestartApp = old.SwitchOnly, old.RestartApp       // switchonly, restartapp
 					in.AutoSwitch, in.AutoSwitchSet = old.AutoSwitch, old.AutoSwitchSet // autoswitch
 					in.PiAutoSwitch, in.PiPool = old.PiAutoSwitch, old.PiPool           // piautoswitch, pipool
+					in.CodexContinue = old.CodexContinue                                // codexcontinue
 					in.Isolated = old.Isolated                                          // isolated
 					in.KeepSelf = old.KeepSelf                                          // keepself
 					in.ThisDevice, in.SyncLocal = old.ThisDevice, old.SyncLocal         // thisdevice
@@ -4383,6 +4426,13 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 				fail(rw, err)
 				return
 			}
+		case "codexcontinue":
+			// a Codex task the used-up account stopped gone on with after
+			// the switch, or not (AAAblwzw on X)
+			if err := provider.SetCodexContinue(in.ID, in.CodexContinue); err != nil {
+				fail(rw, err)
+				return
+			}
 		case "pipool":
 			// optional candidate ChatGPT account pool for Pi automatic rotation
 			if err := provider.SetPiPool(in.ID, in.PiPool); err != nil {
@@ -4674,6 +4724,33 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 				fail(rw, err)
 				return
 			}
+		case "libraryback":
+			// what the user took out here of a Remote magpie's skills and
+			// prompts, taken in again (library.BringBack, Blues on
+			// Discord: the switch turned off and on was the only way)
+			p, err := provider.Find(in.ID)
+			if err != nil {
+				fail(rw, err)
+				return
+			}
+			if !p.IsRemoteMagpie() || !library.BorrowedOn()[p.ID] {
+				fail(rw, errors.New("only a Remote magpie whose skills and prompts are used here brings them back"))
+				return
+			}
+			n, err := library.BringBack(p.ID)
+			if err != nil {
+				fail(rw, err)
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 2*provider.RemoteLibraryWait)
+			defer cancel()
+			if _, err := library.UseRemoteLibrary(ctx, p.ID); err != nil {
+				fail(rw, err)
+				return
+			}
+			skills, sets := library.TakenOut(p.ID)
+			writeJSON(rw, map[string]any{"forgot": n, "takenOut": skills, "takenSets": sets})
+			return
 		case "pushlook", "pushupdate":
 			// a Remote magpie's update pushed from here (KaCli on Discord,
 			// provider.PushRemoteUpdate): pushlook is whether it is behind
@@ -5701,7 +5778,7 @@ func typed(p, in provider.Provider, proxy *string, insecureTLS, http1 *bool) pro
 	for _, f := range []struct {
 		to *string
 		v  string
-	}{{&p.Chat, in.Chat}, {&p.Responses, in.Responses}, {&p.Anthropic, in.Anthropic}, {&p.Gemini, in.Gemini}, {&p.Decide, in.Decide}, {&p.ModelsURL, in.ModelsURL}} {
+	}{{&p.Chat, in.Chat}, {&p.Responses, in.Responses}, {&p.Anthropic, in.Anthropic}, {&p.Gemini, in.Gemini}, {&p.Decide, in.Decide}, {&p.ModelsURL, in.ModelsURL}, {&p.Decisions, in.Decisions}} {
 		if v := strings.TrimSpace(f.v); v != "" {
 			*f.to = v
 		}
@@ -5714,6 +5791,14 @@ func typed(p, in provider.Provider, proxy *string, insecureTLS, http1 *bool) pro
 	}
 	if in.ExtraBody != nil {
 		p.ExtraBody = in.ExtraBody
+	}
+	// the Decisions models added and ticked in its Decisions row, so
+	// Test asks the one ticked first before a Save (new_niu_ma on X)
+	if in.DecisionIDs != nil {
+		p.DecisionIDs = in.DecisionIDs
+	}
+	if in.HiddenAPIModels != nil {
+		p.HiddenAPIModels = in.HiddenAPIModels
 	}
 	if proxy != nil {
 		p.Proxy = *proxy

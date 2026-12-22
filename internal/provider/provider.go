@@ -253,6 +253,12 @@ type Provider struct {
 	// (case-insensitive). Empty means every eligible enabled ChatGPT account
 	// not held by Codex is a candidate. Kept on this computer.
 	PiPool []string `json:"piPool,omitempty"`
+	// CodexContinue, on Codex's subscription, is the word magpie sends
+	// in a Codex session whose task stopped because its account was used
+	// up, once magpie has switched Codex to another (codex_continue.go,
+	// AAAblwzw on X); "" sends none. Off by default, kept on this
+	// computer.
+	CodexContinue string `json:"codexContinue,omitempty"`
 	// KeepSelf, on a Remote magpie that turned out to be this magpie
 	// (SelfAnswered), keeps it in routing anyway: left alone, such a
 	// provider is left out (SelfLeftOut). It is this computer's own, as
@@ -868,6 +874,11 @@ type Provider struct {
 	// no body, for an endpoint that answers only a POST (#2368). Any other
 	// is refused when the balance is read (balanceMethodOf).
 	BalanceMethod string `json:"balanceMethod,omitempty"`
+	// BalanceEvery is the least time, in minutes, between two reads of
+	// one key's balance, for a relay that limits how often its balance
+	// is asked (cxzlw on Discord); 0 is magpie's own pace, a minute.
+	// Asking a card again reads it at once.
+	BalanceEvery int `json:"balanceEvery,omitempty"`
 	// QuotaGroups are the allowances the user named, each read from the
 	// Balance URL's reply or a URL of its own and shown on the provider's
 	// card as a window of its own (quota_groups.go): a month's total and
@@ -1010,7 +1021,8 @@ type Provider struct {
 	// request that names one still makes its video.
 	HiddenVideomakers []string `json:"hiddenVideomakers,omitempty"`
 	// HiddenAPIModels are its embedding, rerank, speech-to-text and
-	// text-to-speech models unticked in its editor, as HiddenDrawers are
+	// text-to-speech models (and Decisions models, OpenAIDecisionModels)
+	// unticked in its editor, as HiddenDrawers are
 	// its image models (南京最清纯 on Discord: Qwen (China)'s embedding
 	// models looked unticked and couldn't be ticked): left out of what
 	// lists them to pick from (/v1/models' ?kind=embedding, rerank,
@@ -1018,6 +1030,11 @@ type Provider struct {
 	// Speech) and of Speech's Automatic. A request that names one is
 	// still served. One list for the four kinds: a model id is of one.
 	HiddenAPIModels []string `json:"hiddenApiModels,omitempty"`
+	// DecisionIDs are the OpenAI Decisions models the user added to an
+	// OpenAI key's Decisions row by hand, beside gpt-6-luna
+	// (OpenAIDecisionModels; new_niu_ma on X). Those unticked there are
+	// in HiddenAPIModels, as an embedding model's are.
+	DecisionIDs []string `json:"decisionIds,omitempty"`
 	// Off switches the provider off without removing it: its keys and
 	// settings stay, but agents aren't given its models, no request,
 	// routing group or fallback goes to it, and its balance isn't asked,
@@ -1429,6 +1446,7 @@ func (p Provider) clone() Provider {
 	p.HiddenDrawers = slices.Clone(p.HiddenDrawers)
 	p.HiddenVideomakers = slices.Clone(p.HiddenVideomakers)
 	p.HiddenAPIModels = slices.Clone(p.HiddenAPIModels)
+	p.DecisionIDs = slices.Clone(p.DecisionIDs)
 	if p.Resolve != nil {
 		m := make(map[string][]string, len(p.Resolve))
 		for k, v := range p.Resolve {
@@ -1579,6 +1597,7 @@ func accountSettings(a, pk Provider) Provider {
 	a.OffUntil = pk.OffUntil // a timed stop (provider_off_until.go)
 	a.SwitchOnly, a.RestartApp, a.AutoSwitch, a.AutoSwitchSet = pk.SwitchOnly, pk.RestartApp, pk.AutoSwitch, pk.AutoSwitchSet
 	a.PiAutoSwitch, a.PiPool = pk.PiAutoSwitch, slices.Clone(pk.PiPool)
+	a.CodexContinue = pk.CodexContinue
 
 	a.Isolated = pk.Isolated
 	a.Sink, a.NoModels, a.BestInFamily, a.FreeOnly = pk.Sink, pk.NoModels, pk.BestInFamily, pk.FreeOnly
@@ -1640,6 +1659,7 @@ func accountSettings(a, pk Provider) Provider {
 	a.HiddenDrawers = pk.HiddenDrawers
 	a.HiddenVideomakers = pk.HiddenVideomakers
 	a.HiddenAPIModels = pk.HiddenAPIModels
+	a.DecisionIDs = pk.DecisionIDs
 	// and the headers of its replies passed on (#4145)
 	a.ReplyHeaders = pk.ReplyHeaders
 	// and the headers of the agent's requests passed on
@@ -2290,6 +2310,9 @@ func AddCopy(p Provider, from string) (string, error) {
 	if p.HiddenAPIModels == nil {
 		p.HiddenAPIModels = slices.Clone(src.HiddenAPIModels)
 	}
+	if p.DecisionIDs == nil {
+		p.DecisionIDs = slices.Clone(src.DecisionIDs)
+	}
 	p.Searches = p.Searches || src.Searches
 	p.NativeFetch = p.NativeFetch || src.NativeFetch
 	p.Unredacted = p.Unredacted || src.Unredacted
@@ -2848,6 +2871,7 @@ func normalize(p Provider) Provider {
 		p.RestCap = min(max(p.RestCap, 0), MaxQuotaRest)
 	}
 	p.LimitRestCap = min(max(p.LimitRestCap, 0), MaxQuotaRest)
+	p.BalanceEvery = min(max(p.BalanceEvery, 0), MaxBalanceEvery)
 	if _, err := ParseResetAt(p.QuotaResetAt); err != nil {
 		p.QuotaResetAt = ""
 	}
