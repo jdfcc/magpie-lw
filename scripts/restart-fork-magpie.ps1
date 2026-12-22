@@ -124,7 +124,7 @@ function Get-CommandArguments {
 
 function Get-MagpieProcesses {
     $query = "SELECT ProcessId, ParentProcessId, Name, ExecutablePath, CommandLine FROM Win32_Process WHERE Name = 'magpie.exe' OR Name = 'magpie-bun.exe'"
-    return @(Get-CimInstance Win32_Process -Query $query -ErrorAction Stop)
+    return @(Get-CimInstance -Query $query -ErrorAction Stop)
 }
 
 function Get-ExactTargetProcesses {
