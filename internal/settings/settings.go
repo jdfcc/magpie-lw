@@ -381,7 +381,14 @@ type Settings struct {
 	// default downloaded AstrLink Guard: a user who had a model on disk
 	// with RedactModel off before then had turned it off, and this one
 	// hasn't.
-	Redact           bool               `json:"redact,omitempty"`
+	Redact bool `json:"redact,omitempty"`
+	// MaskingOff is masking's one switch turned off (Settings › Privacy &
+	// Security's Masking, Insights › Masking's Turn off; hgk0x on X):
+	// nothing is masked, the user's own words neither, while every
+	// choice under it (Redact, RedactPersonal, RedactWords and the rest)
+	// is kept as it was and applies again once it is on. Off, the
+	// default, changes nothing (masking.Live).
+	MaskingOff       bool               `json:"maskingOff,omitempty"`
 	RedactModelScore map[string]float64 `json:"redactModelScore,omitempty"`
 	RedactShape      bool               `json:"redactShape,omitempty"`
 	RedactModel      bool               `json:"redactModel,omitempty"`
@@ -690,6 +697,12 @@ type Settings struct {
 	// account goes on on its credits (jojonas_xyz on X). Not one of
 	// CodexNoCredits nor CodexCreditsLast.
 	CodexCreditsFirst []string `json:"codexCreditsFirst,omitempty"`
+	// PluginSpendsWallet are the plugin accounts ("<provider>:<account>",
+	// lower-case) let spend their vendor's wallet balance once a plan
+	// window is used up (Open Design's): any other is held there, so
+	// magpie never spends a wallet the user didn't say it may (see
+	// provider.SpendsWallet).
+	PluginSpendsWallet []string `json:"pluginSpendsWallet,omitempty"`
 	// WorkBuddyCheckin presses WorkBuddy's daily check-in (签到) for each
 	// signed-in WorkBuddy (China) account once a Beijing day, claiming the
 	// credits it gives while its event runs.
@@ -988,6 +1001,12 @@ type Settings struct {
 	// the listings are translated with by default (gui.draftModel). A
 	// pick magpie can't find any more is kept, and said.
 	GroupDraft string `json:"groupDraft,omitempty"`
+	// GroupDraftEffort is how hard the model that drafts a routing group
+	// thinks as it drafts (chen on Discord: Smart create took a model and
+	// no level): a level of catalog.EffortRank, fitted to the model's own
+	// levels when it is asked, or empty for magpie's choice, thinking off,
+	// or the least the model has where it can't go without (completeAs).
+	GroupDraftEffort string `json:"groupDraftEffort,omitempty"`
 	// ImageGen is the model magpie's generate_image tool draws with (the
 	// gateway's /v1/images/generations when a request names no model): a
 	// model's id, "off", or empty for one magpie picks (gateway.drawer).
@@ -1880,6 +1899,13 @@ type Settings struct {
 	// agent sends it (liucl on X). Absent is the agent's prompt as sent
 	// (provider.ModelSystemPrompt).
 	ModelSystemPrompts map[string]string `json:"modelSystemPrompts,omitempty"`
+	// ModelNotes are the one-line notes the user gave one model, by
+	// "<provider id>/<model id>": shown only, as the description Claude
+	// Desktop's model menu reads under the model's name in the gateway's
+	// /v1/models, before what magpie says of it there. Never sent to a
+	// vendor or put in a prompt (lixiaoshuang15 on X). Absent is magpie's
+	// description alone (provider.ModelNote).
+	ModelNotes map[string]string `json:"modelNotes,omitempty"`
 	// ModelTiers is the speed the user gave one model, by "<provider
 	// id>/<model id>": "priority" (Codex's Fast) or "ultrafast", sent on
 	// every request for the model of an agent with no fast pick of its own
@@ -3979,7 +4005,7 @@ func saveOwn(s Settings, recording, reads bool) error {
 		}
 	}
 	s.Fallback = fallback
-	for _, e := range []*string{&s.VisionEffort, &s.SearcherEffort} {
+	for _, e := range []*string{&s.VisionEffort, &s.SearcherEffort, &s.GroupDraftEffort} {
 		if *e = strings.ToLower(strings.TrimSpace(*e)); *e != "" && !slices.Contains(catalog.EffortRank, *e) {
 			return fmt.Errorf("a model's reasoning must be one of %s, or empty for the default, not %q", strings.Join(catalog.EffortRank, ", "), *e)
 		}
@@ -4058,6 +4084,10 @@ func saveOwn(s Settings, recording, reads bool) error {
 		s.CodexCreditsFirst[i] = strings.ToLower(u)
 	}
 	s.CodexCreditsFirst = ids(s.CodexCreditsFirst)
+	for i, u := range s.PluginSpendsWallet {
+		s.PluginSpendsWallet[i] = strings.ToLower(u)
+	}
+	s.PluginSpendsWallet = ids(s.PluginSpendsWallet)
 	s.TrayUsage = ""
 	if len(s.TrayUsages) > 0 {
 		s.TrayUsage = s.TrayUsages[0]

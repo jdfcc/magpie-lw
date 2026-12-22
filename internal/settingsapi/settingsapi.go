@@ -39,14 +39,14 @@ var Keys = []string{
 	// network
 	"proxy", "pluginProxy", "updateProxy", "syncProxy", "updateSource",
 	// privacy
-	"redact", "redactPersonal", "redactKinds", "redactWords", "redactWordsAnyCase", "redactWordsWhole", "redactShape", "redactImagesOff", "redactImagesStrict",
+	"maskingOff", "redact", "redactPersonal", "redactKinds", "redactWords", "redactWordsAnyCase", "redactWordsWhole", "redactShape", "redactImagesOff", "redactImagesStrict",
 	"hideRequestText", "showRequestText", "noStats", "noUsageStats", "otel", "gatewayKeepDays", "gatewayKeepMB", "skillCheckOff",
 	// warm-ups and check-ins
 	"codexWarmup", "claudeWarmup", "codexWarmAt", "claudeWarmAt", "codexWarmAts", "claudeWarmAts",
 	"workbuddyCheckin", "traeCheckin", "minimaxCheckin", "qoderCheckin", "checkinAt",
 	// models: replies, vision, images, search
 	"replyModel", "conciseOutput", "noLoopGuard", "claudeLeanPrompt", "claudeNoExtraUsage", "claudeRegionHold", "claudeWaysOut", "claudePrintMode", "refusalRetries", "retryAfterCap", "keepHeldAfter", "retryCount", "retryCodes", "passCodes",
-	"vision", "visionEffort", "imageGen", "videoGen", "speechToText", "textToSpeech", "imageTimeout", "imageResolution", "classifyTimeout", "translate", "translateOK", "groupDraft",
+	"vision", "visionEffort", "imageGen", "videoGen", "speechToText", "textToSpeech", "imageTimeout", "imageResolution", "classifyTimeout", "translate", "translateOK", "groupDraft", "groupDraftEffort",
 	// what every routing group does that says nothing of its own, and
 	// where every provider's requests go on to after its own fallbacks
 	"groupSink", "groupFirstToken", "groupPatience", "fallback",
@@ -247,6 +247,10 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	if _, sent := fields["updateChannel"]; !sent {
 		in.UpdateChannel = cur.UpdateChannel
 	}
+	// nor whether masking is turned off as a whole
+	if _, sent := fields["maskingOff"]; !sent {
+		in.MaskingOff = cur.MaskingOff
+	}
 	// nor whether the masked words match in any case
 	if _, sent := fields["redactWordsAnyCase"]; !sent {
 		in.RedactWordsAnyCase = cur.RedactWordsAnyCase
@@ -299,6 +303,10 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	// row and in Smart create's preview
 	if _, sent := fields["groupDraft"]; !sent {
 		in.GroupDraft = cur.GroupDraft
+	}
+	// nor how hard it thinks, picked beside it
+	if _, sent := fields["groupDraftEffort"]; !sent {
+		in.GroupDraftEffort = cur.GroupDraftEffort
 	}
 	// nor how long a routing group's classifier is given (#2934)
 	if _, sent := fields["classifyTimeout"]; !sent {
@@ -612,6 +620,8 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.CodexNoCredits = cur.CodexNoCredits
 	in.CodexCreditsLast = cur.CodexCreditsLast   // and which only after everything else
 	in.CodexCreditsFirst = cur.CodexCreditsFirst // and which before another account
+	// and which plugin accounts spend their wallet past the plan, set there too
+	in.PluginSpendsWallet = cur.PluginSpendsWallet
 	// and each Codex and Claude account's own daily warm-up (codex-warm-at,
 	// claude-warm-at)
 	in.CodexWarmAtOf, in.ClaudeWarmAtOf = cur.CodexWarmAtOf, cur.ClaudeWarmAtOf

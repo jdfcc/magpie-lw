@@ -29,6 +29,13 @@ func errorf(format string, a ...any) error { return fmt.Errorf(format, a...) }
 // manyModels is where "expose everything" stops being helpful.
 const manyModels = 24
 
+// bestMany is where Best in family stops. Its list is one model a family,
+// so it runs past manyModels on a vendor with many families: OpenCode Go
+// listed 30 on 12-22, its newest last, and deepseek-v4.1-flash-fast, 36th
+// of 40, was cut at the 24th family (Clay on Discord). Only a list of
+// more than bestMany families is cut, at its first bestMany.
+const bestMany = 48
+
 // Available lists every model the vendor is known to serve: the list fetched
 // from the vendor itself when there is one, over the models.dev catalog (or,
 // for an account, whatever the agent's own sign-in can see).
@@ -2247,7 +2254,20 @@ func (p Provider) exposedOf(avail []catalog.Model) []catalog.Model {
 	if p.FreeOnly {
 		return p.FreeOf(heldSettings(), avail)
 	}
+	if p.BestInFamily {
+		return p.firstBest(avail)
+	}
 	return p.firstMany(avail)
+}
+
+// firstBest is Best in family's cut of best (catalog.BestInFamily): the
+// first bestMany of it, or all of it for another magpie, as firstMany has
+// it.
+func (p Provider) firstBest(best []catalog.Model) []catalog.Model {
+	if len(best) <= bestMany || p.IsRemoteMagpie() {
+		return best
+	}
+	return best[:bestMany]
 }
 
 // firstMany is the first manyModels of avail: more than an agent's picker
@@ -2271,12 +2291,13 @@ func (p Provider) servable(avail []catalog.Model) []catalog.Model {
 // NewestInFamily is the models Best in family serves of avail, the
 // vendor's list (Available): the newest of each family among those it can
 // be asked for (catalog.BestInFamily), each in its family's place, then
-// the first 24 of them, whichever mode is on, so the editor draws what it
-// will serve before it is saved. The cut is the one ExposedOf makes, so a
-// model the editor marks best is one an agent is given (#9871: a newer
-// GLM the vendor listed last was marked and not served).
+// the first 48 of them (firstBest), whichever mode is on, so the editor
+// draws what it will serve before it is saved. The cut is the one
+// ExposedOf makes, so a model the editor marks best is one an agent is
+// given (#9871: a newer GLM the vendor listed last was marked and not
+// served).
 func (p Provider) NewestInFamily(avail []catalog.Model) []catalog.Model {
-	return p.firstMany(catalog.BestInFamily(p.servable(avail)))
+	return p.firstBest(catalog.BestInFamily(p.servable(avail)))
 }
 
 // FreeOf is the models of avail p marks free (ListsFree): what Free only
@@ -4040,6 +4061,13 @@ func tariffOf(s settings.Settings, p Provider, known bool, model string) (catalo
 		// hours: the user's is the off-peak one, as its list price is, so
 		// setting one keeps the split (treeman on Discord)
 		pr.Peak = p.PeakOf(model)
+		// a key's own rate (KeyPriceRates) bills against it too: one
+		// price for the model can't be what two keys at 0.08 and 0.15
+		// both pay (cxzlw on Discord); the provider's rate leaves it as
+		// set
+		if p.ownKeyRate > 0 {
+			pr = pr.Times(p.ownKeyRate)
+		}
 		return pr, true
 	}
 	if !known {
@@ -4463,9 +4491,10 @@ func grokBuildBase(l string) (string, bool) {
 // agyGeminiNames are Antigravity's ids of Gemini models whose Gemini API
 // id names no generation, by that id. yapechan on Discord: Usage showed
 // gemini-4-helium with tokens and no cost. Antigravity lists it beside
-// gemini-4-hydrogen and gemini-4-neon; Google's Gemini API, and models.dev's
-// google and google-vertex entries, name it gemini-helium (released
-// 2026-12-18, $1.50 in, $7.50 out, $0.075 cached, as Gemini 4 Hydrogen).
+// gemini-4-hydrogen and gemini-4-neon; Google's Gemini API and Vertex AI,
+// and models.dev's google entry, name it gemini-helium (released
+// 2026-12-18, $1.50 in, $7.50 out, $0.075 cached, as Gemini 4 Hydrogen;
+// models.dev's google-vertex entry had no Helium on 12-22).
 var agyGeminiNames = map[string]string{
 	"gemini-4-helium": "gemini-helium",
 }
@@ -4719,9 +4748,17 @@ type Entry struct {
 	RateWas float64 `json:"rateWas,omitempty"`
 	// Tag is its plugin's own few words on it (catalog.Model's).
 	Tag string `json:"tag,omitempty"`
+	// Note, on a routing group, is the user's own word on it (Group.Note),
+	// its description in the models lists agents read; "" is none.
+	Note string `json:"-"`
 	// Shared are a group's levels its members have in common: its Efforts,
 	// unless the group names its own (Group.Levels).
 	Shared []string `json:"-"`
+	// LevelsNamed is set on a routing group whose levels the user named
+	// (Group.Levels): its Efforts are theirs, which Codex isn't offered
+	// Persistent beside, nor Ultra unless max is among them (codexcat's
+	// ultraHere and persistentHere), as the group's own list isn't
+	LevelsNamed bool `json:"-"`
 	// Reasoning is set on a model that thinks, levels or not: one with a
 	// thinking switch alone has it and no Efforts (a group's: a member
 	// thinks).
