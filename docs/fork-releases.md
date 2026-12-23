@@ -15,7 +15,11 @@ For official version `X.Y.Z`, it:
    release is the version record, so the run stops before merging or building.
 2. Fetches upstream tag `vX.Y.Z` from `yetone/magpie` and merges it into this
    fork's default branch with a merge commit. A conflict fails the run without
-   publishing anything.
+   publishing anything. The merge keeps the fork's `.github/workflows` files
+   unchanged, because the Actions `GITHUB_TOKEN` cannot push workflow-file
+   changes; upstream workflow updates have to be synced separately with a
+   credential that has workflow permission. Conflicts limited to workflow
+   files are resolved in favor of the fork's copy.
 3. Builds the Windows amd64 desktop app and CLI with version
    `X.Y.Z-jdfcc.1`.
 4. Writes `SHA256SUMS`, signs it with the fork's Ed25519 key, attests both

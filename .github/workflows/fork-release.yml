@@ -113,11 +113,31 @@ jobs:
           fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          if ! git merge --no-ff --no-edit -m "merge upstream v${OFFICIAL}" "$upstream_ref"; then
-            git merge --abort || true
-            echo "::error::upstream v${OFFICIAL} conflicts with the fork; resolve it locally before the next run"
-            exit 1
+          base=$(git rev-parse HEAD)
+          status=0
+          git merge --no-ff --no-commit -m "merge upstream v${OFFICIAL}" "$upstream_ref" || status=$?
+          if [ "$status" -ne 0 ]; then
+            conflicts=$(git diff --name-only --diff-filter=U)
+            if [ -z "$conflicts" ]; then
+              git merge --abort || true
+              echo "::error::upstream v${OFFICIAL} could not be merged; inspect the workflow log"
+              exit 1
+            fi
+            unexpected=$(printf '%s\n' "$conflicts" | awk '!/^\.github\/workflows\//')
+            if [ -n "$unexpected" ]; then
+              git merge --abort || true
+              printf '%s\n' "$unexpected" >&2
+              echo "::error::upstream v${OFFICIAL} conflicts with the fork; resolve it locally before the next run"
+              exit 1
+            fi
           fi
+          # The Actions token cannot push workflow-file changes. Keep the fork's
+          # workflows so upstream code merges can still land and be released.
+          if ! git diff --quiet "$base" -- .github/workflows; then
+            git restore --source="$base" --staged --worktree -- .github/workflows
+            echo "::notice::kept the fork's workflow files; sync upstream workflow changes separately"
+          fi
+          git commit --no-edit
 
       - name: Build the fork release
         if: steps.target.outputs.exists != 'true'
