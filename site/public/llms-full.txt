@@ -9321,7 +9321,7 @@ A model that can see still gets the image itself, not a description.
 
 ## Image recognition MCP server
 
-Image recognition is also an MCP server (Streamable HTTP) with one analyze_image tool, which reads an image with the Image recognition model. The address is on the Image recognition MCP server row; by default:
+Image recognition is also an MCP server (Streamable HTTP) with an analyze_image tool, which reads an image with the Image recognition model, and a read_video tool, below. The address is on the Image recognition MCP server row; by default:
 
 ```
 http://127.0.0.1:3425/mcp/magpie/vision
@@ -9331,6 +9331,8 @@ http://127.0.0.1:3425/mcp/magpie/vision
 2. **Call analyze_image.** image is an http(s) URL, a data URL, or an absolute path to a file on this computer (`~/` and `file://` taken, up to 20 MB). An optional prompt asks a question about the image; without one, the image is described.
 
 A file path works only for a caller on this computer. From another computer (with magpie shared on the local network), send a gateway key as `Authorization: Bearer <key>` and the image as a URL or data URL. With Image recognition off, or no model that sees, the tool answers with an error that says where to pick one.
+
+**read_video** lets a model that can see look at a video file on this computer itself, when its agent can't send it one: a video dropped into Codex reaches the model as a path. It gives the model still frames with their times and the sound as audio, at most 32 frames and 60 seconds of sound a call; start, end and fps pick the part to look at. Some agents and models drop the sound. It needs no Image recognition model. macOS reads what it can decode itself (MP4 and MOV with H.264 or HEVC); Windows and Linux need ffmpeg installed. Only an agent on the computer magpie runs on can use it.
 
 ## Generating images and videos
 
@@ -11376,7 +11378,7 @@ On this machine the gateway takes any key. Send `magpie-<your-app-id>` (`Authori
 
 ### Models
 
-`GET /v1/models` lists what the user has turned on: `id` (`provider/model`, or a routing group’s name, sent as it is), `display_name`, `owned_by` (the provider), `reasoning` and `supported_reasoning_levels` (`[{"effort":"low"},…]`, and the same as plain names in `reasoning_levels`), `context_window` and `max_output_tokens` when known, and `modalities` when magpie knows whether it takes images. List them from there rather than shipping a list: the user adds and removes providers in magpie. Reasoning is asked in your API’s own field (`reasoning_effort`, `reasoning.effort`, Anthropic’s `thinking` or `output_config.effort`). `?format=text` gives the ids one a line. The list holds chat models alone: ask for image, video, embedding, rerank, text-to-speech and speech-to-text models with `?kind=image,video,embedding,rerank,speech,transcription` (or `?kind=all`). Each is marked `"kind": "image"`, `"video"`, `"embedding"`, `"rerank"`, `"speech"` or `"transcription"` and goes to `/v1/images/generations`, `/v1/videos`, `/v1/embeddings`, `/v1/rerank`, `/v1/audio/speech` or `/v1/audio/transcriptions`, not a chat route. Cherry Studio, which can’t ask and tells an image or embedding model from a chat one by its id, is listed every kind but speech and transcription. So is a gateway key set to in magpie (Gateway keys › the key’s menu › Advanced › Models listed, or `magpie gateway-key kinds <id> all`), for an app that can’t ask either, and only the models the key may use. `GET /v1/models/{id}` finds a model of any kind by its id.
+`GET /v1/models` lists what the user has turned on: `id` (`provider/model`, or a routing group’s name, sent as it is), `display_name`, `owned_by` (the provider), `reasoning` and `supported_reasoning_levels` (`[{"effort":"low"},…]`, and the same as plain names in `reasoning_levels`), `context_window` and `max_output_tokens` when known, and `modalities` when magpie knows whether it takes images. List them from there rather than shipping a list: the user adds and removes providers in magpie. Reasoning is asked in your API’s own field (`reasoning_effort`, `reasoning.effort`, Anthropic’s `thinking` or `output_config.effort`). `?format=text` gives the ids one a line. The list holds chat models alone: ask for image, video, embedding, rerank, text-to-speech, speech-to-text and OpenAI Decisions models with `?kind=image,video,embedding,rerank,speech,transcription,decision` (or `?kind=all`). Each is marked `"kind": "image"`, `"video"`, `"embedding"`, `"rerank"`, `"speech"`, `"transcription"` or `"decision"` and goes to `/v1/images/generations`, `/v1/videos`, `/v1/embeddings`, `/v1/rerank`, `/v1/audio/speech`, `/v1/audio/transcriptions` or `/v1/decisions`, not a chat route. Cherry Studio, which can’t ask and tells an image or embedding model from a chat one by its id, is listed every kind but speech, transcription and decision. So is a gateway key set to in magpie (Gateway keys › the key’s menu › Advanced › Models listed, or `magpie gateway-key kinds <id> all`), for an app that can’t ask either, and only the models the key may use. `GET /v1/models/{id}` finds a model of any kind by its id.
 
 A vendor’s own fields: `/v1/images/generations` and `/v1/videos` take OpenAI’s fields and pass the others on to a vendor that takes them, such as Volcengine Ark’s `content` (reference video and audio, `draft_task`), `ratio`, `resolution`, `duration: -1`, `tools`, `watermark` and `sequential_image_generation`, and a video’s answer carries Ark’s own fields (`content.last_frame_url`, `usage`). For the rest of a vendor’s API use `/v1/magpie/native/<provider>/<path>`: `GET`, `POST`, `PUT`, `PATCH` or `DELETE`, with `<path>` joined to the provider’s host (not its base URL), in the vendor’s own shape on the user’s key for that provider, a stream as it comes; Ark’s task list is `GET /v1/magpie/native/ark/api/v3/contents/generations/tasks`. It serves a provider added with an API key, not a subscription or sign-in, and Ark’s short paths (`images/generations`, `contents/generations/tasks`) still work under the key’s base. It takes the same gateway key as every route, and a key held to models, accounts or a budget is refused it.
 
@@ -11541,7 +11543,7 @@ Agents now reach its models as `acme/acme-coder`, the same way as any other prov
 
 - The community’s packages (`@magpie-community/*`) update by themselves a little after magpie starts, then every hour.
 - Each plugin’s page has an Automatic updates switch: off keeps a community package on the version it has, on lets any other package (or a git repository) update by itself the same way. `magpie plugin autoupdate <name> on|off|default` does the same. A package a subscription was moved onto is still raised to the version that subscription needs, and no further, while its switch is off.
-- Any other package with a newer version shows a dot on Plugins, and in the sidebar Installed reads “1 update”. Plugins then opens on Installed, which names the plugins with a newer version at the top beside Update all; the user updates them with a click or `magpie plugin update`.
+- Any other package with a newer version shows a dot on Plugins, and in the sidebar Installed reads “1 update”. Plugins then opens on Installed, which names the plugins with a newer version at the top beside Update all; the user updates them with a click or `magpie plugin update`. A plugin that is switched off is left out of both and keeps its version until it is switched on again.
 - A spec pinned to a version (`name@1.2.3`) stays on it until the user updates it: Update to …, Update all and `magpie plugin update` install the newest version and unpin it.
 - A git repository has no version to compare. It shows an update when its branch or tag (the default branch without `#ref`) is at another commit than the one Bun installed: GitHub is asked through its API, any other host with `git ls-remote`, at most every ten minutes, and the hourly check asks again. A spec pinned to a commit never has one. The row shows the commit installed.
 
@@ -11930,6 +11932,7 @@ throw Object.assign(new Error("Acme refused the sign-in; sign in again"), { sign
     used: 37,                   // percent; past 100 when overspent
     resetsAt: "2026-10-03T18:00:00Z", // or resetSecs: 3600
     span: 18000,                // seconds the window runs
+    startsAt: "2026-10-03T13:00:00Z", // when the window began, if the vendor says; its meter marks the time gone by from it
     display: "370 / 1000 credits",
     amount: 370, limit: 1000, unit: "credits", // its own count, when it counts amounts
     model: "opus",              // counts only models whose ids hold this word

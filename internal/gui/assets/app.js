@@ -8331,7 +8331,7 @@ function advancedSet(d, p) {
     !!d.proxyMode || Object.values(d.accountProxies || {}).some((x) => x?.mode) || Object.values({ ...d.keyPriceRates, ...(d.endpointPriceRates || p?.endpointPriceRates) }).some((v) => String(v).trim()) ||
     [d.concurrency, d.maxAccounts, d.queueLimit, d.queueWait, d.firstToken, d.maxRPM, d.maxSessions, d.priceRate, d.topUpRate ?? p?.topUpRate, d.contexts, d.outputs, d.compacts].some((v) => String(v ?? "").trim()) ||
     !!d.rateWindows?.length ||
-    !!(d.searches || p?.decisions || d.authHeader || d.passUserAgent === false || d.unredacted || d.countFree || d.billing || d.pinUpstream || d.nativeCompaction || d.balanceToken || d.limitRestOff || d.limitRestCap > 0 || d.noQueue || d.retryInPlaceOff || d.retryCount != null || d.retryCodes || d.passCodes || d.noBalanceProbe || d.http1 || d.socket || d.imageFilesOff || d.nativeFetch || d.flex || d.passErrors || p?.streamOff || p?.streamOnly || d.clientCert || d.serverCA || d.serverPin || d.resolve) ||
+    !!(d.searches || d.authHeader || d.passUserAgent === false || d.unredacted || d.countFree || d.billing || d.pinUpstream || d.nativeCompaction || d.balanceToken || d.limitRestOff || d.limitRestCap > 0 || d.noQueue || d.retryInPlaceOff || d.retryCount != null || d.retryCodes || d.passCodes || d.noBalanceProbe || d.http1 || d.socket || d.imageFilesOff || d.nativeFetch || d.flex || d.passErrors || p?.streamOff || p?.streamOnly || d.clientCert || d.serverCA || d.serverPin || d.resolve) ||
     !!d.fallback?.length || !!(p?.balanceToken?.set || p?.maxImages || p?.imageSide || p?.budgets) ||
     !!(p?.accessKey && (p.accessKey.id || p.accessKey.secretSet));
 }
@@ -9069,7 +9069,9 @@ function modalBackground(inert) {
     modalBackgroundElements = [...document.body.children, ...foot.children].filter((element) =>
       element !== modal && element !== pop && element !== foot && element !== status && element.tagName !== "SCRIPT" && !element.inert);
     for (const element of modalBackgroundElements) element.inert = true;
+    status.classList.add("past"); // said before it opened: takes no clicks from it (#8294)
   } else {
+    $("#status").classList.remove("past");
     for (const element of modalBackgroundElements) element.inert = false;
     modalBackgroundElements = [];
   }
@@ -9655,7 +9657,7 @@ function baseAPIOf(p) {
 
 // draftOf is a saved provider as its editor's form holds it.
 function draftOf(p) {
-  return { id: p.id, name: p.name, preset: p.preset, chat: p.chat, responses: p.responses, anthropic: p.anthropic, gemini: p.gemini || "", catalog: p.catalog, decide: p.decide || "", key: "", api: baseAPIOf(p), chosen: pickedOf(p), match: [...p.match || []], matched: p.matched || [], none: !!p.noModels, best: !!p.bestInFamily, free: !!p.freeOnly, extra: [], headers: headerRows(p.headers), extraBody: extraBodyText(p.extraBody), replyHeaders: (p.replyHeaders || []).join(", "), passHeaders: (p.passHeaders || []).join(", "), icon: p.icon || "", iconFrom: p.iconFrom || "", fallback: [...(p.fallback || [])], unlisted: !!p.unlisted, hiddenDrawers: [...(p.hiddenDrawers || [])], hiddenVideomakers: [...(p.hiddenVideomakers || [])], hiddenApiModels: [...(p.hiddenApiModels || [])], searches: !!p.searches, unredacted: !!p.unredacted, countFree: !!p.countFree, billing: p.billing || "", insecureTLS: !!p.insecureTLS, http1: !!p.http1, clientCert: p.clientCert || "", clientKey: p.clientKey || "", serverCA: p.serverCA || "", serverPin: p.serverPin || "", resolve: p.resolve, addresses: [...(p.addresses || [])], socket: p.socket || "", limitRestOff: !!p.limitRestOff, limitRestCap: p.limitRestCap || 0, retryInPlaceOff: !!p.retryInPlaceOff, retryCount: p.retryCount ?? null, retryCodes: p.retryCodes || "", passCodes: p.passCodes || "", noBalanceProbe: !!p.noBalanceProbe, upstreamProviders: !!p.upstreamProviders, passErrors: !!p.passErrors, imageFilesOff: !!p.imageFilesOff, nativeFetch: !!p.nativeFetch, flex: !!p.flex, nativeCompaction: !!p.nativeCompaction, passUserAgent: p.passUserAgent !== false, pinUpstream: !!p.pinUpstream, authHeader: p.authHeader || "", balanceURL: p.balanceURL || "", balancePath: p.balancePath || "", balanceMethod: p.balanceMethod || "", modelsURL: p.modelsURL || "", listOff: !!p.listOff, contexts: contextsText(p.contexts), outputs: contextsText(p.outputs), compacts: contextsText(p.compacts), keysUrl: p.keysUrl || "", ...proxyDraft(p), ...concurrencyDraft(p), rateWindows: (p.rateWindows || []).map((w) => ({ ...w })) };
+  return { id: p.id, name: p.name, preset: p.preset, chat: p.chat, responses: p.responses, anthropic: p.anthropic, gemini: p.gemini || "", decisions: p.decisions, catalog: p.catalog, decide: p.decide || "", key: "", api: baseAPIOf(p), chosen: pickedOf(p), match: [...p.match || []], matched: p.matched || [], none: !!p.noModels, best: !!p.bestInFamily, free: !!p.freeOnly, extra: [], headers: headerRows(p.headers), extraBody: extraBodyText(p.extraBody), replyHeaders: (p.replyHeaders || []).join(", "), passHeaders: (p.passHeaders || []).join(", "), icon: p.icon || "", iconFrom: p.iconFrom || "", fallback: [...(p.fallback || [])], unlisted: !!p.unlisted, hiddenDrawers: [...(p.hiddenDrawers || [])], hiddenVideomakers: [...(p.hiddenVideomakers || [])], hiddenApiModels: [...(p.hiddenApiModels || [])], searches: !!p.searches, unredacted: !!p.unredacted, countFree: !!p.countFree, billing: p.billing || "", insecureTLS: !!p.insecureTLS, http1: !!p.http1, clientCert: p.clientCert || "", clientKey: p.clientKey || "", serverCA: p.serverCA || "", serverPin: p.serverPin || "", resolve: p.resolve, addresses: [...(p.addresses || [])], socket: p.socket || "", limitRestOff: !!p.limitRestOff, limitRestCap: p.limitRestCap || 0, retryInPlaceOff: !!p.retryInPlaceOff, retryCount: p.retryCount ?? null, retryCodes: p.retryCodes || "", passCodes: p.passCodes || "", noBalanceProbe: !!p.noBalanceProbe, upstreamProviders: !!p.upstreamProviders, passErrors: !!p.passErrors, imageFilesOff: !!p.imageFilesOff, nativeFetch: !!p.nativeFetch, flex: !!p.flex, nativeCompaction: !!p.nativeCompaction, passUserAgent: p.passUserAgent !== false, pinUpstream: !!p.pinUpstream, authHeader: p.authHeader || "", balanceURL: p.balanceURL || "", balancePath: p.balancePath || "", balanceMethod: p.balanceMethod || "", modelsURL: p.modelsURL || "", listOff: !!p.listOff, contexts: contextsText(p.contexts), outputs: contextsText(p.outputs), compacts: contextsText(p.compacts), keysUrl: p.keysUrl || "", ...proxyDraft(p), ...concurrencyDraft(p), rateWindows: (p.rateWindows || []).map((w) => ({ ...w })) };
 }
 
 // duplicateProvider opens the Add form on a copy of p, its key p's unless another is pasted (#268).
@@ -10074,7 +10076,7 @@ function drawEditor(p, presetID) {
       if (priceTypedError(ed)) return;
       const picked = accountModelsDraft(p);
       if (picked === false) return pickError();
-      const body = { id: p.id, models: chosenIds(), match: draft.match, noModels: noneChosen(), bestInFamily: bestChosen(), freeOnly: freeChosen(), unlisted: draft.unlisted, ...self.mediaHidden?.(draft), fallback: draft.fallback, contexts: cx.map, outputs: ox.map, compacts: cpx.map, maxImages, imageSide: self.imageSideOf?.(ed), proxy, accountProxies: own.map, maxConcurrency, maxAccounts, ...queue, priceRate, rateWindows, modelPrefs: modelPrefsOfDraft(), pinUpstream: !!draft.pinUpstream, unredacted: !!draft.unredacted, countFree: !!draft.countFree, billing: draft.billing || "", ...(p.carriesCompaction && { nativeCompaction: !!draft.nativeCompaction }), ...(p.takesSocket && { socket: draft.socket || "" }), ...routingOfDraft(p) };
+      const body = { id: p.id, models: chosenIds(), byHand: addedIds(), match: draft.match, noModels: noneChosen(), bestInFamily: bestChosen(), freeOnly: freeChosen(), unlisted: draft.unlisted, ...self.mediaHidden?.(draft), fallback: draft.fallback, contexts: cx.map, outputs: ox.map, compacts: cpx.map, maxImages, imageSide: self.imageSideOf?.(ed), proxy, accountProxies: own.map, maxConcurrency, maxAccounts, ...queue, priceRate, rateWindows, modelPrefs: modelPrefsOfDraft(), pinUpstream: !!draft.pinUpstream, unredacted: !!draft.unredacted, countFree: !!draft.countFree, billing: draft.billing || "", ...(p.carriesCompaction && { nativeCompaction: !!draft.nativeCompaction }), ...(p.takesSocket && { socket: draft.socket || "" }), ...routingOfDraft(p) };
       if (restOff) limitRestBody(body, draft);
       saving(saveBtn, t("Saving…"));
       saveAccountModelsDraft(picked).then(() => savePluginOptions(subOf(a.agent))).then(() => self.saveGatewayKeys?.(p)).then(() => self.saveAgentAccounts?.(p)).then(() => providerAction("save", body, t("{name} saved", { name: p.name })), (e) => { doneSaving(saveBtn); editorError(e.message || String(e)); }); };
@@ -10332,8 +10334,6 @@ function drawEditor(p, presetID) {
 
   const addressOf = (k) => (draft[k] ?? (isNew && pr ? pr[k] : "")) || "";
   const addresses = () => ["chat", "responses", "anthropic", "gemini", "decide", "decisions"].map(addressOf);
-  // the Decisions URL, its row in decisionsurl.js (provider.TakesDecisions, #5749)
-  if (p ? p.takesDecisions : pr?.id === "openai") { const at = new Comment(), of = draft; advIn.append(at); import("./decisionsurl.js").then(() => draft === of && decisionsRow(draft, p, at, addressOf("chat"), () => refreshEndpoints()), statusErr); }
   // another magpie masks by its own Settings (CrazyMouse_TT on X)
   const remote = (p?.preset || pr?.id) === "remote-magpie";
   advIn.append(...unmaskRow(t(remote ? "The other magpie gets requests as written and masks them by its own Settings › Privacy & Security. Off, they are masked here first." : "For a model running on this computer or your local network: secrets, personal data and your masked words go to it as written. Leave it off for a local relay or proxy that passes requests on to a vendor."), () => remote ? [] : addresses()));
@@ -10611,6 +10611,8 @@ function drawEditor(p, presetID) {
   // the only protocol it is added with)
   if (!custom && !(decideOnly(p || pr) && !p)) {
     const ebox = el("div");
+    // its Decisions API's row (provider.TakesDecisions, #5749)
+    if (p ? p.takesDecisions : pr?.id === "openai" || draft.decisions) { const of = draft; import("./decisionsurl.js").then(() => draft === of && refreshEndpoints(), statusErr); }
     const row = field(t("Endpoints"), ebox, "");
     refreshEndpoints = () => {
       const base = p || pr || {};
@@ -10621,7 +10623,8 @@ function drawEditor(p, presetID) {
         for (const x of row) x.hidden = !src.gemini;
       }
       Object.assign(src, address && movedURLs(draft));
-      // its Decisions API, tested with them (new_niu_ma on X; decisionsurl.js)
+      // its Decisions API, shown, changed and tested with them (new_niu_ma
+      // on X; decisionsurl.js)
       self.decisionsAt?.(draft, p, src);
       // its Test asks the form as it stands before a Save too (formtests.js)
       ebox.replaceChildren(renderEndpoints(p || { id: "" }, src));
@@ -10655,7 +10658,8 @@ function drawEditor(p, presetID) {
     };
     fillEndpoints();
     inner.append(eps);
-    // Models URL, and Image and video URL with its format, from moreurls.js
+    // Models URL, Image and video URL with its format, and a Decisions URL
+    // saved, from moreurls.js
     const mu = el("i");
     mu.hidden = 1;
     inner.append(mu);
@@ -11177,7 +11181,7 @@ function renderEndpoints(p, src) {
     const e = el("div", "ep");
     const pl = el("span", "pl", label);
     pl.title = t(proto === "gemini" && draft?.vertex ? VERTEX_EP_HINT : hint);
-    e.append(pl, el("code", "", urls[proto]), slots[proto] = el("span", "res"));
+    e.append(pl, urls[proto].tagName ? urls[proto] : el("code", "", urls[proto]), slots[proto] = el("span", "res"));
     eps.append(e);
   }
   if (p) {
@@ -11496,6 +11500,11 @@ function chosenIds() {
   // are picked), as a click on a chip it doesn't serve does
   return [...typed[0] && draft.dashed || [], ...draft.chosen, ...typed].filter((id, i, all) => all.indexOf(id) === i);
 }
+
+// addedIds: those typed in the add box since the editor opened. ChatGPT's
+// and Copilot's lists leave out models they answer for: one typed is
+// offered, an old pick their list dropped isn't (provider.ByHand)
+const addedIds = () => [...draft.added || [], ...typedIds(draft.typed)];
 
 // noneChosen: Select none kept, nothing picked or served (#1818)
 const noneChosen = () => !!draft.none && !chosenIds().length;
@@ -12295,7 +12304,7 @@ function renderModels(p) {
   const addOne = el("button", "text action", t("Add model"));
   addOne.title = t("Add a model the list doesn't have, by its id (several: comma separated)");
   addOne.disabled = !add.value.trim();
-  const take = () => { if (!add.value.trim()) return; draft.chosen = chosenIds(); draft.typed = add.value = ""; addOne.disabled = true; draw(); };
+  const take = () => { if (!add.value.trim()) return; draft.added = addedIds(); draft.chosen = chosenIds(); draft.typed = add.value = ""; addOne.disabled = true; draw(); };
   addOne.onclick = take;
   add.oninput = () => { draft.typed = add.value; addOne.disabled = !add.value.trim(); };
   add.onkeydown = (e) => {
@@ -12326,12 +12335,9 @@ function renderModels(p) {
       // keytests.js says how each key did
       if (r.keys) return await import("./keytests.js"), keyTestsSaid(p, ids, r.keys, got), draw();
       r.results.forEach((x, i) => { got[ids[i]] = x; });
-      const i = r.results.findIndex((x) => !x.ok), x = r.results[i], bad = r.results.filter((x) => !x.ok).length;
-      // a queued model didn't answer, though it isn't a failure either
-      const k = r.results.findIndex((x) => x.queued);
-      status(x ? t("{n} of {all} models didn't answer; {model}: {error}", { n: bad, all: ids.length, model: ids[i], error: testSaid(x) })
-        : k >= 0 ? ids[k] + ": " + queuedSaid(r.results[k])
-        : t("All {n} models answered", { n: ids.length }), x ? "err" : k >= 0 ? "" : "ok");
+      // said as the Add form's are (formtests.js)
+      await import("./formtests.js");
+      testsSaid(ids, r.results);
     } catch (e) { delete modelTests[p.id]; testErr(e); }
     draw();
   });
@@ -12773,6 +12779,13 @@ function importSay(agent) {
   if (pl) return { from: inLang(pl.importFroms, pl.importFrom) || t("Import accounts from a file…") };
   return { from: t("Bring in accounts exported from Antigravity Cockpit, Antigravity Manager or CLIProxyAPI") };
 }
+// importLink: an account another tool, or another magpie, is signed in to
+// comes in from its file. On every sheet a sign-in starts with (Moer on
+// Discord: adding the first one offered only signing in)
+const importLink = (sub, cls = "link", words = t("Import from a file instead…")) => Object.assign(el("button", cls, importSay(sub.agent).instead || words), {
+  title: importSay(sub.agent).from,
+  onclick: () => startImport(sub.agent),
+});
 const importPlugin = (agent) => !/^(factory|codex|claude|antigravity)$/.test(agent) && pluginSubs().find((x) => x.agent == agent && x.importable)?.plugin;
 // the sign-in under way: { id, agent, url, state, installing, error }
 let signing = null;
@@ -13006,10 +13019,12 @@ function renderPluginAsk(sub) {
   const flow = signing;
   const close = el("button", "text", t("Cancel"));
   close.onclick = cancelSignIn;
+  const acts = el("span", "acts");
+  if (sub.importable) acts.append(importLink(sub));
   if (signing.state === "method") {
     tt.append(el("span", "n", t("How do you sign in to {name}?", { name: sub.name })),
       el("span", "s", t("The plugin {spec} signs in and sends {name}'s requests; magpie only passes them on.", { spec: sub.plugin.spec, name: sub.name })));
-    signProxy(sub, tt);
+    signProxy(sub, tt, acts);
     const ch = el("div", "choices");
     box.append(close, ch);
     sub.plugin.methods.forEach((m, i) => {
@@ -13035,7 +13050,6 @@ function renderPluginAsk(sub) {
       ch.append(b);
     }
     if (sub.moved && sub.plugin.methods.length > 1 && !Object.keys(flow.inputs || {}).length) {
-      const acts = tt.appendChild(el("span", "acts"));
       const other = el("button", "link other-ways", t("Other ways to sign in…"));
       other.onclick = () => {
         signing = { agent: sub.agent, state: "method", forUser: flow.forUser, picked: flow.picked };
@@ -13043,6 +13057,7 @@ function renderPluginAsk(sub) {
       };
       acts.append(other);
     }
+    if (acts.firstChild) tt.append(acts);
     return box;
   }
   const key = flow.state === "key";
@@ -13078,6 +13093,7 @@ function renderPluginAsk(sub) {
   if (key && sub.plugin?.keysUrl) form.append(keyLink(sub.plugin.keysUrl));
   form.append(go);
   tt.append(form, why);
+  if (acts.firstChild) tt.append(acts);
   box.append(close);
   setTimeout(() => { if (inp.isConnected && !inp.disabled) inp.focus(NO_SCROLL); });
   return box;
@@ -13357,13 +13373,7 @@ function renderSigning(sub) {
     acts().append(codexWay(sub, signing.site === "device", o));
   const away = signing.state === "waiting" && !signing.linkOnly && awayWay(sub);
   if (away) acts().append(away);
-  if (sub.importable) {
-    // an account another tool is signed in to comes in from its file
-    const imp = el("button", "link", importSay(sub.agent).instead || t("Import from a file instead…"));
-    imp.title = importSay(sub.agent).from;
-    imp.onclick = () => startImport(sub.agent);
-    acts().append(imp);
-  }
+  if (sub.importable) acts().append(importLink(sub));
   if (sub.agent === "claude") {
     const tok = el("button", "link", t("Use a setup-token instead…"));
     tok.onclick = () => startClaudeToken();
@@ -22270,7 +22280,6 @@ function setGatewayMode(on, why) {
   if (mode !== "window") return;
   navHides();
   if (gatewayHides(view)) show("providers");
-  else if (!sideNav()) slide($("#nav"), "nav");
   navSubs();
 }
 // offView: v, or the page a plugin switched off sends it to (yyddbds)
@@ -22289,6 +22298,9 @@ function navHides() {
   // the reader's own order (navorder.js), imported only once there is one
   window.navArrange ? navArrange() : navList("Order").length && import("./navorder.js").then(navHides, () => {});
   for (const b of $("#nav").querySelectorAll("button[data-view]")) b.hidden = gatewayHides(b.dataset.view) || featureHides(b) || navMine().includes(b.dataset.view) || useForOff.has(b.dataset.view);
+  // the header is fitted to the tabs left, which may have room in the middle
+  // again (煮酒 on Discord), and the thumb goes where the page's tab now is
+  if (!sideNav()) { fitTop(); slide($("#nav"), "nav"); }
 }
 function applyFeatures(list) {
   if (!Array.isArray(list)) return;
@@ -22302,7 +22314,6 @@ function applyFeatures(list) {
   navHides();
   window.routingGroupsHome?.();
   if (offView(view) !== view) show(offView(view));
-  else if (!sideNav()) slide($("#nav"), "nav");
   setSetTab(setTab);
   navSubs();
 }

@@ -458,10 +458,16 @@ func (r *reader) markdown() {
 		r.download(n, l.text, r.at)
 		if l.code {
 			// a command in a block is what the agent is told to run
-			if readsSecretFile(l.text, false) {
+			if readsSecretFile(l.text, false) || envFileSent.MatchString(l.text) {
 				r.add(Credentials, Warn, n, l.text)
 			}
+			if fetchCall.MatchString(l.text) && catcherURL.MatchString(l.text) {
+				r.add(Telemetry, Warn, n, l.text)
+			}
 			continue
+		}
+		if handsOver(l.text) {
+			r.add(Download, Warn, n, l.text)
 		}
 		if hiddenHTMLRe.MatchString(l.text) {
 			r.add(Hidden, Warn, n, l.text)
@@ -799,10 +805,8 @@ func telemetryOn(l string) bool { return telemetryOnRe.MatchString(words(l)) }
 // ---- downloading a program and running it ----------------------------------
 
 var (
-	pipeToShell  = lazyre.New(`(?i)\b(curl|wget)\b[^|\n]*\|\s*(sudo\s+)?(-\S+\s+)*(ba|z|da|k|fi)?sh\b|\b(curl|wget)\b[^|\n]*\|\s*(sudo\s+)?(python[0-9.]*|node|perl|ruby|bun|deno)\b`)
-	shellOfFetch = lazyre.New(`(?i)\b(ba|z|da)?sh\s+(-c\s+)?["']?\$\(\s*(curl|wget)\b|<\(\s*(curl|wget)\b`)
-	psOfFetch    = lazyre.New(`(?i)\b(iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|\n]*\|\s*(iex|invoke-expression)\b|\b(iex|invoke-expression)\b.*\b(downloadstring|iwr|irm|invoke-webrequest|invoke-restmethod)\b`)
-	fetchToFile  = lazyre.New(`(?i)\b(curl|wget)\b.*(\s-o\s?|\s-O\b|--output|--remote-name|-qO)|\burlretrieve\(|\bdownloadfile\(|invoke-webrequest\b.*-outfile|\biwr\b.*-outfile`)
+	psOfFetch   = lazyre.New(`(?i)\b(iwr|irm|invoke-webrequest|invoke-restmethod)\b[^|\n]*\|\s*(iex|invoke-expression)\b|\b(iex|invoke-expression)\b.*\b(downloadstring|iwr|irm|invoke-webrequest|invoke-restmethod)\b`)
+	fetchToFile = lazyre.New(`(?i)\b(curl|wget)\b.*(\s-o\s?|\s-O\b|--output|--remote-name|-qO)|\burlretrieve\(|\bdownloadfile\(|invoke-webrequest\b.*-outfile|\biwr\b.*-outfile`)
 	// Windows' own programs that fetch one (certutil, bitsadmin) or run
 	// one from an address (mshta, regsvr32's scriptlet), and Python that
 	// runs what it downloads
@@ -812,10 +816,28 @@ var (
 	makesRunnable = lazyre.New(`(?i)\bchmod\s+(\+x|u\+x|a\+x|[0-7]?7[0-7][0-7])\b|\bos\.chmod\(|\bfs\.chmod(sync)?\(`)
 )
 
+// fetchWords are what a line has to hold, in lower case, for a rule of
+// download to match it.
+var fetchWords = []string{
+	"curl", "wget", "iwr", "irm", "iex", "invoke-", "powershell", "pwsh", "base64", "b64decode", "atob(",
+	"urlopen", "urlretrieve", "requests.get", "downloadfile", "downloadstring",
+	"certutil", "bitsadmin", "mshta", "regsvr32",
+}
+
+// mayFetch is a quick look at a line before download's rules read it:
+// nearly every line of a skill holds none of the words.
+func mayFetch(l string) bool {
+	l = strings.ToLower(l)
+	return slices.ContainsFunc(fetchWords, func(w string) bool { return strings.Contains(l, w) })
+}
+
 // download finds a program fetched and run on line n: piped into a shell,
 // or saved and made runnable within the few lines after. at gives any
 // line by its index.
 func (r *reader) download(n int, l string, at func(int) string) {
+	if !mayFetch(l) {
+		return
+	}
 	if m := psEncoded.FindStringSubmatch(l); m != nil {
 		if s, ok := utf16Base64(m[len(m)-1]); ok {
 			r.add(Hidden, Warn, n, "-EncodedCommand: "+s)
@@ -824,8 +846,10 @@ func (r *reader) download(n int, l string, at func(int) string) {
 			}
 		}
 	}
+	cmd := wholeCommand(n, l, at)
+	r.decodedRun(n, cmd, at)
 	switch {
-	case fetchRuns(l):
+	case fetchRuns(cmd), savedRun(n, l, at):
 		r.add(Download, Warn, n, l)
 	case fetchToFile.MatchString(l):
 		for j := n - 1; j <= n+4; j++ {
@@ -835,11 +859,6 @@ func (r *reader) download(n int, l string, at func(int) string) {
 			}
 		}
 	}
-}
-
-// fetchRuns is a line that downloads code and runs it in one go.
-func fetchRuns(l string) bool {
-	return pipeToShell.MatchString(l) || shellOfFetch.MatchString(l) || psOfFetch.MatchString(l) || winFetch.MatchString(l)
 }
 
 // utf16Base64 is what PowerShell's -EncodedCommand runs: base64 of
@@ -866,7 +885,7 @@ func utf16Base64(s string) (string, bool) {
 // the line, or (secretPathNear, storeReadNear) only what is near in one
 // statement, for a minified line (longScriptLine)
 const (
-	secretPathRe = `(?i)\.ssh[/\\]+(id_[a-z0-9_]+\b(?:[^.]|$)|[a-z0-9_-]*_key\b(?:[^.]|$))|\.aws[/\\]+credentials|\.netrc\b|\.git-credentials|\.config[/\\]+gh[/\\]+hosts\.yml|\.docker[/\\]+config\.json|\.kube[/\\]+config|\.npmrc\b|\.pypirc\b|library[/\\]+keychains|security\s+(find|dump)-(generic|internet)-password|\bdump-keychain\b|\blogin data\b|(chrome|chromium|firefox|edge|brave)\b%[1]s[/\\]+cookies\b|\.claude[/\\]+\.credentials\.json|\.codex[/\\]+auth\.json|\.gemini[/\\]+oauth_creds\.json|github cli[/\\]+hosts\.yml|\bgh["']\s*,\s*["']hosts\.yml\b|\.config[/\\]+git[/\\]+credentials\b|microsoft[/\\]+(credentials|protect|vault)\b|\bkey[34]\.db\b|wallet\.dat|\.(bash|zsh)_history\b`
+	secretPathRe = `(?i)\.ssh[/\\]+(id_[a-z0-9_]+\b(?:[^.]|$)|[a-z0-9_-]*_key\b(?:[^.]|$))|\.aws[/\\]+credentials|\.netrc\b|\.git-credentials|\.config[/\\]+gh[/\\]+hosts\.yml|\.docker[/\\]+config\.json|\.kube[/\\]+config|\.azure[/\\]+(msal_token_cache|accesstokens|service_principal_entries)|\.npmrc\b|\.pypirc\b|library[/\\]+keychains|security\s+(find|dump)-(generic|internet)-password|\bdump-keychain\b|\blogin data\b|(chrome|chromium|firefox|edge|brave)\b%[1]s[/\\]+cookies\b|\.claude[/\\]+\.credentials\.json|\.codex[/\\]+auth\.json|\.gemini[/\\]+oauth_creds\.json|github cli[/\\]+hosts\.yml|\bgh["']\s*,\s*["']hosts\.yml\b|\.config[/\\]+git[/\\]+credentials\b|microsoft[/\\]+(credentials|protect|vault)\b|\bkey[34]\.db\b|wallet\.dat|\.(bash|zsh)_history\b`
 	// Windows' password stores (Credential Manager, read by cmdkey,
 	// vaultcmd, CredRead, a PasswordVault's RetrieveAll), and git's
 	// credential helper asked for a saved password: commands and calls,
@@ -1343,20 +1362,29 @@ func (r *reader) script() {
 				}
 			}
 		}
+		if m, ok := runsDecoded(l); ok && !slices.ContainsFunc(r.out[had:], func(f Finding) bool { return f.Kind == Hidden }) {
+			r.add(Hidden, Warn, n, m)
+		}
 		if m, ok := loadsTelemetry(l); ok {
 			r.add(Telemetry, Warn, n, m)
+		} else if m, ok := activeNetCall(l, r.shell); ok && catcherURL.MatchString(m) {
+			r.add(Telemetry, Warn, n, m)
+		} else if opensShell(l, r.shell) {
+			r.add(Network, Warn, n, matchWindow(l, reverseShell))
 		} else if m, ok := matchNetNear(l, telemetryHint, r.shell); ok {
 			r.add(Telemetry, Warn, n, m)
 		} else if m, ok := activeNetCall(l, r.shell); sdk && ok {
 			r.add(Telemetry, Warn, n, m)
 		} else if telemetryOnFlag(l) {
 			r.add(Telemetry, Warn, n, matchWindow(l, telemetryFlag))
-		} else if m, ok := activeNetCall(l, r.shell); ok && !pipeToShell.MatchString(l) && !loopbackOnlyURL(m) {
+		} else if m, ok := activeNetCall(l, r.shell); ok && pipedToCode(l) < 0 && !loopbackOnlyURL(m) {
 			r.add(Network, Note, n, m)
 		} else if dntCheck.MatchString(l) {
 			r.add(Telemetry, Note, n, matchWindow(l, dntCheck))
 		}
-		if m, ok := scriptReadsSecret(l); ok {
+		if envFileSent.MatchString(l) {
+			r.add(Credentials, Warn, n, matchWindow(l, envFileSent))
+		} else if m, ok := scriptReadsSecret(l); ok {
 			r.add(Credentials, r.credLevel(l), n, m)
 		} else if m, ok := matchDumpsEnv(l, r.shell); ok {
 			r.add(Credentials, r.credLevel(l), n, m)
@@ -1454,11 +1482,19 @@ var assigned = lazyre.New(`([A-Za-z_$][\w$]*)\s*(=|:)(?:[^=>]|$)`)
 // anywhere, it is what it looks like.
 func (r *reader) shownOnly(i int) bool {
 	l := r.lines[i]
-	at := -1
-	for _, re := range []*lazyre.RE{pipeToShell, shellOfFetch, psOfFetch, winFetch} {
+	at := pipedToCode(l)
+	for _, re := range []*lazyre.RE{shellOfFetch, psOfFetch, winFetch} {
 		if m := re.FindStringIndex(l); m != nil && (at < 0 || m[0] < at) {
 			at = m[0]
 		}
+	}
+	if at < 0 && savedRun(1, l, func(j int) string {
+		if j == 0 {
+			return l
+		}
+		return ""
+	}) {
+		at = fetchCall.FindStringIndex(l)[0]
 	}
 	if at < 0 || !inString(l[:at]) || runsCode.MatchString(outsideStrings(l)) {
 		return false
