@@ -13,8 +13,10 @@
 //     group}. It answers {id, url, token, version}; the token is given
 //     this once, and kept here only hashed.
 //   - PUT /api/groups/<id>, with Authorization: Bearer <token>, puts a new
-//     version up in its place, at the same link. base, when the body has
-//     it, is the version the sender's group came from (0: it can't say):
+//     version up in its place, at the same link (the same version, when
+//     all it does is name the user's own providers "custom"). base, when
+//     the body has it, is the version the sender's group came from (0: it
+//     can't say):
 //     when that isn't the newest, another computer with the token updated
 //     it since, and the answer is 409 {error, version}, the newest one, with
 //     nothing changed. A magpie from before base sends none, and its update
@@ -58,6 +60,16 @@ const MAX_TITLE = 80;
 const MAX_DESCRIPTION = 300;
 const MAX_AUTHOR = 40;
 const MAX_MEMBER = 200;
+// MAX_PATTERNS are the patterns a group may take models by, and MAX_PATTERN
+// how long one is: every magpie that lists the group matches each of them
+// against all its models
+export const MAX_PATTERNS = 64;
+const MAX_PATTERN = 200;
+// MAX_DEPTH is how deep a group's objects may be nested. magpie's own are
+// four or five deep
+const MAX_DEPTH = 24;
+// MAX_NAMED is how many models a listed group tells that it names (named)
+const MAX_NAMED = 256;
 const MAX_QUERY = 60;
 const ID = /^[a-z2-7]{12}$/;
 const DEVICE = /^[0-9a-f]{32}$/;
@@ -208,6 +220,20 @@ function words(v, max, name, need) {
   return { s };
 }
 
+// deeper is whether v holds objects or lists more than max deep. It keeps
+// its own list of what to look at, as text of a few KB can be nested deeper
+// than a function can call itself
+function deeper(v, max) {
+  const left = [[v, 0]];
+  while (left.length) {
+    const [x, at] = left.pop();
+    if (!x || typeof x !== "object") continue;
+    if (at >= max) return true;
+    for (const y of Object.values(x)) left.push([y, at + 1]);
+  }
+  return false;
+}
+
 // read reads a shared group from the request: its words, whether it is
 // listed, and the group as kept, or an error to answer with
 async function read(req) {
@@ -237,7 +263,10 @@ async function read(req) {
   if (!Array.isArray(members) || members.length > MAX_MEMBERS) return bad(`a group has at most ${MAX_MEMBERS} members`);
   for (const m of members)
     if (typeof m !== "string" || !m || m.length > MAX_MEMBER || !MEMBER.test(m)) return bad("a member is a model's name, \"provider/model\"");
-  const match = Array.isArray(g.match) ? g.match.filter((p) => typeof p === "string" && p) : [];
+  const match = g.match ?? [];
+  if (!Array.isArray(match) || match.length > MAX_PATTERNS) return bad(`a group has at most ${MAX_PATTERNS} patterns`);
+  for (const p of match) if (typeof p !== "string" || !p || [...p].length > MAX_PATTERN) return bad(`a pattern is text of at most ${MAX_PATTERN} characters`);
+  if (deeper(g, MAX_DEPTH)) return bad("a group isn't nested so deep");
   if (!members.length && !match.length) return bad("a shared group has a member, or a pattern it matches");
   const group = { ...g };
   for (const k of PRIVATE) delete group[k];
@@ -252,6 +281,37 @@ async function read(req) {
     body,
     models: members.join(" ").toLowerCase(),
   };
+}
+
+// custom is a model's or pattern's name with its provider one the user
+// added themselves (provider.publicMember)
+const custom = (s) => s.replace(/^((?:free:)?(?:re:\^)?)[^/]+\//, "$1custom/");
+// renamed is whether next is was with nothing changed but providers named
+// "custom" that was named as their user had
+function renamed(was, next) {
+  if (typeof was === "string") return next === was || next === custom(was);
+  if (!was || !next || typeof was !== "object" || typeof next !== "object") return was === next;
+  if (Array.isArray(was) !== Array.isArray(next)) return false;
+  const keys = Object.keys(was);
+  if (Object.keys(next).length !== keys.length) return false;
+  const seen = new Set();
+  return keys.every((k) => {
+    const to = Object.hasOwn(next, k) ? k : custom(k);
+    if (!Object.hasOwn(next, to) || seen.has(to)) return false;
+    seen.add(to);
+    return renamed(was[k], next[to]);
+  });
+}
+// onlyNames is whether update v of a shared group (row) does nothing but
+// take off it the names of the user's own providers that an older magpie
+// left there. Nobody who imported it has anything new to look at
+function onlyNames(row, v) {
+  if (v.body === row.body || v.title !== row.title || v.description !== row.description || v.author !== row.author || v.public !== row.public) return false;
+  try {
+    return renamed(JSON.parse(row.body), JSON.parse(v.body));
+  } catch {
+    return false;
+  }
 }
 
 // counted is each group's users this week and its likes
@@ -276,10 +336,42 @@ export const SORTS = Object.keys(ORDER);
 
 function parsed(body) {
   try {
-    return JSON.parse(body);
+    return JSON.parse(body) || {};
   } catch {
-    return { group: {} };
+    return {};
   }
+}
+
+// texts are the texts of list v, none when it isn't a list
+const texts = (v) => (Array.isArray(v) ? v.filter((s) => typeof s === "string") : []);
+
+// named are the models group g names of its patterns' providers, other than
+// as its members: in its weights, its rules and the like. magpie tells by
+// them which provider here such a pattern is taken from. A group is what
+// somebody sent: whatever it holds, it is told of what can be read, and
+// never keeps the list it is in from being given
+function named(g) {
+  const members = texts(g.members);
+  const own = new Set(
+    [...texts(g.match), ...members]
+      .filter((p) => /^(free|re):|\*/.test(p))
+      .map((p) => /^(?:free:)?(?:re:\^)?([^/*]+)\//.exec(p)?.[1])
+      .filter(Boolean),
+  );
+  if (!own.size) return [];
+  const out = new Set();
+  const left = [{ ...g, name: "" }];
+  while (left.length && out.size < MAX_NAMED) {
+    const v = left.pop();
+    if (typeof v === "string") {
+      if (v.length <= MAX_MEMBER && own.has(v.split("/", 1)[0]) && MEMBER.test(v) && !v.includes("*") && !members.includes(v)) out.add(v);
+    } else if (v && typeof v === "object") {
+      // the last is looked at first, so what is named first is told first
+      const next = Array.isArray(v) ? v : Object.entries(v).flat();
+      for (let i = next.length - 1; i >= 0; i--) left.push(next[i]);
+    }
+  }
+  return [...out];
 }
 
 // listed is a page of the listed groups in sort's order (ORDER),
@@ -308,7 +400,10 @@ export async function listed(db, { sort = "top", q = "", page = 0 } = {}, now = 
         author: r.author,
         version: r.version,
         updated: r.updated,
-        members: Array.isArray(g.members) ? g.members : [],
+        members: texts(g.members),
+        // the patterns it takes models by: a group may have no other
+        match: texts(g.match),
+        named: named(g),
         routing: typeof g.routing === "string" ? g.routing : "",
         rules: Array.isArray(g.rules) ? g.rules.length : 0,
         uses: r.uses,
@@ -413,7 +508,7 @@ export async function api(req, env, ctx, now = Date.now()) {
     );
   }
   if (req.method !== "PUT" && req.method !== "DELETE") return refuse(405, "PUT updates a shared group, DELETE takes it down");
-  const row = await db.prepare("SELECT token, version FROM groups WHERE id = ?1").bind(id).first();
+  const row = await db.prepare("SELECT token, version, title, description, author, public, body, updated FROM groups WHERE id = ?1").bind(id).first();
   if (!row) return refuse(404, "no such shared group: it was taken down");
   if (!(await authorized(req, env, row))) return refuse(403, "that isn't this group's token");
   if (req.method === "DELETE") {
@@ -429,10 +524,10 @@ export async function api(req, env, ctx, now = Date.now()) {
   if (v.error) return refuse(v.status, v.error);
   const newer = (version) => json({ error: "a newer version of this group was shared since", version }, 409);
   if (v.base !== null && v.base !== row.version) return newer(row.version);
-  const n = row.version + 1;
+  const as = onlyNames(row, v), n = as ? row.version : row.version + 1;
   const done = await db
     .prepare("UPDATE groups SET version = ?1, title = ?2, description = ?3, author = ?4, public = ?5, body = ?6, models = ?7, updated = ?8 WHERE id = ?9 AND version = ?10")
-    .bind(n, v.title, v.description, v.author, v.public, v.body, v.models, now, id, row.version)
+    .bind(n, v.title, v.description, v.author, v.public, v.body, v.models, as ? row.updated : now, id, row.version)
     .run();
   if (!done.meta?.changes) {
     const at = v.base !== null && (await db.prepare("SELECT version FROM groups WHERE id = ?1").bind(id).first());
@@ -1116,7 +1211,7 @@ export async function page(req, env, now = Date.now()) {
     const cards = got.groups
       .map((g) => {
         const counts = [fill(t.uses, g.uses), fill(t.likes, g.likes)].map(esc).join(" · ");
-        return `<a class="g" href="/g/${g.id}${keep ? "?" + keep : ""}"><b>${esc(g.title)}</b>${g.author ? `<span class="by">${esc(fill(t.by, g.author))}</span>` : ""}<div class="c">${chain(g.members, g.routing, 5)}</div><div class="n">${counts}</div></a>`;
+        return `<a class="g" href="/g/${g.id}${keep ? "?" + keep : ""}"><b>${esc(g.title)}</b>${g.author ? `<span class="by">${esc(fill(t.by, g.author))}</span>` : ""}<div class="c">${chain(g.members.length ? g.members : g.match, g.routing, 5)}</div><div class="n">${counts}</div></a>`;
       })
       .join("");
     const body = `<div class="stage"><div class="card wide">
@@ -1138,7 +1233,7 @@ ${got.more ? `<a class="next" href="${esc(link({ page: qy.page + 1 }))}">${esc(t
   const shared = parsed(r.body);
   const g = shared.group || {};
   const members = Array.isArray(g.members) ? g.members.filter((x) => typeof x === "string") : [];
-  const match = Array.isArray(g.match) ? g.match.filter((x) => typeof x === "string") : [];
+  const match = texts(g.match);
   const routing = typeof g.routing === "string" ? g.routing : "";
   // a pause sends no turn anywhere: on the stage it would read as one that
   // goes to the very model it leaves out

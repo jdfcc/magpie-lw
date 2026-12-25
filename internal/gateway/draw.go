@@ -828,9 +828,23 @@ func (s *Server) images(edit bool) http.HandlerFunc {
 	return s.imagesWithDefaultFormat(edit, "")
 }
 
-// Codex decodes b64_json even when it omits response_format. Apply its
-// default after parsing so large edits need no extra copy of the body.
+// imagesAsked is images for /v1/images as a caller asks it over HTTP,
+// Codex's image tool among them (codexImageFormat). magpie's own image
+// tool asks images itself, and reads a URL.
+func (s *Server) imagesAsked(edit bool) http.HandlerFunc {
+	return s.imagesIn(edit, codexImageFormat)
+}
+
+// imagesWithDefaultFormat is images on a route that only Codex asks.
 func (s *Server) imagesWithDefaultFormat(edit bool, format string) http.HandlerFunc {
+	return s.imagesIn(edit, func(*http.Request, string) string { return format })
+}
+
+// imagesIn draws, with the response_format a request that names none is
+// answered in. Codex decodes b64_json even when it omits response_format:
+// its default is applied after parsing, so large edits need no extra copy
+// of the body.
+func (s *Server) imagesIn(edit bool, format func(r *http.Request, model string) string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		inputBody, admitted := s.requestBody(w, r, provider.Chat)
 		if !admitted {
@@ -849,7 +863,7 @@ func (s *Server) imagesWithDefaultFormat(edit bool, format string) http.HandlerF
 			return
 		}
 		if d.Want == "" {
-			d.Want = format
+			d.Want = format(r, d.Model)
 		}
 		if edit && len(d.Images) == 0 {
 			writeError(w, provider.Chat, 400, "an edit needs the image to edit")
@@ -880,7 +894,7 @@ func (s *Server) imagesWithDefaultFormat(edit bool, format string) http.HandlerF
 		}
 		p, model, ok := s.drawingModel(r, d.Model)
 		if !ok {
-			if agentOf(r) == "codex" && !strings.Contains(d.Model, "/") {
+			if (agentOf(r) == "codex" || r.Header.Get(codexImageTurn) != "") && !strings.Contains(d.Model, "/") {
 				fail(400, "no model to draw with: Codex's provider has no matching image model and magpie's Settings → Models → Images → Image generation has none enabled")
 				return
 			}
@@ -942,6 +956,7 @@ func (s *Server) imagesWithDefaultFormat(edit bool, format string) http.HandlerF
 		if !unmaskedMembers(tries) {
 			var unmask func()
 			w, d.Prompt, unmask, hits, err = redactedPromptHits(r.Context(), w, d.Prompt)
+			keepURLs(w)
 			defer unmask()
 			// the fields passed on as they came are masked as the prompt is,
 			// as a video's are
@@ -1037,9 +1052,10 @@ func (s *Server) imagesWithDefaultFormat(edit bool, format string) http.HandlerF
 		// that can't be fetched is answered by its URL all the same, never
 		// dropped: it is drawn, and paid for.
 		data := make([]map[string]any, 0, len(out.Images))
+		var fetched AnswerImages
 		for _, im := range out.Images {
 			if im.URL != "" && inline(d.Want) {
-				if b, mt, err := FetchImage(p.Via(provider.WithModel(r.Context(), p.ID, model)), vendorClient(p), im.URL); err == nil {
+				if b, mt, err := fetched.Fetch(p.Via(provider.WithModel(r.Context(), p.ID, model)), vendorClient(p), im.URL); err == nil {
 					im = picture{Mime: mt, Data: b}
 				} else if s.debug {
 					log.Printf("images: %s's image at %s is answered by its URL: %v", p.ID, im.URL, err)
@@ -1497,7 +1513,17 @@ func (s *Server) drawOnAccounts(ctx context.Context, r *http.Request, p provider
 	var out drawn
 	var code int
 	var err error
+	var queued []candidate // told to wait in the model's queue (wbQueued)
+	asker := &backAsker{}
+	defer asker.let()
 	for i, c := range cs {
+		if slices.ContainsFunc(queued, func(q candidate) bool { return sameQueue(q, c) }) {
+			continue // its queue is the one the drawing was just told of
+		}
+		if asker.take(c) != nil && i+1 < len(cs) {
+			// another request is asking whether it is back (back_ask.go)
+			continue
+		}
 		p = c.p
 		tried := sideOf(ctx).try(c)
 		heardReply(ctx, p, nil)
@@ -1506,11 +1532,15 @@ func (s *Server) drawOnAccounts(ctx context.Context, r *http.Request, p provider
 		if err == nil {
 			servedSideKey(c)
 			servedMedia(c)
+			asker.answered()
 		} else if ctx.Err() == nil && !mediaRefused(code, err) {
 			// a moderation refusal is the content's, not the account's:
 			// nothing rests for it, whatever its words read as
 			restDrawer(c, code, err.Error())
 			s.restSuspendedSide(c, code, err.Error())
+			if wbQueuedDraw(c.p, code, err) {
+				queued = append(queued, c)
+			}
 		}
 		// another account at the same vendor meets the same moderation
 		if err == nil || ctx.Err() != nil || i+1 == len(cs) || mediaRefused(code, err) || !accountRefusedDrawing(code) && !keyRefused(code, []byte(err.Error())) && !keyLacksModel(code, err) && !arkAccountOut(c.p, code, []byte(err.Error())) {
@@ -2414,6 +2444,33 @@ func FetchImage(ctx context.Context, c *http.Client, url string) ([]byte, string
 		mt = sniffed
 	}
 	return b, mt, nil
+}
+
+// maxAnswerImages is how many images one answer of a vendor has fetched
+// from the URLs in it, and maxAnswerBytes the most they are together: the
+// vendor writes the list, and all of them are held at once to be answered
+// inline. The images APIs draw 10 a call at most, Seedream's sequences 15.
+const maxAnswerImages = 16
+
+var maxAnswerBytes = 256 << 20
+
+// AnswerImages fetches the images one answer names by URL, within
+// maxAnswerImages and maxAnswerBytes. One past them is an error, and is
+// answered as any that can't be fetched is: by its URL, never dropped.
+type AnswerImages struct{ asked, bytes int }
+
+// Fetch is FetchImage for the answer's next image.
+func (a *AnswerImages) Fetch(ctx context.Context, c *http.Client, url string) ([]byte, string, error) {
+	if a.asked >= maxAnswerImages {
+		return nil, "", fmt.Errorf("only %d images of one answer are downloaded", maxAnswerImages)
+	}
+	if a.bytes >= maxAnswerBytes {
+		return nil, "", fmt.Errorf("the answer's images before it are %s already", mb(a.bytes))
+	}
+	a.asked++
+	b, mt, err := FetchImage(ctx, c, url)
+	a.bytes += len(b)
+	return b, mt, err
 }
 
 // mb is n bytes as people read it.

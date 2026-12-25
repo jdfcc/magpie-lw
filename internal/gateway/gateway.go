@@ -1284,6 +1284,8 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		work.Go("plugin.KeepBunUpdated", func() { plugin.KeepBunUpdated(ctx) })
 		// and executes declarative endpoints.schedules for active local artifacts
 		work.Go("artifact.KeepEndpointSchedules", func() { artifact.KeepEndpointSchedules(ctx) })
+		// the pages shared on the local network, on a port of their own
+		work.Go("artifact.KeepLAN", func() { artifact.KeepLAN(ctx) })
 		for _, f := range WhileServing {
 			work.Go(loopName(f), func() { f(ctx) })
 		}
@@ -1632,10 +1634,10 @@ func (s *Server) routes() *routeMux {
 	mux.HandleFunc("POST /v1"+AlphaSearchPath, s.alphaSearch)
 	mux.HandleFunc("POST "+AlphaSearchPath, s.alphaSearch)
 	mux.HandleFunc("POST /v1/messages/count_tokens", keepsSignIn(s.countTokens))
-	mux.HandleFunc("POST /v1/images/generations", s.images(false))
-	mux.HandleFunc("POST /images/generations", s.images(false))
-	mux.HandleFunc("POST /v1/images/edits", s.images(true))
-	mux.HandleFunc("POST /images/edits", s.images(true))
+	mux.HandleFunc("POST /v1/images/generations", s.imagesAsked(false))
+	mux.HandleFunc("POST /images/generations", s.imagesAsked(false))
+	mux.HandleFunc("POST /v1/images/edits", s.imagesAsked(true))
+	mux.HandleFunc("POST /images/edits", s.imagesAsked(true))
 	mux.HandleFunc("POST /v1/embeddings", s.retrieve("/embeddings", "embeddings"))
 	mux.HandleFunc("POST /embeddings", s.retrieve("/embeddings", "embeddings"))
 	mux.HandleFunc("POST /v1/rerank", s.retrieve("/rerank", "rerank"))
@@ -4625,7 +4627,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	leadScope := scope // where the lead of a subagent is kept
 	if isGroup {
 		// a routing group: every member's keys or accounts weighed together
-		cands, pl = s.planGroup(g, ms, from)
+		cands, pl = planGroupFor(g, ms, from, planned{size: len(body)})
 		group = groupRef(g, ms)
 		group.Paused = paused
 		scope, mode, rotate = provider.GroupPrefix+g.ID, g.Affinity, routingOf(g.Routing) == provider.Rotate
@@ -4647,7 +4649,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			kept, _ := provider.PausedOut(fg, fms, ruleAgent, folder, ruleClock(), amountUsed)
 			return kept
 		}
-		cands, pl = s.planPaused(p, model, from, pausedIn)
+		cands, pl = s.planFor(p, model, from, pausedIn, planned{size: len(body)})
 		if onlyEveryOnes(cands) && len(pl.capped) > 0 && !p.CapStop && !namedProvider(r, call.Model) || handedOnOf(r) != nil {
 			// every account held at the usage cap the user set, or Codex's
 			// own sign-in handed on (codexFallBack), and no fallback of its
@@ -4661,7 +4663,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// Codex's auto-review on codex-auto-review, which no group has,
 			// goes on where its conversation's turns go (codexReviewAfter)
 			if q, ok := groupsAfter(p, model, s.codexReviewAfter(r, p, model, body)...); ok {
-				cands, pl = s.planPaused(q, model, from, pausedIn)
+				cands, pl = s.planFor(q, model, from, pausedIn, planned{size: len(body)})
 			}
 		}
 		if handedOnOf(r) != nil {
@@ -5266,7 +5268,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	}
 	// what it asked, for its row (usage.Extra)
 	keepAsked(r.Context(), effortAsked, streams)
-	gaveWay := map[string]bool{} // keys and accounts, with their members' caps, that gave way, full, to one free (laneMate, waitMate; laneSeat)
+	outBehind := map[string]bool{} // accounts signed out since the plan, moved behind the rest once (signedOutLast)
+	gaveWay := map[string]bool{}   // keys and accounts, with their members' caps, that gave way, full, to one free (laneMate, waitMate; laneSeat)
 	// a full member gives way to another member of the group with room,
 	// unless the group waits for it (Group.WaitFull, Goodwu on Discord):
 	// then only another key or account of its own provider takes it, as
@@ -5433,6 +5436,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			letSlowAsk(slowAsk)
 		}
 	}()
+	// the ask of a candidate back from a rest for a refusal, one request's
+	// at a time (back_ask.go)
+	asker := &backAsker{wake: s.lanes.signal}
+	defer asker.let()
 	// what a try of a provider with a budget holds of it (budgetTake),
 	// let go once the try's call is in the usage log: as the next
 	// candidate is asked, its row written, or as the request ends, after
@@ -5510,6 +5517,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			c.p = q
 			forgetOverload(c)
 		}
+		if cs, ok := signedOutLast(cands, i, outBehind); ok {
+			// signed out since the request was planned: the next is
+			// asked, and this one only once nothing else is left
+			s.trace.update(tr, func(t *Route) { t.Order = saidSignedOut(t.Order, c) })
+			cands = cs
+			i--
+			continue
+		}
 		if i < len(cands)-1 && lanUnreachable(c.p) {
 			// a Remote magpie on a network this computer isn't on now
 			// (AlanWang1027713 on X): the next is asked at once, and
@@ -5532,6 +5547,30 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				continue
 			}
 		}
+		if other := asker.take(c); other != nil {
+			// refused lately, its rest over, and another request is
+			// asking whether it is back: the next is asked, and this one
+			// once nothing else is left, when that one is answered
+			if cs, ok := asker.goOn(cands, i); ok {
+				skipped = append(skipped, c.label()+": "+backAskedSaid)
+				cands = cs
+				i--
+				continue
+			}
+			stopQueue := s.showQueued(r.Context(), tr)
+			askedAt := time.Now()
+			err := asker.wait(r.Context(), other)
+			nearTurn += time.Since(askedAt)
+			stopQueue()
+			if err != nil {
+				// the agent went away while it waited: nothing was sent
+				call.Status, call.Error = canceled(r.Context())
+				break
+			}
+			i--
+			continue
+		}
+		wasRefused := refusalRests(c)
 		if handed.release != nil && handed.seat != c.laneSeat() {
 			handed.release()
 			handed.release = nil
@@ -5677,7 +5716,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			if convo == "" {
 				convo = capSession(who.agent, r.Header, body)
 			}
-			leave, full, _ := s.acctSessions.enter([]sessionCap{{c.who(), n}}, convo)
+			leave, full, freeAt := s.acctSessions.enter([]sessionCap{{c.who(), n}}, convo)
 			if full != nil {
 				// a conversation new to it, past the conversations its
 				// provider lets each key or account serve at once: the
@@ -5685,6 +5724,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				// held against this one (gakiclin1 on X)
 				msg := acctSessionsSaid(c.label(), n)
 				skipped = append(skipped, c.label()+": "+msg)
+				s.trace.update(tr, func(t *Route) { t.Order = saidSessionsFull(t.Order, c, n, freeAt) })
 				if i < len(cands)-1 {
 					if spent == nil {
 						spent = &Try{Status: http.StatusTooManyRequests, Error: msg, errType: "account_sessions"}
@@ -6102,7 +6142,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			firstBegan = began
 		}
 		hw.first.start = began
-		hw.first.onFirst = s.trace.firstContent(tr)
+		firstContent := s.trace.firstContent(tr)
+		hw.first.onFirst = func(ms int64) {
+			asker.answered()
+			firstContent(ms)
+		}
 		// when the request that last went out began to (GetConn), and
 		// when its body was written
 		var asking, asked, wrote atomic.Int64
@@ -6626,6 +6670,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// step of its way out, for the Routing page to say whose time
 			// a slow turn was (TryNet)
 			ctx = httptrace.WithClientTrace(ctx, nt.hooks(&asking, &asked, &wrote))
+			ctx = withBodyPace(ctx, &nt)
 			// the headers of its vendor's reply the provider passes on go
 			// with the try's own, to the agent if it is the one it gets
 			// (#4145)
@@ -6676,14 +6721,15 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				if !staysWithin(aff, c) && !busyHere {
 					move = func() (bool, time.Time) {
 						// in a group that waits for a full member, one
-						// that rests meanwhile (failed, out of quota) is no
-						// longer only full: the request may go to any
-						// member with room, as in any group
+						// that rests meanwhile (failed, out of quota), or is
+						// signed out, is no longer only full: the request
+						// may go to any member with room, as in any group
 						spills := spill
 						if isGroup && !spills {
 							_, spills = restedUntil(c)
+							spills = spills || signedOutNow(c)
 						}
-						m, rel, next, ok := s.waitMate(cands, i, spills, gaveWay, all)
+						m, rel, next, ok := s.waitMate(cands, i, spills, gaveWay, all, asker)
 						if !ok {
 							return false, next
 						}
@@ -6742,7 +6788,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				// never went out, so the route lists it no more
 				queuedAlive()
 				stop()
-				s.trace.update(tr, func(t *Route) { t.Tries = t.Tries[:len(t.Tries)-1] })
+				out := signedOutNow(c)
+				s.trace.update(tr, func(t *Route) {
+					t.Tries = t.Tries[:len(t.Tries)-1]
+					if out {
+						t.Order = saidSignedOut(t.Order, c)
+					}
+				})
 				if firstBegan.Equal(began) {
 					// the first try's wait is the next one's queue, not a
 					// failed try's time
@@ -6762,6 +6814,39 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 					release()
 				} else {
 					ctx = s.paidFor(ctx, c.p, c.who())
+				}
+			}
+			if err == nil {
+				cs, out := signedOutLast(cands, i, outBehind)
+				again := out
+				if !out && !wasRefused && refusalRests(c) {
+					// refused, for another request, while this one waited
+					// for its place: it goes last, as planned now
+					again = true
+					cs, _ = asker.goOn(cands, i)
+				} else if !out {
+					// its rest over, and another began to ask it meanwhile
+					again = asker.take(c) != nil
+				}
+				if again {
+					// signed out, or refused, while the request waited for
+					// its place: nothing was sent, and the next is asked,
+					// as with one that gave way
+					release()
+					queuedAlive()
+					stop()
+					s.trace.update(tr, func(t *Route) {
+						t.Tries = t.Tries[:len(t.Tries)-1]
+						if out {
+							t.Order = saidSignedOut(t.Order, c)
+						}
+					})
+					if firstBegan.Equal(began) {
+						firstBegan, handed.waited = time.Time{}, inKey+inLane+inMinute
+					}
+					cands = cs
+					i--
+					continue
 				}
 			}
 			queuedAlive()
@@ -7009,7 +7094,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		}
 		sentMs, ownMs, retriedMs, queuedMs = 0, 0, 0, 0
 		if at := wrote.Load(); at > 0 && call.TTFT > 0 {
-			sentMs = min(max(time.Unix(0, at).Sub(start).Milliseconds(), 1), call.TTFT)
+			sentMs = max(time.Unix(0, at).Sub(start).Milliseconds(), 1)
+			if try.Net != nil {
+				// written, a big body was still going up out of the
+				// connection's buffers (cheez_ai on X)
+				sentMs += int64(try.Net.late)
+			}
+			sentMs = min(sentMs, call.TTFT)
 			ownMs, retriedMs, queuedMs = splitSent(sentMs, start, firstBegan, began, asked.Load(), queued, try.Net)
 		}
 		if r.Context().Err() != nil && !hw.ended {
@@ -7189,6 +7280,23 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
 			i--
 			continue
+		}
+		if !hw.passing && !hw.refused && hw.failed() && wbQueued(c.p, hw.code(), hw.errBody()) {
+			// WorkBuddy has a queue for the model (#11492): the accounts
+			// that wait in the same one aren't sent this request, now or
+			// in a later round of it, and nobody rests (restAfterMarked).
+			// Another member is asked; with none left this account is
+			// asked again at the patience's rounds (replan), and then the
+			// agent is told
+			alike := func(x candidate) bool { return sameQueue(c, x) }
+			next, _ := dropCands(cands[i+1:], nil, alike)
+			cands = append(cands[:i+1:i+1], next...)
+			busyNow = slices.DeleteFunc(busyNow, func(b busyTry) bool { return alike(b.c) })
+			strictLeft, _ = dropCands(strictLeft, nil, alike)
+			briefLeft, _ = dropCands(briefLeft, nil, alike)
+			unlisted, unlistedW = dropCands(unlisted, unlistedW, alike)
+			small, smallW = dropCands(small, smallW, alike)
+			last = i == len(cands)-1
 		}
 		if last && !held && len(briefLeft) > 0 && hw.failed() && !hw.refused && !hw.turnedAway && hw.mayAskAgain() &&
 			!routedThere(hw.header) {
@@ -8602,14 +8710,15 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				clientResponseID = call.Usage.ResponseID
 			}
 		}
-		if call.Status < 400 && call.Error != "" && r.Context().Err() == nil {
+		if call.Status < 400 && call.Error != "" && (r.Context().Err() == nil || hw.errored && hw.ended) {
 			// the reply had begun, its 200 sent, and broke off (#733:
 			// Cursor's "Unable to reach the model provider" after some of
 			// the text): not an answer. What the agent got stays as it is,
 			// but the conversation isn't kept here for the agent's retry,
 			// and a vendor that failed (not a reply too long, nor one its
 			// filter refused) rests, so the retry goes to another member. A
-			// reply the agent stopped itself is booked as before
+			// reply the agent stopped itself is booked as before; one that
+			// hung up on the error it was given stopped nothing (toldError)
 			xaiRefused := hw.xai
 			if !xaiRefused.refused() {
 				// a stream relayed as it came: its code is beside its words
@@ -8692,7 +8801,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// a compaction a rule sent to a model of its own leaves the
 			// conversation, and the turn's size, where they were
 			if hit == nil || !hit.Compact {
-				answeredStanding(stuck, c, aff.Turn, call.Usage, standsInFor(c, plannedCs, plannedOrder), aff.Within, start)
+				answeredStanding(stuck, c, aff.Turn, call.Usage, standsInFor(c, plannedCs, plannedOrder), aff.Within, start, aff.summed)
 				underWay.ended = turnEnded(call.Usage.Stop) && !compacts
 				// what it answered, it holds: whatever it refused as too
 				// long on the way is forgotten (#3453)
@@ -9891,8 +10000,8 @@ func (s *Server) forwardOnce(ctx context.Context, p provider.Provider, to provid
 		}
 		// and the Codex client that sent it by its own name, the app's
 		// "Codex Desktop" not magpie's codex_cli_rs, as a turn relayed to
-		// its own sign-in goes; signing keeps it unless a client is set
-		// in Settings (provider.keepCodexClient, AdamLin on Discord)
+		// its own sign-in goes; signing keeps it unless another client is
+		// set in Settings (provider.keepCodexClient, AdamLin on Discord)
 		// Orca's Codex is the Codex TUI's when the user asked for it in
 		// Orca's row (orcaAsTUI), so its name is kept the same way
 		h := http.Header{"Originator": in.Values("originator"), "User-Agent": in.Values("User-Agent")}
@@ -10608,12 +10717,11 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 			// byte (#1600, billing_line.go)
 			body = withoutBillingLine(body)
 		}
-		if anthropicReplaysThinking(p.VendorHost(), model) || anthropicReplaysThinking(p.VendorHost(), upstream) {
-			// a tool_use turn with no thinking, or Claude's redacted
-			// thinking (a routing group's Claude turn), which DeepSeek
-			// turns the whole request away for (#1611)
-			body = withThinkingOnToolTurns(body)
-		}
+		// a tool_use turn with no thinking, or Claude's redacted thinking (a
+		// routing group's Claude turn), which DeepSeek turns the whole
+		// request away for (#1611), and an unsigned one, which OpenRouter does
+		replays := anthropicReplaysThinking(p.VendorHost(), model) || anthropicReplaysThinking(p.VendorHost(), upstream)
+		body = thinkingAsRead(body, replays, signedThinkingWanted(p, upstream))
 		if !anthropicModel.MatchString(model) && !provider.Reasonless(p.ID, model) {
 			var relThink func()
 			body, relThink = thinkingOffUnlessAskedHeld(body)
@@ -14217,6 +14325,9 @@ func (s *Server) translate(w http.ResponseWriter, r *http.Request, p provider.Pr
 	}
 	if col.err != "" && (!saidSomething(col.res.Parts) || col.errSaid != nil) {
 		said := col.err
+		if col.errType != "" {
+			u.ErrType = col.errType
+		}
 		if markAntigravityRefused(w, p, request.System, said) {
 			said += " — " + antigravityHint(request.System)
 			u.ErrType = turnedAwayErrType

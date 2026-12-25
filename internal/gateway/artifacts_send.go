@@ -230,6 +230,7 @@ var sends = struct {
 
 // a run this process has no more reads as failed (artifact's atwork.go)
 func init() {
+	artifact.LANContained = InContainer
 	artifact.RunHere = func(id, tid string) bool {
 		if visitorRunOn(id, tid) {
 			return true
@@ -673,7 +674,7 @@ func sendAgent(ctx context.Context, a *artifact.Artifact, t artifact.Thread, age
 		// no project's, and has its claude.exe: a bare claude asked for
 		// there by cmd.exe or a child of the run is the app's
 		// (czr on Discord).
-		dir = filepath.Join(artifact.Dir(), ".runs", a.ID)
+		dir = artifact.RunsDir(a.ID)
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return "", err
 		}

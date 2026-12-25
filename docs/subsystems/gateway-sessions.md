@@ -716,6 +716,19 @@ level stays whole; a node standing for several folders, or for another
 computer, shows none, and a request with no level shows only its model.
 Verification: `routing-stage-effort.test.cjs`.
 
+Codex's Persistent reads `persistent` wherever a kept level is told
+(MiPoNianYou on X): the trace and the log keep the Responses API's word for
+it, `disabled`, and whoever tells a level names it on the way out, so calls
+of any age read right. A route goes through `Route.NamedLevels` (the Routing
+page, `/v1/magpie/route`, `magpie route`, a group's replay), which reads the
+`persistent` mark the trace makes when a `disabled` was asked on Responses, as
+an app running Codex under its own name isn't `codex` there; a row through
+`usage.AskedLevel` and `usage.SentLevel` (the Requests page, the Usage API,
+`--csv`, a session's models), which go by the API the level was said to: a
+Chat client's own `disabled` stays. A new reader of a kept level does the
+same. Verification: `level_name_test.go` in `internal/usage`,
+`internal/usageapi`, `internal/gateway` and `internal/gui`.
+
 A By session head reads as its title (flandern1211_58540 on Discord: a
 folder and an id told nothing): the agent, then the session's title on one
 line (whitespace folded), then its folder in a quieter `.dir`; with no title
@@ -3104,6 +3117,35 @@ a repository's folders as `cwd=` does to one. Folders are looked up by
 goroutine, and kept in `repo-folders.json` (0600, bounded, never synced). A
 folder that is gone or can't be read is unknown, never "no repository", and
 stays its own project. No `git` is run.
+
+### Session labels
+
+A user's own labels on sessions (cheez_ai on X) live in
+`session-labels.json`, by agent and session id
+([`internal/labels`](../../internal/labels/labels.go)): each label with when
+it was put on or taken off, so two computers' files can be merged. A name is
+at most 40 characters, on one line, and one that differs from a label in use
+by case alone is that label. A file that can't be read is said and never
+written over. Labels of a deleted session are kept, so Restore brings them
+back with it; a label no session has isn't offered.
+
+`POST /api/sessions/labels` (`sessions`, `label`, `on`) puts one on or takes
+it off ([`session_labels.go`](../../internal/gui/session_labels.go)); a gateway
+session's keys are those of the agent session it is. The lists
+(`/api/sessions`, `one`, `manage`) carry a session's `labels` and the answer's
+own `labels`, each with its count, and neither when there are none. `?label=`
+narrows `/api/sessions/stats`, `overview`, `/api/usage/requests`, the heatmap
+and the CSV to the sessions under that label:
+
+- The Sessions tab's stats sum the picked sessions alone in a pass of their
+  own ([`stats_picked.go`](../../internal/sessions/stats_picked.go)), kept until
+  the session files or the labels change. With no label picked nothing is
+  added to the usual read. `others`, the other computers' use by repository,
+  is left out under a label: it isn't kept by session.
+- Requests are narrowed after the kept rows are read, by the session each
+  belongs to ([`request_label.go`](../../internal/usage/request_label.go)),
+  outside the files `rowSource` hashes, so no kept row is read again for it.
+  A row of another computer has the labels of its session.
 
 In the Usage request APIs, `session_role` classifies the canonical Codex actor as
 `main`, `subagent` or `unknown`. For a confirmed identity, `session` is its root

@@ -4,7 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { readFileSync } from "node:fs";
-import { api, page, prune, ROUTING, RATE, ASK_RATE, MAX_FORMAT, MAX_MEMBERS, PER_PAGE } from "./groups.js";
+import { api, page, prune, ROUTING, RATE, ASK_RATE, MAX_FORMAT, MAX_MEMBERS, MAX_PATTERNS, PER_PAGE } from "./groups.js";
 import worker from "./worker.js";
 
 // d1 is the part of D1's API groups.js uses
@@ -170,6 +170,13 @@ test("groups: what isn't a routing group, or carries a link, is turned away", as
   // a pattern alone is a group too
   const r = await api(req("POST", "/api/groups", { body: meta({ group: { ...GROUP, version: 1, group: { id: "c", name: "C", members: [], match: ["claude-*"] } } }) }), s.env, s.ctx);
   assert.equal(r.status, 201);
+  // the list says it, so magpie counts what of it is here, and so does the page
+  const [c] = (await (await api(req("GET", "/api/groups?sort=new"), s.env, s.ctx)).json()).groups;
+  assert.deepEqual([c.members, c.match, c.named], [[], ["claude-*"], []]);
+  // and the models it names of a pattern's provider beside its members
+  await share(s, { title: "Named", group: { ...GROUP, group: { id: "d", name: "custom/name", members: ["custom/a"], match: ["free:custom/*"], weights: { "custom/a": 3, "custom/b": 1, "openai/x": 1 }, off: ["custom/c"], rules: [{ use: "custom/d", tokens: 9 }] } } });
+  const d = (await (await api(req("GET", "/api/groups?sort=new&q=named"), s.env, s.ctx)).json()).groups[0];
+  assert.deepEqual([d.members, d.named], [["custom/a"], ["custom/b", "custom/c", "custom/d"]]);
   // control characters and the marks that turn text around go; a title
   // the app's words have is kept (a model's name with a dot is no link)
   const ok = await share(s, { title: "Opus‮ 4.6 first\u0007", description: "line\none" });
@@ -202,6 +209,28 @@ test("groups: an update says the version it is of, and never goes over a newer o
   assert.equal(kept().title, "from the VPS");
   for (const base of ["3", 1.5, -1, {}, true]) assert.equal((await put({ base })).status, 400, `base ${JSON.stringify(base)}`);
   assert.equal(kept().version, 3);
+});
+
+test("groups: an update that only takes the names of the user's own providers off is no new version", async () => {
+  const s = setup();
+  const own = { ...GROUP.group, match: ["custom/*", "free:mine/*", "re:^mine/x"], weights: { "mine/a": 3, "openai/gpt-5.5": 1 }, off: ["mine/b"], rules: [{ use: "mine/a", tokens: 9 }] };
+  const group = (g) => ({ group: { ...GROUP, group: { ...own, ...g } } });
+  const got = await share(s, group());
+  const put = async (o) => (await api(req("PUT", `/api/groups/${got.id}`, { body: meta(o), token: got.token }), s.env, s.ctx, Date.now() + 60_000)).json();
+  const kept = () => ({ ...s.env.SHARES_DB.raw.prepare("SELECT version, title, body, updated FROM groups").get() });
+  const clean = { match: ["custom/*", "free:custom/*", "re:^custom/x"], weights: { "custom/a": 3, "openai/gpt-5.5": 1 }, off: ["custom/b"], rules: [{ use: "custom/a", tokens: 9 }] };
+  const was = kept();
+  assert.match(was.body, /mine\//);
+  assert.equal((await put({ base: 1, ...group(clean) })).version, 1);
+  assert.doesNotMatch(kept().body, /mine\//);
+  assert.deepEqual([kept().version, kept().updated], [1, was.updated]);
+  // anything else is a new version
+  assert.equal((await put({ base: 1, ...group({ ...clean, weights: { "custom/a": 2, "openai/gpt-5.5": 1 } }) })).version, 2);
+  assert.equal((await put({ base: 2, ...group(clean), title: "Another" })).version, 3);
+  assert.equal((await put({ base: 3, ...group({ ...clean, off: ["custom/b", "custom/c"] }), title: "Another" })).version, 4);
+  assert.equal((await put({ base: 4, ...group({ ...clean, weights: { "custom/a": 3, "custom/gpt-5.5": 1 }, off: ["openai/b"] }), title: "Another" })).version, 5);
+  // back to a name of the user's is no cleaning
+  assert.equal((await put({ base: 5, ...group({ weights: { "custom/a": 3, "custom/gpt-5.5": 1 }, off: ["openai/b"] }), title: "Another" })).version, 6);
 });
 
 test("groups: two updates of one version at once: one goes up, the other is told of it", async () => {
@@ -619,6 +648,8 @@ test("groups: an unlisted group's page isn't indexed; the page speaks the browse
 test("groups: the gallery lists the listed groups, finds and pages", async () => {
   const s = setup();
   await share(s, { title: "Alpha <x>", author: "ann" });
+  // one of patterns alone says them where another says its models
+  await share(s, { title: "By name", group: { ...GROUP, group: { id: "c", name: "C", members: [], match: ["claude-*"] } } });
   await share(s, { title: "Hidden", public: false });
   const r = await page(req("GET", "/groups"), s.env);
   assert.equal(r.status, 200);
@@ -626,6 +657,7 @@ test("groups: the gallery lists the listed groups, finds and pages", async () =>
   assert.ok(html.includes("Alpha &lt;x&gt;"));
   assert.equal(html.includes("Hidden"), false);
   assert.match(html, /by ann/);
+  assert.ok(html.includes('<span class="m">claude-*</span>'));
   assert.match(html, /<form class="find" method="get" action="\/groups"/);
   assert.match(html, /aria-current="page">Popular/);
   const none = await (await page(req("GET", "/groups?q=nothing-like-it&sort=new"), s.env)).text();
@@ -731,4 +763,58 @@ test("groups: rules with where conditions are shown as conditions, never Always,
   const items = [...zh2.matchAll(/<li data-k="([^"]+)"/g)].map((m) => m[1]);
   assert.deepEqual(items, ["when", "when", "always"]);
   assert.equal(zh2.includes('data-k="rest"'), false);
+});
+
+test("a group whose patterns aren't ones, or that is nested without end, is turned away", async () => {
+  const s = setup();
+  const bad = async (body, re) => {
+    const r = await api(req("POST", "/api/groups", { body }), s.env, s.ctx);
+    assert.equal(r.status, 400);
+    assert.match((await r.json()).error, re);
+  };
+  // patterns are text, no more and no longer than magpie would match by
+  const by = (match) => meta({ group: { ...GROUP, group: { ...GROUP.group, match } } });
+  await bad(by(Array.from({ length: MAX_PATTERNS + 1 }, (_, i) => `p${i}/*`)), /at most 64 patterns/);
+  await bad(by("custom/*"), /patterns/);
+  for (const p of [{ toString: 1, valueOf: 1 }, 5, null, "", "x".repeat(201)]) await bad(by(["custom/*", p]), /pattern is text/);
+  // as text: JSON.stringify can't write what is nested 9000 deep either
+  const deep = JSON.stringify(meta({ group: { ...GROUP, group: { ...GROUP.group, rules: "@" } } }));
+  for (const n of [30, 9000]) await bad(deep.replace('"@"', "[".repeat(n) + "]".repeat(n)), /nested/);
+  assert.equal(s.env.SHARES_DB.raw.prepare("SELECT COUNT(*) AS n FROM groups").get().n, 0);
+});
+
+test("no group that was shared keeps the list from being given", async () => {
+  const s = setup();
+  const good = await share(s, { title: "Good" });
+  const put = s.env.SHARES_DB.raw.prepare("UPDATE groups SET body = ? WHERE id = ?");
+  const text = (group) => JSON.stringify({ magpie: "routing-group", version: 1, group });
+  const nest = (n) => '{"a":'.repeat(n) + '"custom/deep"' + "}".repeat(n);
+  // as they were kept before a shared group's patterns were looked at
+  const odd = [
+    text({ id: "a", members: [], match: [{ toString: 1, valueOf: 1 }, "custom/*"] }),
+    text({ id: "a", members: [{ toString: 1 }], match: ["custom/*"], weights: { "custom/b": 1 } }),
+    text({ id: "a", members: 5, match: { 0: "custom/*" }, routing: {}, rules: "x" }),
+    text({ id: "a", match: [null, 5, ["custom/*"]] }),
+    `{"group":{"match":["custom/*"],"rules":${nest(5000)}}}`,
+    text({ id: "a", match: ["custom/*"], off: Array.from({ length: 3000 }, (_, i) => `custom/m${i}`) }),
+    "null",
+    "[]",
+    '{"group":7}',
+    "{",
+  ];
+  for (const [i, body] of odd.entries()) {
+    const { id } = await share(s, { title: `Odd ${i}` });
+    put.run(body, id);
+  }
+  const r = await api(req("GET", "/api/groups?sort=new"), s.env, s.ctx);
+  assert.equal(r.status, 200);
+  const { groups } = await r.json();
+  assert.equal(groups.length, odd.length + 1);
+  assert.ok(groups.some((g) => g.id === good.id));
+  for (const g of groups) for (const k of ["match", "named"]) assert.ok(g[k].length <= 256 && g[k].every((x) => typeof x === "string"), `${g.title}: ${k}`);
+  const named = (t) => groups.find((g) => g.title === t).named;
+  assert.deepEqual([named("Odd 1"), named("Odd 4"), named("Odd 5").length], [["custom/b"], ["custom/deep"], 256]);
+  const p = await page(req("GET", "/groups"), s.env);
+  assert.equal(p.status, 200);
+  assert.match(await p.text(), /Good/);
 });

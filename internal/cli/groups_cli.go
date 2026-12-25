@@ -91,11 +91,18 @@ const groupUsage = `usage:
                                           go; no key, account or folder, and a provider you added yourself is
                                           named custom. Again, it updates the link; --stop takes it down;
                                           --text prints it as text to paste instead, sending nothing. A group
-                                          removed leaves its link up: share <link> --stop takes it down
+                                          removed leaves its link up: share <link> --stop takes it down.
+                                          --replace puts it over a version another computer shared; --auto on
+                                          takes such a version by itself, unless you changed the group here
+  magpie group token <id> [--out <file>]  the management token of a group you shared, to manage that share from
+                                          another computer too: anyone who has it can change or take down the share
   magpie group import <link|text|-> [--over <id>]
                                           add a group shared at a usemagpie.ai/g/… link (or as text): each model
                                           you don't have goes to the same model from a provider you have, or is
                                           left out; --over <id> replaces that group (the author's newer version)
+  magpie group import - [--to <id> | --add]
+                                          manage a share here with its management token, read from stdin: with your
+                                          group <id>, or with one added from the share. Without -, it is asked for
   magpie group rm <id>…                   remove groups (one magpie found is hidden instead)
   magpie group restore <id>               bring back a group magpie found that you removed, or give one you
                                           changed back to magpie (your version stays in its history)
@@ -615,7 +622,7 @@ func applyGroupPairs(g *provider.Group, pairs []string, resolve func(string) (st
 							by = append(by, p)
 						}
 					}
-					return fmt.Errorf("%s is in the group by its pattern %s: change the pattern (models-=%s, then models+= what you want), or switch the model off in the Routing view", x, strings.Join(by, ", "), by[0])
+					return fmt.Errorf("%s is in the group by its pattern %s: change the pattern (%s, then models+= what you want), or switch the model off in the Routing view", x, strings.Join(by, ", "), quoteArg("models-="+by[0]))
 				}
 				g.Members = slices.Delete(g.Members, i, i+1)
 			}
@@ -1000,6 +1007,8 @@ func groupCmd(args []string) error {
 		return templateCmd(rest)
 	case "share", "publish":
 		return groupShareCmd(rest)
+	case "token":
+		return groupTokenCmd(rest)
 	case "import":
 		return groupImportCmd(rest)
 	case "rule", "rules":

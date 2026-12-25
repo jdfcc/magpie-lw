@@ -243,6 +243,7 @@ var cliForRoute = map[string]string{
 	"POST /api/artifacts/delete":           "magpie artifacts delete",
 	"POST /api/artifacts/share":            "magpie artifacts share",
 	"POST /api/artifacts/unshare":          "magpie artifacts unshare",
+	"POST /api/artifacts/lan":              "magpie artifacts share",
 	"POST /api/artifacts/owner-link":       "magpie artifacts open-shared",
 	"POST /api/artifacts/new":              "magpie artifacts new",
 	"POST /api/artifacts/import":           "magpie artifacts import",
@@ -394,6 +395,7 @@ var notYet = map[string]string{
 	"POST /api/settings/plugin-wallet":           S2, // api.go
 	"POST /api/settings/codex-daybreak":          S2, // api.go
 	"POST /api/settings/codex-descriptions":      S2, // api.go
+	"POST /api/settings/codex-draw":              L,  // codex_draw.go: Magpie Image given to Codex from its sheet, added to the library first when it has none; `magpie library mcp agents` gives it only once the library has it
 	"POST /api/settings/codex-images":            S2, // api.go
 	"POST /api/settings/codex-open":              S2, // api.go
 	"POST /api/settings/codex-predictions":       S2, // api.go
@@ -695,6 +697,7 @@ var notYet = map[string]string{
 	"GET /api/sessions/search":                   U,  // sessions_manage.go
 	"POST /api/sessions/codex-provider":          U,  // sessions_manage.go
 	"POST /api/sessions/delete":                  U,  // sessions_manage.go
+	"POST /api/sessions/labels":                  U,  // session_labels.go
 	"POST /api/sessions/purge":                   U,  // sessions_manage.go
 	"POST /api/sessions/recording":               U,  // sessions_manage.go
 	"POST /api/sessions/relocate-claude":         U,  // sessions_manage.go

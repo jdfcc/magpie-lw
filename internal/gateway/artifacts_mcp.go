@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -754,16 +753,28 @@ func (s *Server) artifactsMCPCall(r *http.Request, m mcpMessage) (any, map[strin
 		if err := json.Unmarshal(m.Params, &p); err != nil {
 			return nil, map[string]any{"code": -32602, "message": "invalid params: " + err.Error()}
 		}
+		c := newArtifactCaller(r, p.Meta)
+		var moved string
+		p.Arguments, moved = c.ownPages(p.Arguments)
+		answer := func(text string, failed bool) map[string]any {
+			res := toolResult(text, failed)
+			if moved != "" {
+				res["content"] = append(res["content"].([]any), map[string]any{"type": "text", "text": moved})
+			}
+			return res
+		}
 		var a artifactArgs
 		if len(p.Arguments) > 0 {
 			if err := json.Unmarshal(p.Arguments, &a); err != nil {
-				return toolResult("the arguments don't read: "+err.Error(), true), nil
+				return answer("the arguments don't read: "+err.Error(), true), nil
 			}
 		}
 		if a.ID == "" {
 			a.ID = a.URL
 		}
-		c := newArtifactCaller(r, p.Meta)
+		if err := c.unreadMoved(p.Name, a); err != nil {
+			return answer(err.Error(), true), nil
+		}
 		var said string
 		var err error
 		switch p.Name {
@@ -798,9 +809,14 @@ func (s *Server) artifactsMCPCall(r *http.Request, m mcpMessage) (any, map[strin
 				strings.Join([]string{artifactPublishTool, artifactGuideTool, artifactReadTool, artifactListTool, artifactOpenTool, artifactDataTool, artifactCommentsTool, artifactCheckTool, artifactRoomTool, artifactEndpointsTool, artifactReplTool, artifactShareTool, artifactDeleteTool}, ", ")}
 		}
 		if err != nil {
-			return toolResult(err.Error(), true), nil
+			return answer(err.Error(), true), nil
 		}
-		return toolResult(said, false), nil
+		if id, _, ok := ArtifactRef(a.ID); ok && p.Name == artifactReadTool {
+			if err := artifact.ReadMoved(id, c.agent); err != nil {
+				return answer(err.Error(), true), nil
+			}
+		}
+		return answer(said, false), nil
 	}
 	return nil, map[string]any{"code": -32601, "message": "method not found: " + m.Method}
 }
@@ -1725,7 +1741,11 @@ func artifactShare(ctx context.Context, c *artifactCaller, a artifactArgs) (stri
 		if err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("Imported %q locally: %s\nid: %s, version %d.", art.Title, c.link(art.ID, 0), art.ID, art.Latest().N), nil
+		said := fmt.Sprintf("Imported %q locally: %s\nid: %s, version %d.", art.Title, c.link(art.ID, 0), art.ID, art.Latest().N)
+		if artifact.CodeStayed(art.Latest()) {
+			said += " " + artifact.CodeStays
+		}
+		return said, nil
 	}
 	art, n, err := artifactNamed(a)
 	if err != nil {
@@ -2024,7 +2044,8 @@ func serveArtifact(s *Server, w http.ResponseWriter, r *http.Request, base, ref,
 // Access-Control-Allow-Origin) and no frame around it.
 func (s *Server) artifactShell(w http.ResponseWriter, r *http.Request, art *artifact.Artifact, ref string, n int) {
 	tok, err := artifact.ShellToken(art.ID)
-	if err != nil {
+	kept, err2 := artifact.KeptAs(art.ID)
+	if err = errors.Join(err, err2); err != nil {
 		http.Error(w, "the artifact's viewer can't be made: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -2046,6 +2067,7 @@ func (s *Server) artifactShell(w http.ResponseWriter, r *http.Request, art *arti
 		API:     at + ref + "/" + strings.TrimSuffix(artifactAPIDir, "/"),
 		Token:   tok,
 		ID:      art.ID,
+		Kept:    kept,
 		Title:   art.Title,
 		Src:     src,
 		Version: shown,
@@ -2145,37 +2167,4 @@ func viewerOrigin(r *http.Request) string {
 }
 
 // artifactType is the Content-Type a file is served with, by its name.
-func artifactType(name string) string {
-	ext := strings.ToLower(path.Ext(name))
-	switch ext {
-	case ".js", ".mjs", ".cjs":
-		return "text/javascript; charset=utf-8"
-	case ".html", ".htm":
-		return "text/html; charset=utf-8"
-	case ".css":
-		return "text/css; charset=utf-8"
-	case ".json", ".map":
-		return "application/json; charset=utf-8"
-	case ".svg":
-		return "image/svg+xml"
-	case ".md", ".txt", ".csv", ".tsv", "":
-		if ext == ".csv" {
-			return "text/csv; charset=utf-8"
-		}
-		return "text/plain; charset=utf-8"
-	case ".wasm":
-		return "application/wasm"
-	case ".woff2":
-		return "font/woff2"
-	case ".woff":
-		return "font/woff"
-	case ".ttf":
-		return "font/ttf"
-	case ".otf":
-		return "font/otf"
-	}
-	if ct := mime.TypeByExtension(ext); ct != "" {
-		return ct
-	}
-	return "application/octet-stream"
-}
+func artifactType(name string) string { return artifact.FileType(name) }
