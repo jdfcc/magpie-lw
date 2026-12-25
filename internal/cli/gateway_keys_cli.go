@@ -3,7 +3,6 @@ package cli
 import (
 	"cmp"
 	"encoding/json"
-	"fmt"
 	"io"
 	"maps"
 	"os"
@@ -15,9 +14,11 @@ import (
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/budget"
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/oidc"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 func gatewayKeys(args []string) error { return gatewayKeysTo(os.Stdout, args) }
@@ -67,9 +68,17 @@ func gatewayKeysTo(out io.Writer, args []string) error {
 		access.MigrateLegacyLANKeyBestEffort()
 		return gatewayKeySessions(out, args[1:])
 	}
+	if action == "skydive" {
+		access.MigrateLegacyLANKeyBestEffort()
+		return gatewayKeySkydive(out, args[1:])
+	}
 	if action == "tier" {
 		access.MigrateLegacyLANKeyBestEffort()
 		return gatewayKeyTier(out, args[1:])
+	}
+	if action == "levels" {
+		access.MigrateLegacyLANKeyBestEffort()
+		return gatewayKeyLevels(out, args[1:])
 	}
 	if action == "routing" {
 		access.MigrateLegacyLANKeyBestEffort()
@@ -147,7 +156,7 @@ func gatewayKeysTo(out io.Writer, args []string) error {
 		args = args[:2]
 	}
 	if (action == "list" && len(args) != 1) || (action != "list" && len(args) != 2) {
-		return fmt.Errorf("usage: magpie gateway-key list | add <name> [--key <value> | --key -] [--read-only] | rotate <id> [--key <value> | --key -] | remove <id> | limit <id> [list | off | reset [<n>] | remove <n> | [add] day|week|month|total|<N>d|<N>h|account [--reset-day <1-31> [--reset-at HH:MM] [--zone <IANA zone>]] [--account <provider>/<account> --window <name> [--stop-at <percent>]] [--tokens N] [--cost USD] [--cache-reads] [--model <provider>/<model>|<provider>/* ...]] | models <id> [all | none | <provider>/<model>|<provider>/*|re:<regexp> ...] | aliases <id> [none | <name>=<provider>/<model> ...] | accounts <id> [all | <provider>/<account>|<provider>/<key id> ...] | quotas <id> [on | off] | kinds <id> [all | chat] | concurrency <id> [<n> | off] | sessions <id> [<n> | off] | key-group <id> [<name> | none] | tier <id> [follow | standard | fast | ultrafast] | routing <id> [follow | smart | order | drain | pace-drain | rotate | usage | pace | weight | free | fast | cheap | expiring | free-cheap | fit | <plugin>/<name>] | redact <id> [follow | on | off] | mcp <id> [all | none | <server>|<server>/<tool> ...] | access <id> [read-only | full] | move <id> <place> | issue --ttl <duration> [--name <name>] [--models a,b] [--accounts a,b] [--tokens N] [--cost USD] [--read-only] [--from <id>] | issuer <id> [on | off] | oidc [list | add --key <id> --repo owner/name … | remove <rule id>]")
+		return fmt.Errorf("usage: magpie gateway-key list | add <name> [--key <value> | --key -] [--read-only] | rotate <id> [--key <value> | --key -] | remove <id> | limit <id> [list | off | reset [<n>] | remove <n> | [add] day|week|month|total|<N>d|<N>h|account [--reset-day <1-31> [--reset-at HH:MM] [--zone <IANA zone>]] [--account <provider>/<account> --window <name> [--stop-at <percent>]] [--tokens N] [--cost USD] [--cache-reads] [--model <provider>/<model>|<provider>/* ...]] | models <id> [all | none | <provider>/<model>|<provider>/*|re:<regexp> ...] | aliases <id> [none | <name>=<provider>/<model> ...] | accounts <id> [all | <provider>/<account>|<provider>/<key id> ...] | quotas <id> [on | off] | kinds <id> [all | chat] | concurrency <id> [<n> | off] | sessions <id> [<n> | off] | skydive <id> [<minutes> | off] | key-group <id> [<name> | none] | tier <id> [follow | standard | fast | ultrafast] | levels <id> [<lowest>|any <highest>|any | any] | routing <id> [follow | smart | order | drain | pace-drain | rotate | usage | pace | weight | free | fast | cheap | expiring | free-cheap | fit | <plugin>/<name>] | redact <id> [follow | on | off] | mcp <id> [all | none | <server>|<server>/<tool> ...] | access <id> [read-only | full] | move <id> <place> | issue --ttl <duration> [--name <name>] [--models a,b] [--accounts a,b] [--tokens N] [--cost USD] [--read-only] [--from <id>] | issuer <id> [on | off] | oidc [list | add --key <id> --repo owner/name … | remove <rule id>]")
 	}
 	switch action {
 	case "list", "add", "rotate", "remove":
@@ -377,7 +386,17 @@ func gatewayKeyLimit(out io.Writer, args []string) error {
 			ends = "when the account's window resets (not readable now; counted from the earliest it can have begun)"
 		}
 		fmt.Fprintf(w, "Window\tthis %s, %s – %s (local time)\n", statusLimit(st).Per(), st.Start.Format("2006-01-02 15:04"), ends)
-		if st.TokenLimit > 0 {
+		if st.Unread != "" {
+			// what a magpie serving the gateway holds the key to meanwhile,
+			// the sum it read before, isn't known here
+			fmt.Fprintf(w, "Used\tunknown: %s\n", st.Unread)
+			if st.TokenLimit > 0 {
+				fmt.Fprintf(w, "Tokens\t? used of %d\n", st.TokenLimit)
+			}
+			if st.CostLimit > 0 {
+				fmt.Fprintf(w, "Cost\t? used of $%.2f\n", st.CostLimit)
+			}
+		} else if st.TokenLimit > 0 {
 			counted := "input, output and cache writes"
 			if st.CacheReads {
 				counted += ", and cache reads"
@@ -390,7 +409,9 @@ func gatewayKeyLimit(out io.Writer, args []string) error {
 		if st.Unpriced > 0 {
 			unpriced = fmt.Sprintf(", %d calls without a known price not in it", st.Unpriced)
 		}
-		if st.CostLimit > 0 {
+		if st.Unread != "" {
+			// said above
+		} else if st.CostLimit > 0 {
 			fmt.Fprintf(w, "Cost\t$%.2f used of $%.2f, $%.2f left (estimate at Usage prices%s)\n", st.Cost, st.CostLimit, st.CostLeft, unpriced)
 		} else {
 			fmt.Fprintf(w, "Cost\t$%.2f used, no cap (estimate%s)\n", st.Cost, unpriced)
@@ -778,10 +799,14 @@ func limitWords(k access.Key, now time.Time) string {
 	var each []string
 	for _, st := range all {
 		var parts []string
-		if st.TokenLimit > 0 {
+		if st.Unread != "" && st.TokenLimit > 0 {
+			parts = append(parts, fmt.Sprintf("?/%d tokens", st.TokenLimit))
+		} else if st.TokenLimit > 0 {
 			parts = append(parts, fmt.Sprintf("%d/%d tokens", st.Tokens, st.TokenLimit))
 		}
-		if st.CostLimit > 0 {
+		if st.Unread != "" && st.CostLimit > 0 {
+			parts = append(parts, fmt.Sprintf("?/$%.2f", st.CostLimit))
+		} else if st.CostLimit > 0 {
 			parts = append(parts, fmt.Sprintf("$%.2f/$%.2f", st.Cost, st.CostLimit))
 		}
 		if st.UsedPct > 0 && st.AccountUsedUnknown {
@@ -796,6 +821,8 @@ func limitWords(k access.Key, now time.Time) string {
 			} else {
 				s += " (spent until " + st.Reset.Format("01-02 15:04") + ")"
 			}
+		} else if st.Unread != "" {
+			s += " (" + st.Unread + ")"
 		}
 		each = append(each, s)
 	}
@@ -1134,6 +1161,56 @@ func gatewayKeySessions(out io.Writer, args []string) error {
 	return err
 }
 
+// gatewayKeySkydive shows or sets how many minutes a day a key's Skydive
+// sessions may go on, together; a key with a limit of another kind has
+// none without it:
+//
+//	magpie gateway-key skydive <id>                its time, and what is used
+//	magpie gateway-key skydive <id> <minutes>|off  that many a day, or no limit
+func gatewayKeySkydive(out io.Writer, args []string) error {
+	usage := fmt.Errorf("usage: magpie gateway-key skydive <id> [<minutes> | off], a whole number of minutes a day from 1 to %d", access.MaxSkydiveMinutes)
+	if len(args) == 0 || len(args) > 2 {
+		return usage
+	}
+	id := args[0]
+	if len(args) == 2 {
+		n := 0
+		if args[1] != "off" {
+			v, err := strconv.Atoi(args[1])
+			if err != nil || v < 1 || v > access.MaxSkydiveMinutes {
+				return usage
+			}
+			n = v
+		}
+		if _, err := access.Update("skydive-key", access.Change{Key: id, SkydiveMinutes: n}); err != nil {
+			return err
+		}
+	}
+	keys, err := access.List()
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(keys, func(k access.Key) bool { return k.ID == id })
+	if i < 0 {
+		return fmt.Errorf("Key not found")
+	}
+	k := keys[i]
+	switch {
+	case k.SkydiveMinutes > 0:
+		used, err := access.SkydiveUsed(k.ID)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(out, "%s: %d min of Skydive a day, %d used today\n", k.Name, k.SkydiveMinutes, int(used.Minutes()))
+		return err
+	case len(k.Limits()) > 0:
+		_, err = fmt.Fprintf(out, "%s: no Skydive, as the key has a limit and no Skydive minutes\n", k.Name)
+	default:
+		_, err = fmt.Fprintf(out, "%s: no limit on Skydive\n", k.Name)
+	}
+	return err
+}
+
 // gatewayKeyGroup shows or sets the key group a key is in (Firefox on
 // Discord): the keys of a group share their models, model names,
 // accounts, MCP servers, limits and how their requests go, and each
@@ -1211,6 +1288,48 @@ func gatewayKeyTier(out io.Writer, args []string) error {
 	k := keys[i]
 	word := map[string]string{"": "follows the request", settings.CodexTierStandard: "standard", "priority": "fast", "ultrafast": "ultrafast"}[k.ServiceTier]
 	_, err = fmt.Fprintf(out, "%s: service tier %s\n", k.Name, word)
+	return err
+}
+
+// gatewayKeyLevels shows or sets the range of thinking levels a key's
+// requests are sent at (Yi_timeL on X): one above it goes at the highest,
+// one below it at the lowest:
+//
+//	magpie gateway-key levels <id>                      its range
+//	magpie gateway-key levels <id> <lowest> <highest>   set it, any for an open end
+//	magpie gateway-key levels <id> any                  any level
+func gatewayKeyLevels(out io.Writer, args []string) error {
+	if len(args) == 0 || len(args) > 3 || len(args) == 2 && args[1] != "any" {
+		return fmt.Errorf("usage: magpie gateway-key levels <id> [<lowest> <highest> | any], each of %s, or any", strings.Join(catalog.EffortRank[1:], ", "))
+	}
+	id := args[0]
+	if len(args) > 1 {
+		in := access.Change{Key: id, EffortMin: args[1], EffortMax: args[len(args)-1]}
+		if _, err := access.Update("efforts-key", in); err != nil {
+			return err
+		}
+	}
+	keys, err := access.List()
+	if err != nil {
+		return err
+	}
+	i := slices.IndexFunc(keys, func(k access.Key) bool { return k.ID == id })
+	if i < 0 {
+		return fmt.Errorf("Key not found")
+	}
+	k := keys[i]
+	word := "any"
+	switch {
+	case k.EffortMin != "" && k.EffortMin == k.EffortMax:
+		word = k.EffortMin
+	case k.EffortMin != "" && k.EffortMax != "":
+		word = k.EffortMin + " to " + k.EffortMax
+	case k.EffortMin != "":
+		word = k.EffortMin + " and above"
+	case k.EffortMax != "":
+		word = "up to " + k.EffortMax
+	}
+	_, err = fmt.Fprintf(out, "%s: thinking levels %s\n", k.Name, word)
 	return err
 }
 

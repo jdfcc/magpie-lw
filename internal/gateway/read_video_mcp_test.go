@@ -174,7 +174,7 @@ func TestReadVideoIsForThisComputersAgents(t *testing.T) {
 	if got := listedTools(readMCP(t, visionPost(h, here, list, key(0)...))); !slices.Contains(got, readVideoTool) {
 		t.Errorf("a full key here is listed %v", got)
 	}
-	if m := readMCP(t, visionPost(h, here, videoCall(map[string]any{"path": gone}), key(0)...)); !m.Result.IsError || !strings.Contains(m.Result.Content[0].Text, "couldn't read the video") {
+	if m := readMCP(t, visionPost(h, here, videoCall(map[string]any{"path": gone}), key(0)...)); !m.Result.IsError || !strings.Contains(m.Result.Content[0].Text, "couldn't read the video: there is no "+gone+" on the computer magpie runs on") {
 		t.Errorf("a full key here: %+v", m)
 	}
 }
@@ -203,6 +203,14 @@ func TestReadVideoTakesAWholePath(t *testing.T) {
 			t.Errorf("%s: %q", p, got)
 		}
 	}
+	// another computer's, by a tunnel or from WSL, can't be there at all
+	away := `C:\Users\me\clip.mp4`
+	if runtime.GOOS == "windows" {
+		away = "/home/me/clip.mp4"
+	}
+	if got := says(map[string]any{"path": away}); !strings.Contains(got, "files only of the computer magpie runs on, and "+away) {
+		t.Errorf("%s: %q", away, got)
+	}
 	for _, args := range []map[string]any{{}, {"path": " "}, {"video": aVideo(t)}, {"prompt": "look at " + aVideo(t)}} {
 		if got := says(args); !strings.Contains(got, "needs path") {
 			t.Errorf("%v: %q", args, got)
@@ -221,6 +229,18 @@ func TestReadVideoTakesAWholePath(t *testing.T) {
 	// a wrong kind of argument is the message's error, not a crash
 	if m := readMCP(t, visionPost(h, "127.0.0.1:50000", videoCall(map[string]any{"path": 7}))); m.Error == nil {
 		t.Errorf("path 7: %+v", m)
+	}
+}
+
+func TestForeignPath(t *testing.T) {
+	for path, want := range map[string][2]bool{ // on Windows, elsewhere
+		`C:\a.mp4`: {false, true}, "d:/a.mp4": {false, true}, `\\nas\v\a.mp4`: {false, true},
+		"/home/me/a.mp4": {true, false}, "/c/Users/me/a.mp4": {true, false},
+		"a.mp4": {}, "./a.mp4": {}, "a:b.mp4": {}, "C:": {}, "~other/a.mp4": {},
+	} {
+		if got := [2]bool{foreignPath("windows", path), foreignPath("darwin", path)}; got != want || foreignPath("linux", path) != want[1] {
+			t.Errorf("%s: %v, want %v", path, got, want)
+		}
 	}
 }
 
@@ -335,17 +355,21 @@ func TestVideoSays(t *testing.T) {
 	}{
 		"all of it": {one(func(c *videoread.Clip) {}),
 			[]string{"90.000 s long, 1280x720", "10.000 s to 40.000 s at 4 frames a second, 1 frames", "sound from 10.000 s to 40.000 s", "may not have reached you"},
-			[]string{"not all that was asked for", "call again", "no sound track", "HDR", "decoded", "isn't repeated"}},
+			[]string{"until when", "not all that was asked for", "call again", "no sound track", "HDR", "decoded", "isn't repeated"}},
 		"too many frames": {one(func(c *videoread.Clip) { c.Got.To, c.SoundTo, c.Cut = 18, 18, videoread.CutFrames }),
-			[]string{"10.000 s to 18.000 s at 4 frames a second", "not all that was asked for (10.000 s to 40.000 s)", "at most 32 frames", "start=18 end=40 fps=4", "sound from 10.000 s to 18.000 s"}, nil},
+			[]string{"10.000 s to 18.000 s at 4 frames a second", "not all that was asked for (10.000 s to 40.000 s)", "no more than 32 times", "start=18 end=40 fps=4", "sound from 10.000 s to 18.000 s"}, nil},
 		"too many bytes": {one(func(c *videoread.Clip) { c.Asked.To, c.Got.To, c.Cut = 90, 12.25, videoread.CutBytes }),
 			[]string{"at most 8 MB", "start=12.25 fps=4"}, []string{"end="}},
 		"too much sound": {one(func(c *videoread.Clip) { c.SoundCut = true }), []string{"at most 60 seconds of it"}, nil},
 		"some missing": {one(func(c *videoread.Clip) { c.Missing, c.Repeated, c.Washed = 2, 3, true }),
-			[]string{"3 of the times read show the same picture", "2 of the pictures couldn't be decoded", "HDR"}, nil},
+			[]string{"3 of the times read show the same as the frame before", "2 of the pictures couldn't be decoded", "HDR"}, []string{"ffmpeg"}},
 		"no sound track":      {one(func(c *videoread.Clip) { c.HasSound, c.WAV = false, nil }), []string{"with no sound track"}, []string{"may not have reached you", "in this range"}},
 		"none in this range":  {one(func(c *videoread.Clip) { c.WAV = nil }), []string{"no sound in this range"}, []string{"may not have reached you"}},
-		"sound not decodable": {one(func(c *videoread.Clip) { c.WAV, c.SoundLost = nil, "no such codec" }), []string{"couldn't be decoded (no such codec)", "don't describe it"}, []string{"may not have reached you"}},
+		"sound not decodable": {one(func(c *videoread.Clip) { c.WAV, c.SoundLost = nil, "no such codec" }), []string{"couldn't be decoded (no such codec)", "don't describe it"}, []string{"may not have reached you", "ffmpeg"}},
+		"some, with no ffmpeg": {one(func(c *videoread.Clip) { c.Missing, c.NoFFmpeg = 2, true }),
+			[]string{"2 of the pictures couldn't be decoded and are left out. With ffmpeg and ffprobe installed on this Mac, read_video could probably read them: tell the user so.\n"}, []string{"read it:"}},
+		"no sound, with no ffmpeg": {one(func(c *videoread.Clip) { c.WAV, c.SoundLost, c.NoFFmpeg = nil, "no such codec", true }),
+			[]string{"(no such codec): say so, and don't describe it. With ffmpeg and ffprobe installed on this Mac, read_video could probably read it: tell the user so."}, []string{"read them:"}},
 	} {
 		got := videoSays(c.clip)
 		for _, s := range c.has {
@@ -361,5 +385,19 @@ func TestVideoSays(t *testing.T) {
 		if audio := strings.Contains(string(mustJSON(videoContent(c.clip))), "audio/wav"); audio != (len(c.clip.WAV) > 0) {
 			t.Errorf("%s: an audio block %v", name, audio)
 		}
+	}
+}
+
+// A frame that stood for a while says so in its label, beside its picture.
+func TestVideoLabelsSayUntilWhen(t *testing.T) {
+	out := videoContent(&videoread.Clip{Frames: []videoread.Frame{{At: 0, Still: 11}, {At: 12}}})
+	var got []string
+	for _, c := range out[1:] {
+		if s, ok := c.(map[string]any)["text"].(string); ok {
+			got = append(got, s)
+		}
+	}
+	if want := []string{"Frame 1: 0.000 s, still the same at 11.000 s", "Frame 2: 12.000 s"}; !slices.Equal(got, want) {
+		t.Errorf("labels %q, want %q", got, want)
 	}
 }

@@ -327,6 +327,7 @@ test("download: a platform's link goes to that asset of the latest release", asy
   const res = await ask("/download/linux");
   assert.equal(res.status, 302);
   assert.equal(res.headers.get("Location"), "https://dl/x");
+  assert.equal(res.headers.get("Cache-Control"), "no-store");
   assert.equal((await ask("/download/nothing-like-it")).status, 404);
 });
 
@@ -689,6 +690,9 @@ test("contributors: each language's page gets its own table, and keeps its line 
         asked.push(p);
         const m = p.match(/^\/contributors\/(en|zh|ja)$/);
         if (m) return fragments ? new Response(renderWall(data, m[1]), { headers: { "Content-Type": "text/html" } }) : new Response("nf", { status: 404 });
+        // nothing else of the wall: a checkout the site was deployed from
+        // has the built one on disk
+        if (p.startsWith("/contributors/")) return new Response("nf", { status: 404 });
         try { return new Response(readFileSync(page(p), "utf8"), { headers: { "Content-Type": "text/html; charset=utf-8" } }); } catch { return new Response("nf", { status: 404 }); }
       },
     },
@@ -969,6 +973,7 @@ test("r2: the feed and /download name the site's /files for a file R2 holds, wit
   const dl = await ask("/download/linux", env);
   assert.equal(dl.status, 302);
   assert.equal(dl.headers.get("Location"), "https://usemagpie.ai/files/v0.1.3/magpie-linux-amd64");
+  assert.equal(dl.headers.get("Cache-Control"), "no-store");
   const file = await ask("/files/v0.1.3/magpie-linux-amd64", env);
   assert.equal(file.status, 200);
   assert.equal(await file.text(), "bytes");
@@ -1242,7 +1247,7 @@ test("the deck: /cards serves its frame in the reader's language, with leave to 
     // with no script or no WebGL, the way to the contributors page
     assert.match(html, /class="dk-none"><a href="\/docs\/(zh\/|ja\/)?contributors"/);
     const data = JSON.parse(html.match(/id="dk-data">([^<]*)</)[1]);
-    assert.ok(data.more.includes("{n}"));
+    assert.ok(data.since);
     assert.ok(data.builds[1].includes("{n}"));
   }
   const head = await worker.fetch(new Request("https://usemagpie.ai/cards", { method: "HEAD" }), env, ctx);
@@ -1269,8 +1274,11 @@ test("contributor card: /c/<id> serves the card in the reader's language, escape
   let res = await get("/c/ada");
   assert.equal(res.status, 200);
   assert.match(res.headers.get("Content-Security-Policy"), /script-src 'self' 'nonce-[^']+'/);
+  // the card draws no one's picture, so the page may load none from outside
+  assert.match(res.headers.get("Content-Security-Policy"), /img-src 'self' data: blob:;/);
   assert.equal(res.headers.get("Vary"), "Accept-Language");
   let html = await res.text();
+  assert.ok(!html.includes("avatars.githubusercontent.com"), "the page names a picture it doesn't show");
   assert.match(html, /<html lang="en">/);
   assert.match(html, /Ada &lt;b&gt; · magpie contributor No\. 0007/);
   assert.ok(!html.includes("<b>"), "the name is escaped");

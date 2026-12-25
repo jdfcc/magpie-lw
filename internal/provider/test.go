@@ -180,10 +180,19 @@ func keyRefused(rs []Result) bool {
 
 func (p Provider) test(ctx context.Context) []Result {
 	ctx = withUnreached(p.ownRequests(p.Via(ctx), probelog.KindTest))
-	if p.DecideOnly() {
+	if p.DecideOnly() || p.decidesAlone() {
 		return p.testDecide(ctx)
 	}
-	_, listErr := p.Fetch(ctx)
+	lctx := ctx
+	if by, ok := ctx.Deadline(); ok && len(p.KeysOn()) > 1 {
+		// each of its keys is asked for its list, which can take all the
+		// time there is: half of it is the question's (#9997, 50 keys at
+		// one NVIDIA: "no answer in 0s")
+		c, cancel := context.WithTimeout(ctx, time.Until(by)/2)
+		defer cancel()
+		lctx = c
+	}
+	_, listErr := p.Fetch(lctx)
 	if client := testClient(ctx); client != "" {
 		// the one endpoint that agent's requests go to
 		proto := clientProto(client, p.Speaks())
@@ -337,6 +346,9 @@ func tiny(ctx context.Context, q Provider, proto Protocol, model string) (url, b
 		// /embeddings or /rerank (heatonz on Discord: a relay serving
 		// only those detected nothing, asked on /chat/completions; #10274:
 		// a Responses-only custom provider uses its Responses base)
+		if q.DashScopeEmbeds(model) {
+			return q.tinyDashScopeEmbed(model) // as the gateway asks it
+		}
 		if base := q.OpenAIBase(); base != "" {
 			return tinyRetrieval(base, kind, model)
 		}
@@ -651,6 +663,10 @@ func (p Provider) drawsOnImages(model string) bool {
 	if p.Chat == "" {
 		return false
 	}
+	if p.IsCloudflareAI() {
+		takes, _ := p.DrawsOnCloudflare(model)
+		return takes != ""
+	}
 	if p.Account != nil {
 		return p.Account.Agent == "copilot" && slices.ContainsFunc(catalog.LiveDrawersShared(p.ID), func(m catalog.Model) bool { return m.ID == model })
 	}
@@ -668,6 +684,9 @@ func (p Provider) chatGPTDraws(model string) bool {
 // next to nothing, at the lowest quality gpt-image offers, at the size
 // the vendor draws by default (the smallest one takes differs by model).
 func tinyDrawing(q Provider, model string) (url, body string) {
+	if takes, url := q.DrawsOnCloudflare(model); takes != "" {
+		return url, tinyCloudflare(takes)
+	}
 	req := map[string]any{"model": model, "prompt": "a dot", "n": 1}
 	if m := strings.ToLower(model); strings.Contains(m, "gpt-image") || strings.Contains(m, "chatgpt-image") {
 		req["quality"] = "low"
@@ -791,7 +810,7 @@ func (p Provider) TestEveryKey(ctx context.Context, models []string) []KeyTest {
 }
 
 func (p Provider) testOne(ctx context.Context, model string) Result {
-	if pat, off := ModelDisabled(p.ID, model); off {
+	if pat, off := ModelDisabled(p, model); off {
 		// the user disabled it (#1867): not even a test reaches it
 		return Result{Model: model, Error: fmt.Sprintf("model %s/%s is disabled in magpie (it matches %q in Settings › Models › Disabled models)", p.ID, model, pat)}
 	}
@@ -949,7 +968,7 @@ func (p Provider) testOneOn(ctx context.Context, client, model string, acct Prov
 		// by is not one magpie sends them as
 		url, body := tinyDrawing(q, model)
 		r := probe(qctx, q, proto, url, []byte(body), model, drawWait)
-		if !r.OK && q.Account == nil && ((r.Status == 404 || r.Status == 405) && HostOf(q.Chat) != "openrouter.ai" || r.Status == 400 && catalog.PointsToChat(r.Error)) {
+		if !r.OK && q.Account == nil && ((r.Status == 404 || r.Status == 405) && HostOf(q.Chat) != "openrouter.ai" && !q.IsCloudflareAI() || r.Status == 400 && catalog.PointsToChat(r.Error)) {
 			url, body := tiny(qctx, q, proto, model)
 			qctx, b := q.tested(qctx, model, url, body)
 			if c := probe(qctx, q, proto, url, b, model, testWait); c.OK {
@@ -1536,6 +1555,9 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 		}
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if bytes.HasPrefix(body, []byte("--"+formBoundary)) {
+		req.Header.Set("Content-Type", "multipart/form-data; boundary="+formBoundary)
+	}
 	if proto == Anthropic {
 		req.Header.Set("anthropic-version", "2023-06-01")
 	}
@@ -2045,6 +2067,12 @@ func apiError(b []byte, fallback string) string {
 		if m := cmp.Or(v.Message, v.Msg); m != "" {
 			return m
 		}
+	}
+	// Google's OpenAI-compatible endpoint wraps its error in a list
+	// ([{"error":{…}}]), which was shown as the raw JSON
+	var list []json.RawMessage
+	if json.Unmarshal(b, &list) == nil && len(list) == 1 && bytes.HasPrefix(bytes.TrimSpace(list[0]), []byte("{")) {
+		return apiError(list[0], fallback)
 	}
 	// a web page in place of the API's answer is said for what it is, and
 	// an HTTP error with an empty body as refused with no details (a bare

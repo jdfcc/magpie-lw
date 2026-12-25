@@ -176,6 +176,10 @@ type Library struct {
 	// draft is the page's texts not saved yet, which a preview reads in
 	// place of those kept (instr_pack.go); nil everywhere else
 	draft *instrDraft
+	// api is the instructions read or saved through the management API,
+	// where the texts kept in a file of the user's stay magpie's to manage
+	// (instr_api.go)
+	api bool
 	// from is the file it was read from, and save writes there: a sync or
 	// a read holds what it read through slow work (an agent's files in
 	// WSL, a remote magpie that doesn't answer), and with the file named
@@ -412,6 +416,7 @@ func load() (*Library, error) {
 	l.heal()           // magpie's own servers run this computer's magpie (self_here.go)
 	l.carryTwin()      // Claude Magpie keeps what it was given as Claude Desktop (desktop_twin.go)
 	l.healPluginRefs() // a plugin's parts that still name its variables (plugin_env.go)
+	l.healHookArgs()   // a plugin's hooks kept without their args (plugin_hook_args.go)
 	l.strayPiBack()    // a project's Pi sources v0.1.4702 read as "package" and "extension" (project_shapes.go)
 	l.leaveUsersOut()  // a token typed as an address's user name (skill_from.go, #8178)
 	l.liftModels()     // a subagent's model its front matter named (subagent_import.go)
@@ -500,8 +505,9 @@ func (l *Library) save() error {
 	return nil
 }
 
-// writeLibrary is edit.WriteAtomic; tests swap it to count saves.
-var writeLibrary = edit.WriteAtomic
+// writeLibrary is edit.WritePrivate, since a server's env, headers and
+// client secret are in it; tests swap it to count saves.
+var writeLibrary = edit.WritePrivate
 
 func (l *Library) applied(agent string) *Applied {
 	a := l.Applied[agent]

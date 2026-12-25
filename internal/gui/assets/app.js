@@ -23,6 +23,19 @@ window.magpieWindowVisibility = (v) => {
   document.dispatchEvent(new Event("visibilitychange"));
 };
 addEventListener("focus", () => magpieWindowVisibility(true)); // focused is on screen
+// onSight tells fn whether e can be seen, as that changes: on screen, on
+// the page that is open, in a window that isn't hidden. What draws by the
+// frame asks for frames only then: one asked for draws the whole window.
+function onSight(e, fn) {
+  let on;
+  const tell = () => fn(on && !document.hidden), io = new IntersectionObserver((es) => {
+    on = es.at(-1).isIntersecting;
+    document[on ? "addEventListener" : "removeEventListener"]("visibilitychange", tell);
+    tell();
+  });
+  io.observe(e);
+  return io;
+}
 // kept: magpie.<k> in localStorage as JSON; d when none, not d's kind or
 // unreadable. keep writes one, for this time only if it can't be kept
 function kept(k, d) { try { const v = JSON.parse(localStorage.getItem("magpie." + k)); return v && typeof v == typeof d && Array.isArray(v) == Array.isArray(d) ? v : d; } catch { return d; } }
@@ -46,6 +59,10 @@ addEventListener("click", function wordsDragged(e) {
   const s = getSelection(), at = e.target;
   if (("" + s).trim() && at.contains?.(s.focusNode) && !at.closest("button, a[href], input, textarea, label, summary, [role=switch], [role=tab], [role=menuitem], [role=option], [contenteditable]")) e.stopPropagation();
 }, true);
+// A row that folds at a click takes a quick second one as the click that
+// folds it back, not as a word picked out (chen on Discord, Routing's
+// providers); a drag across its words still selects them.
+addEventListener("mousedown", (e) => { if (e.detail > 1 && e.target.closest?.("[role=button][aria-expanded]") && !e.target.closest("input, textarea, [contenteditable]")) e.preventDefault(); });
 // `magpie web`: the page in a browser tab, with no window of the app's
 // around it — it opens links itself, and what is the desktop's is left out
 const web = !!window.bootPrefs?.web;
@@ -71,11 +88,10 @@ const gatewayHides = (v) => gatewayMode && gatewayWhy !== "no-agents" && GATEWAY
 // there only while off: where a page says what went (bigbenniu).
 let featuresOff = new Set(window.bootPrefs?.featuresOff || []);
 // What the user does with magpie (usefor.go): the pages their picks leave
-// out of the sidebar and the panel's tabs, by the server's word (boot.js,
+// out of the window and the panel's tabs, by the server's word (boot.js,
 // then /api/settings); usefor.js redraws on a change, and draws the rest
 let useForOff = new Set(window.bootPrefs?.useForHidden || []);
 const USEFOR_TABS = { art: "artifacts", stats: "usage", routing: "routing" };
-const useForApply = (s) => import("./usefor.js").then(() => self.useForSet(s), () => {});
 const featureSel = () => [...featuresOff].map((id) => `[data-feature~="${id}"]`).join(",");
 const featureHides = (n) => { const sel = featureSel(); return !!sel && !!n?.closest(sel); };
 function featureStyle() {
@@ -155,7 +171,17 @@ const readsSame = (path) => /^sessions(\?|$)|^sessions\/stats\?/.test(path);
 // are one object, so the Sessions tab needn't compare ~8 MB to know
 const readTags = new WeakMap();
 
-// heads, when given, is shown the answer's headers (loadQuotas' X-Magpie-Reading);
+// reasonWords is why the malware advisories couldn't be read, a part each
+// source (plugin.AdvisoryReason): "npm: no answer · GitHub: connection
+// refused · Proxy: http://127.0.0.1:7890", the way they were asked said
+// once when it is the same for both.
+const reasonWords = (rs) => rs.flatMap((r, i) => [
+  r.source ? t("{label}: {value}", { label: r.source, value: t(r.why) }) : t(r.why),
+  r.proxy && r.proxy !== rs[i + 1]?.proxy && (r.proxy === "direct" ? t("Through no proxy") : t("Proxy: {proxy}", { proxy: r.proxy })),
+]).filter(Boolean).join(" · ");
+
+// heads, when given, is shown the answer's headers (loadQuotas' X-Magpie-Reading),
+// and true from it has the answer in at once, not held for the loading bird;
 // signal, when given, cancels the request (a read the reader moved on from)
 async function api(path, body, heads, signal) {
   // a web link is the browser's to open; an app's import link (cindy://)
@@ -174,8 +200,7 @@ async function api(path, body, heads, signal) {
     body: body === undefined ? undefined : JSON.stringify(body),
     signal,
   });
-  if (body === undefined) await skelHold();
-  heads?.(res.headers);
+  if (!heads?.(res.headers) && body === undefined) await skelHold();
   if (had && res.ok && res.headers.get("X-Magpie-Same")) return had.data;
   if (res.status === 204) return null;
   // a body that isn't JSON (a proxy's or a plain http.Error) is the error
@@ -214,7 +239,9 @@ async function api(path, body, heads, signal) {
     if (data?.output) err.output = data.output, err.command = data.command; // what an agent's uninstall or update ran and printed
     if (data?.why) err.why = data.why; // a failed move's reason, said in the reader's language
     if (data?.changed) err.changed = data.changed; // an undo's parts changed since (davsync/undo-sync)
+    if (data?.reasons) data.detail = reasonWords(JSON.parse(data.reasons));
     if (data?.said) err.message = t(data.said, data); // an i18n.js key (api.go)
+    if (data?.lines) err.message = JSON.parse(data.lines).map((l) => l.said ? t(l.said, l) : l.error).join("\n"); // several of them, or errors' own words
     // over a limit: a plugin's page is handed the code with the words (#5688)
     if (data?.code === "options_too_large" || data?.code === "too_large") err.code = data.code;
     // an account the agent is signed in to, refused removal while it has
@@ -471,7 +498,7 @@ function saidOk(msg, ms, a, c, notice = state.notice) {
   status(notice ? withNotice(msg, notice) : msg, notice ? "warn" : "ok", notice ? 9000 : ms);
 }
 // statusErr: a failed call's message, as the status line's error
-function statusErr(e) { status(e.message, "err"); }
+function statusErr(e) { status(tRefusal(e.message), "err"); }
 function statusTErr(e) { status(t(e.message), "err"); }
 function settingsErr(e) { statusTErr(e); renderSettings(); }
 function status(msg, kind = "", ms = kind === "err" ? 8000 : 3500, act) {
@@ -1210,11 +1237,12 @@ function driftFix(a, label = "Apply again") {
   const want = (f && optionFor(f, d.want)?.label) || d.want;
   const fix = el("button", "ag-fix");
   fix.type = "button";
-  fix.title = `${t(DRIFT_WHY[d.kind] || DRIFT_WHY.unwired, { agent: a.name, model: want })}\n${tNotice(d.detail)}`;
+  fix.title = `${driftWhy(a, d, want)}\n${tNotice(d.detail)}`;
   // "outside": something past its config (Claude Code's managed settings,
   // a provider switch) that setting it again can't change, so the pill
-  // says how to fix it instead (jimlee0824v2 on X)
-  const deaf = d.kind === "unreachable" || d.kind === "proxied" || d.kind === "outside";
+  // says how to fix it instead (jimlee0824v2 on X); so does a model the
+  // gateway no longer takes (Drift.Unserved)
+  const deaf = d.unserved || d.kind === "unreachable" || d.kind === "proxied" || d.kind === "outside";
   if (deaf && d.move) label = t("Use {url}", { url: d.move.replace(/^https?:\/\//, "") });
   else if (deaf) label = "How to fix";
   fix.setAttribute("aria-label", t(label));
@@ -1234,7 +1262,7 @@ function driftFix(a, label = "Apply again") {
 function explainDrift(a) {
   const ed = el("div", "editor");
   const head = el("div", "ehead");
-  head.append(el("b", "", t(DRIFT_WHY[a.drift.kind] || DRIFT_WHY.unreachable, { agent: a.name })));
+  head.append(el("b", "", a.drift.unserved ? a.name : driftWhy(a)));
   ed.append(head);
   ed.append(el("p", "lib-confirm drift-why", tNotice(a.drift.detail)));
   const bar = el("div", "bar");
@@ -1263,6 +1291,10 @@ const DRIFT_WHY = {
   proxied: "{agent} reaches magpie through a proxy that doesn't pass its requests on",
   outside: "{agent} is set up, but a setting outside its config takes it past magpie",
 };
+
+// driftWhy: what is off, in one line. A model magpie can't serve any more
+// is said by name, with what to do.
+const driftWhy = (a, d = a.drift, model = d.want) => d.unserved ? tNotice(d.detail) : t(DRIFT_WHY[d.kind] || DRIFT_WHY.unwired, { agent: a.name, model });
 
 // an i in a circle: the pill that explains rather than acts
 const INFO_I = "M8 14.5a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13zM8 7.25V11M8 5v.01";
@@ -1514,7 +1546,7 @@ function staleSaid(a) {
 
 // connectLine: the dot and the words under an agent's name
 function connectLine(a, kind) {
-  const line = el("div", "ag-st"), runs = a.runs && { agents: new Intl.ListFormat(intlLang()).format(a.runs) };
+  const line = el("div", "ag-st"), runs = a.runs && { agents: listNames(a.runs) };
   const dot = el("span", "ag-dot");
   const words = el("span", "ag-st-t");
   line.append(dot, words);
@@ -1529,6 +1561,8 @@ function connectLine(a, kind) {
   }
   if (kind === "empty" && !switchable(a) && !a.signIns) { say(t("Add a key or a subscription first; then there are models to connect")); return line; }
   if (a.appSnag) { say(t("The {agent} app hit an error · quit it and open it again", { agent: a.name }), "wait"); return line; }
+  // the installed version can't be on magpie, connected or not (agent.Limit: Cursor Private Inference from 3.35.4)
+  if (a.limit) { line.classList.add("why"); say(tNotice(a.limit), a.wired && "wait"); return line; }
   if (!a.wired && a.native && a.native.provider !== "disconnected") {
     say(t(a.native.detail), "bad");
     if (a.native.provider === "invalid") line.append(driftFix(a, "Reconnect"));
@@ -1572,21 +1606,24 @@ function connectLine(a, kind) {
     return line;
   }
   if (a.drift) {
-    say(t(DRIFT_WHY[a.drift.kind] || DRIFT_WHY.unwired, { agent: a.name, model: a.drift.want }), "bad");
+    say(driftWhy(a), "bad");
     words.title = tNotice(a.drift.detail) || "";
-    line.append(driftFix(a, "Reconnect"));
+    // another model is picked right beside it: that is never cut short
+    if (a.drift.unserved) line.classList.add("why");
+    else line.append(driftFix(a, "Reconnect"));
     return line;
   }
   line.classList.add("on");
   // an app that takes magpie's file once it is chosen and approved there, its key typed in (agent.ChosenIn: Infinitary)
   const c = a.chosenIn;
   if (c) {
-    say(t("Choose this file in {agent}'s {where} and approve it there", { agent: a.name, where: c.where }), "why");
-    // in the words, so they wrap with them in a narrow window (ag-stale-copy's inline buttons)
-    words.className += " ag-stale-copy";
-    for (const [k, v, w] of [["Copy file path", c.path, "Path"], ["Copy key", c.key, "Key"]]) {
-      words.appendChild(el("button", "ag-quiet", t(k))).onclick = (e) => { e.stopPropagation(); copy(v, t(w)); };
-    }
+    // say: the key is still the old one, or can't be read (#11235)
+    line.classList.add("why");
+    say(c.say ? tNotice(c.say) : t("Choose this file in {agent}'s {where} and approve it there", { agent: a.name, where: c.where }), c.mark);
+    // in the words, so they wrap with them in a narrow window, both at once (ag-stale-copy)
+    const b = words.appendChild(el("span", "ag-stale-copy"));
+    for (const [k, v, w] of [["Copy file path", c.path, "Path"], ["Copy key", c.key, "Key"]])
+      if (v) b.appendChild(el("button", "ag-quiet", t(k))).onclick = (e) => { e.stopPropagation(); copy(v, t(w)); };
     return line;
   }
   // its ChatGPT account used up: until when, and what is off till then
@@ -1688,19 +1725,14 @@ function expandLink(a) {
     const want = open ? null : a.id;
     const wired = !!(want && a.wired && !a.cliMissing);
     const own = wired && agentPrefsOf(a);
-    // its sheet's rows (agentcompact.js: Context window, a plugin agent's
-    // settings, Advanced) drawn with it, so it measures once
-    const compact = own && !window.agentCompactFill;
-    // and Kimi Code's Subagents line (kimisub.js) and Hermes's other
-    // profiles and side tasks (hermesrows.js) are there to measure
-    const kim = wired && subLine(a) && !window.kimiSubLine, spd = wired && speedOf(a) && !window.speedField, hrm = wired && a.fields.some(hermesBot) && !window.hermesRows;
-    const abt = !!(want && hasAgentAbout(a) && !window.agentAboutRows), msk = !!(want && a.wired && !window.agentMaskRow);
+    // every row it may hold is there to measure (agentrows.js, #6373)
+    const rows = want && !window.agentRows;
     // sheet measures once: its settings are read first (#5360, chiperman)
-    if ((own && (!prefs || compact)) || kim || spd || hrm || abt || msk) {
+    if ((own && !prefs) || rows) {
       const label = [...b.childNodes];
       b.disabled = true;
       saving(b, t("Loading…"));
-      try { await Promise.all([own && !prefs && loadSettings(), compact && import("./agentcompact.js"), kim && import("./kimisub.js"), spd && import("./agentspeed.js"), hrm && import("./hermesrows.js"), abt && import("./agentabout.js"), msk && import("./agentmask.js")]); }
+      try { await agentRowsIn(own && !prefs); }
       catch (e) { if (request === agentExpandRequest && b.isConnected) statusErr(e); return; }
       finally { b.disabled = false; doneSaving(b); b.replaceChildren(...label); }
       if (request !== agentExpandRequest || !b.isConnected || view !== "agents") return;
@@ -2415,12 +2447,9 @@ function connectPanel(a, { fields, fieldBtn }) {
       if (e) l.append(effortBtn(e, !sub.value));
       rows.push(l);
     }
-    // the model its auto mode classifier runs on; unset, Claude Code's own
-    const auto = a.fields.find((f) => f.label === AUTO_MODE && (f.options.length || f.value));
-    if (auto) rows.push(line(el("span", "ag-tier", t("Auto mode")), fieldBtn(auto, "ag-pick"), el("span", "ag-hint", t("the model that checks each action in auto mode"))));
-    // the model its advisor (/advisor) asks; unset, off
-    const adv = a.fields.find((f) => f.label === ADVISOR && (f.options.length || f.value));
-    if (adv) rows.push(line(el("span", "ag-tier", t("Advisor")), fieldBtn(adv, "ag-pick"), el("span", "ag-hint", "/advisor")));
+    // its auto mode's model and its advisor's (actioncheck.js, which
+    // Details imports before it first opens)
+    rows.push(...autoModeLines(a, line, fieldBtn));
     if (rows.length) kv(t("Tiers"), ...rows);
     const main = a.fields.find((f) => f.key === "model");
     const hasSub = main?.options.some((o) => (o.ref || "").startsWith("claude/"));
@@ -2617,7 +2646,7 @@ async function reapplyAgent(a, btn) {
     // set again, it may still not go through magpie: say why, never that
     // it does (jimlee0824v2 on X)
     const left = state.agents?.find((x) => x.id === a.id)?.drift;
-    if (left) return status(tNotice(left.detail) || t(DRIFT_WHY[left.kind] || DRIFT_WHY.unwired, { agent: a.name, model: left.want }), "err");
+    if (left) return status(tNotice(left.detail) || driftWhy(a, left), "err");
     const msg = t("{agent} goes through magpie again", { agent: a.name });
     saidOk(msg, undefined, a);
   } catch (e) {
@@ -2662,7 +2691,7 @@ function cliTag(a) {
     return box;
   }
   const c = cliInfo[a.id];
-  if (!c?.version && !c?.app && !c?.inDesktop) return box;
+  if (!c?.version && !c?.app && !c?.inDesktop && !c?.ompOld) return box;
   if (c.version) {
     // beside its desktop app's version, the CLI's says it is the CLI's
     const v = el("span", "ag-ver", c.app ? t("CLI {v}", { v: c.version }) : c.version);
@@ -2696,6 +2725,13 @@ function cliTag(a) {
     b.onclick = (e) => { e.stopPropagation(); updateCLI(a, b); };
     box.append(b);
     if (cliBusy.has(a.id)) self.cliRunTag?.(a.id, b, box); // drawn again mid-run (agentcli.js)
+  }
+  // an older omp here keeps max or native compaction out (ompOldNote)
+  if (c.ompOld) {
+    const o = el("span", "ag-missing ag-ompold");
+    o.hidden = true;
+    box.append(o);
+    modDraw("ompOldNote", () => import("./agentcli.js"), () => ompOldNote(o, c));
   }
   // the desktop app (the Codex app, #1334): its version, which updates
   // itself; one connection serves the app and the CLI
@@ -4564,8 +4600,8 @@ async function load(again) {
   recoveredOnce();
   netfsOnce();
   // what the user does with magpie: picks changed in another window, the
-  // question, the sidebar's More (usefor.js)
-  if (!gatewayMode) import("./usefor.js").then(() => self.useForLoad?.(again), () => {});
+  // question, the pages left out (usefor.js)
+  if (!gatewayMode || useForOff.size) import("./usefor.js").then(() => self.useForLoad?.(again), () => {});
 }
 
 // recoveredOnce tells, once each, of a file of magpie's own a crash left
@@ -5031,6 +5067,8 @@ function openPicker(agent, field, anchor, ev, only) {
   pop.querySelector(".search").hidden = effortPicker;
   pop.querySelector(".picker-body").hidden = effortPicker;
   placePop(anchor, ...pickSize(pick));
+  // the switch that has it check in Manual mode too, where the agent has one
+  if (field.label === AUTO_MODE) modDraw("actionCheckFoot", () => import("./actioncheck.js"), () => actionCheckFoot(agent));
   if (effortPicker) {
     renderEffortPicker();
     $("#effortRange").focus();
@@ -6101,6 +6139,7 @@ function closePicker() {
   $("#pop .search").hidden = false;
   $("#pop .picker-body").hidden = false;
   $("#effortControl").hidden = true;
+  $("#pop > .check-foot")?.remove();
   pick = null;
 }
 
@@ -6501,7 +6540,7 @@ function renderProviders(quiet) {
     // so; one that only switches its agent's sign-in serves none of its
     // models (Zaneyunlive on X: "2 models", none in a group's picker)
     const models = p.keptTo ? t("only switching {agent}'s sign-in", { agent: p.keptTo }) : n ? t(n === 1 ? "{n} model" : "{n} models", { n })
-      : p.draws ? t(p.draws === 1 ? "{n} image model" : "{n} image models", { n: p.draws }) : t(p.noModels ? "usage only" : "no models exposed");
+      : p.draws ? t(p.draws === 1 ? "{n} image model" : "{n} image models", { n: p.draws }) : p.picksAway?.[0] ? awayText(p.picksAway) : t(p.noModels ? "usage only" : "no models exposed");
     // every account in use refused by its vendor: signed out, as the
     // accounts list says of each, not a green "signed in"
     const inUse = (p.account?.logins || []).filter((l) => l.on || l.active);
@@ -6586,7 +6625,7 @@ function renderProviders(quiet) {
     arrived(view);
   } else view.scrollTop = top; // first: a closing dialog folds into its row where it is
   // the list's head and the sheet's held at the top, frosted once scrolled past it (addfloat.js)
-  if (self.addToolsFloat) addToolsFloat(); else import("./addfloat.js").then(() => addToolsFloat(), () => {});
+  addFloat(() => addToolsFloat());
   // an ask open over the page (a plugin link's sheet, a sign-out) is the
   // reader's to answer: a redraw closes only what Providers drew. Every
   // ask opens in #modal, which empties once shut, so connected is open
@@ -6655,7 +6694,7 @@ $("#pvSelect").onclick = async () => await leaveDraft() && import("./pvpick.js")
 let pvQuery = "";
 function providerText(p, row) {
   const a = p.account;
-  return [row.textContent, p.id, p.name, p.preset, p.host, p.chat, p.responses, p.anthropic, p.gemini,
+  return [row.textContent, p.id, p.name, p.vendorName, p.preset, p.host, p.chat, p.responses, p.anthropic, p.gemini,
     a?.user, a?.agentName, a?.plan, ...(a?.logins || []).flatMap((l) => [l.user, l.plan]),
     ...Object.values(p.accountNames || {}), ...Object.values(p.accountUsers || {}), ...(p.keyList || []).map((k) => k.name),
   ].filter(Boolean).join(" ").toLowerCase();
@@ -7338,7 +7377,8 @@ function renderAdd() {
   q.oninput = () => { presetQuery = q.value; drawTiles(); };
   setupPaste(q);
   // its hint never cut off (addfloat.js wholeHint)
-  import("./addfloat.js").then(() => wholeHint(q, t("Find a provider")), () => {});
+  // at once when it can: signInSeen measures the sheet right after a redraw
+  addFloat(() => wholeHint(q, t("Find a provider")));
   const c = el("button", "text custom" + (editing?.custom ? " on" : ""));
   c.append(svg(PLUS, 11, 1.8), t("Custom provider"));
   c.dataset.pick = "custom";
@@ -7512,10 +7552,19 @@ async function openPlugins(q) {
   window.pluginQuery?.(q || "");
 }
 
+// addFloat: a call into the add sheet's own script (addfloat.js), at once
+// when that is in; no: what to do when it can't be had
+function addFloat(go, no = () => {}) {
+  window.signInSeen ? go() : import("./addfloat.js").then(go, no);
+}
+// signInFrom: a sign-in started by a press, e, that takes the reader to it
+// (signInSeen); go: scrollOnPurpose of that press
+function signInFrom(e, go, id, o) {
+  addFloat(() => signInSeen(e, go, id, o), () => startSignIn(id, false, undefined, o));
+}
+
 // pluginSignIn: a plugin's provider signed in to as every subscription is,
-// in the Providers add sheet. Its sign-in is drawn at the sheet's foot,
-// under every tile: the click that asked for it, on the Plugins page, takes
-// the reader there, with room around it for what the sign-in asks next.
+// in the Providers add sheet, from the Plugins page.
 async function pluginSignIn(id, e) {
   const go = scrollOnPurpose(e, 3000);
   if (!await show("providers")) return;
@@ -7523,10 +7572,7 @@ async function pluginSignIn(id, e) {
   pvListScroll = 0;
   adding = true; editing = null; draft = null; presetQuery = "";
   renderProviders();
-  startSignIn(id);
-  if (!go) return;
-  $("#addSheet .signing")?.scrollIntoView({ block: "center" });
-  arrived($("#view-providers"));
+  signInFrom(e, go, id);
 }
 
 // openProvider: a provider opened in the Providers tab
@@ -7602,7 +7648,7 @@ function subTile(x) {
     markAdded(b, x.single ? 1 : n);
     b.title += "\n" + (x.single ? t("Signed in") : t(n === 1 ? "1 account" : "{n} accounts", { n })) + " · " + t(x.single ? "signed in · click to switch account" : "click to add another account");
   }
-  b.onclick = () => startSignIn(x.agent, false, undefined, { where: 1 });
+  b.onclick = (e) => signInFrom(e, scrollOnPurpose(e, 3000), x.agent, { where: 1 });
   return b;
 }
 
@@ -7721,6 +7767,9 @@ function field(label, control, hint, lead) {
   fieldInputs(l, control);
   return [l, wrap];
 }
+// shownWhile gives what shows a field while on() holds and hides it when it
+// doesn't.
+const shownWhile = (row, on) => () => { for (const e of row) e.style.display = on() ? "" : "none"; };
 // a field's inputs named by its label, and described by its hint: a screen
 // reader reads the hint, not the lead it repeats
 function fieldInputs(l, control) {
@@ -7939,7 +7988,7 @@ function priceTypedError(ed, again) {
   const row = [...ed.querySelectorAll(".mname")].find((r) => r.querySelector("code")?.textContent === id);
   // its row is in Model settings' sheet, opened on it
   if (!row && !again) editorModels?.open?.(document.activeElement, id).then(() => priceTypedError(ed, 1), statusErr);
-  [...(row?.querySelectorAll(".mprice input") || [])].find((i) => i.value.trim() === "" && !i.placeholder)?.focus(NO_SCROLL);
+  focusStill([...(row?.querySelectorAll(".mprice input") || [])].find((i) => i.value.trim() === "" && !i.placeholder));
   editorError(t("{id} has no list price: give its input and output prices", { id }), "warn");
   return true;
 }
@@ -8036,11 +8085,12 @@ function proxyPicker() {
 
 // gatewayKeysRow: the gateway keys that may use a saved provider, ticked
 // here as in each key's models (justforlxz on X), by providerkeys.js
-// the account or key each agent uses (nb5p on Discord), in agentaccounts.js
+// the agents that may use a provider (CyberCaius on Discord) and the
+// account or key each uses (nb5p on Discord), in agentaccounts.js
 // Keep accounts apart from Claude Code (#9811) and Download Claude Code
 // automatically (Alex on Discord), in claudeapart.js
 const apartRow = (p, at = new Comment()) => p?.account?.agent === "claude" ? (import("./claudeapart.js").then(() => claudeRows(p, at), () => {}), [at]) : [];
-const agentAccountsRow = (p, at = new Comment()) => p?.id && p.agentChoices?.length > 1 ? (import("./agentaccounts.js").then(() => at.isConnected && at.replaceWith(...agentAccountsField(p)), () => {}), [at]) : [];
+const agentAccountsRow = (p, at = new Comment()) => p?.id ? (import("./agentaccounts.js").then(() => at.isConnected && at.replaceWith(...agentAccountsField(p)), () => {}), [at]) : [];
 function gatewayKeysRow(p) {
   const b = el("button", "rt-cond on gw-keys", "…"), row = p?.id ? field(t("Gateway keys"), b) : [];
   if (p?.id) import("./providerkeys.js").then(() => gatewayKeysFill(p, b, row), () => {});
@@ -8223,6 +8273,12 @@ function shown(x) {
   for (let d = x?.closest("details"); d; d = d.parentElement?.closest("details")) d.open = true;
   return x;
 }
+// focusStill puts the focus in the field a Save refused over, the folds it is
+// in open, and the sheet stays where it is
+function focusStill(x) {
+  shown(x)?.focus(NO_SCROLL);
+  modalPin?.still(x);
+}
 // advFold makes every Advanced fold, a page's and an editor's (the owner,
 // 11-27: 从根上避免这种垃圾布局; billion-context's had the toolbar's
 // .lib-more class, an inline-flex row, so its summary sat left of its
@@ -8322,21 +8378,22 @@ const groupAdvanced = (b) => self.advGroups?.(b);
 // advancedSet says whether a setting under the editor's Advanced is set,
 // which opens it: none hides behind a fold
 // limitRestBody: the rests and retries limitrest.js's rows set, for Save
-// (provider.LimitRestOff, LimitRestCap, RetryInPlaceOff)
+// and for the editor's draft (provider.LimitRestOff, RateRestOff,
+// LimitRestCap, RetryInPlaceOff)
 function limitRestBody(body, d) {
-  Object.assign(body, { limitRestOff: !!d.limitRestOff, limitRestCap: d.limitRestCap || 0, retryInPlaceOff: !!d.retryInPlaceOff, retryCount: d.retryCount ?? -1, retryCodes: d.retryCodes || "", passCodes: d.passCodes || "" });
+  return Object.assign(body, { limitRestOff: !!d.limitRestOff, rateRestOff: !!d.rateRestOff, limitRestCap: d.limitRestCap || 0, retryInPlaceOff: !!d.retryInPlaceOff, retryCount: d.retryCount ?? -1, retryCodes: d.retryCodes || "", passCodes: d.passCodes || "" });
 }
 function advancedSet(d, p) {
   return (d.headers || []).some(([k]) => (k || "").trim()) || !!(d.extraBody || "").trim() || !!(d.replyHeaders || d.passHeaders || "").trim() ||
     !!d.proxyMode || Object.values(d.accountProxies || {}).some((x) => x?.mode) || Object.values({ ...d.keyPriceRates, ...(d.endpointPriceRates || p?.endpointPriceRates) }).some((v) => String(v).trim()) ||
-    [d.concurrency, d.maxAccounts, d.queueLimit, d.queueWait, d.firstToken, d.maxRPM, d.maxSessions, d.priceRate, d.topUpRate ?? p?.topUpRate, d.contexts, d.outputs, d.compacts].some((v) => String(v ?? "").trim()) ||
+    [d.concurrency, d.maxAccounts, d.queueLimit, d.queueWait, d.firstToken, d.maxRPM, d.maxSessions, d.priceRate, d.topUpRate ?? p?.topUpRate, d.contexts, d.outputs, d.compacts, p?.displayName].some((v) => String(v ?? "").trim()) ||
     !!d.rateWindows?.length ||
-    !!(d.searches || d.authHeader || d.passUserAgent === false || d.unredacted || d.countFree || d.billing || d.pinUpstream || d.nativeCompaction || d.balanceToken || d.limitRestOff || d.limitRestCap > 0 || d.noQueue || d.retryInPlaceOff || d.retryCount != null || d.retryCodes || d.passCodes || d.noBalanceProbe || d.http1 || d.socket || d.imageFilesOff || d.nativeFetch || d.flex || d.passErrors || p?.streamOff || p?.streamOnly || d.clientCert || d.serverCA || d.serverPin || d.resolve) ||
+    !!(d.searches || d.authHeader || d.passUserAgent === false || d.unredacted || d.countFree || d.billing || d.pinUpstream || d.nativeCompaction || d.balanceToken || d.limitRestOff || d.rateRestOff || d.limitRestCap || d.noQueue || d.retryInPlaceOff || d.retryCount != null || d.retryCodes || d.passCodes || d.noBalanceProbe || d.http1 || d.socket || d.imageFilesOff || d.nativeFetch || d.flex || d.passErrors || p?.streamOff || p?.streamOnly || p?.replayReasoning || d.clientCert || d.serverCA || d.serverPin || d.resolve) ||
     !!d.fallback?.length || !!(p?.balanceToken?.set || p?.maxImages || p?.imageSide || p?.budgets) ||
     !!(p?.accessKey && (p.accessKey.id || p.accessKey.secretSet));
 }
 function priceRateError(ed) {
-  shown(ed.querySelector("input.price-rate"))?.focus(NO_SCROLL);
+  focusStill(ed.querySelector("input.price-rate"));
   return editorError(t("Price rate: a number from 0 to 1000, at most three decimals"), "warn");
 }
 // concurrencyDraft: the editor's text of a provider's limits and rates;
@@ -8374,7 +8431,7 @@ function concurrencyOfDraft(k = "concurrency") {
   return +v;
 }
 function concurrencyError(ed, c = "concurrency", m = t("Requests at once: a whole number from 0 to 1000")) {
-  shown(ed.querySelector("input." + c))?.focus(NO_SCROLL);
+  focusStill(ed.querySelector("input." + c));
   return editorError(m, "warn");
 }
 const accountsError = (ed) => concurrencyError(ed, "max-accounts", t("Accounts at once: a whole number from 0 to 1000"));
@@ -8748,7 +8805,7 @@ function iconPicker(ed) {
         draw();
         syncHead();
       } catch (e) {
-        if (current()) editorError(e.message);
+        if (current()) editorError(tRefusal(e.message));
       }
     };
     const choose = el("button", "text", t("Choose a picture…"));
@@ -8806,7 +8863,7 @@ function iconPicker(ed) {
       if (!moreIcons) {
         builtin.disabled = true;
         try { moreIcons = (await import("./providericons.js")).MORE_ICONS; }
-        catch (e) { if (current()) editorError(e.message); return; }
+        catch (e) { if (current()) editorError(tRefusal(e.message)); return; }
         finally { builtin.disabled = false; }
         if (!current()) return;
       }
@@ -8869,9 +8926,11 @@ function iconPicker(ed) {
 
 // ---------- modal ----------
 // The provider editor opens as a dialog over the page; Escape, the backdrop
-// or Cancel close it. As on iOS it grows out of what was pressed, on a
-// spring, and closing folds it back into that (still there, re-rendered or
-// not); with nothing pressed it rises from a little below.
+// or Cancel close it. As on iOS it grows out of what was pressed, and
+// closing folds it back into that (still there, re-rendered or not); with
+// nothing pressed it rises from a little below. It lands at speed: a curve
+// that creeps in, or a spring that draws back, holds thin lines between two
+// pixels, where they lose half their light and blink (chen, B004).
 const SPRING = CSS.supports?.("animation-timing-function", "linear(0, 1)")
   ? "linear(0, 0.0203, 0.0723, 0.1448, 0.2292, 0.3188, 0.4086, 0.4951, 0.576, 0.6498, 0.7157, 0.7735, 0.8232, 0.8654, 0.9005, 0.9293, 0.9525, 0.9708, 0.9849, 0.9956, 1.0033, 1.0087, 1.0122, 1.0142, 1.015, 1.0151, 1.0146, 1.0136, 1.0124, 1.0111, 1.0097, 1.0084, 1.0071, 1.0059, 1.0049, 1.0039, 1.0031, 1.0024, 1.0018, 1.0013, 1)"
   : "cubic-bezier(.2, .9, .25, 1.02)";
@@ -8892,9 +8951,9 @@ const BIRD = `<svg viewBox="0 0 44 44"><use href="#bird" clip-path="url(#bird-bo
 const SKEL = ".skeleton, .pm-card.ghost .sk, .pm-rec.ghost .sk";
 // the skeletons a reader sees now: on screen, big enough to stand on, and
 // not under a dialog or out of their scroller
-function skelSeen() {
+function skelSeen(of = document.querySelectorAll(SKEL)) {
   const out = [];
-  for (const s of document.querySelectorAll(SKEL)) {
+  for (const s of of) {
     const r = s.getBoundingClientRect();
     if (r.width < 16 || r.height < 4 || r.top < 24 || r.bottom > innerHeight || r.left < 0 || r.right > innerWidth) continue;
     const hit = document.elementFromPoint(r.left + r.width / 2, r.top + Math.min(r.height / 2, 3));
@@ -8903,14 +8962,16 @@ function skelSeen() {
   }
   return out;
 }
-// It looks every 250ms only while a skeleton is in the page: an observer
-// starts the look when one is added, the look stops itself once none is
-// left, and with the bird turned off neither runs (a 1-core server:
+// It looks every 250ms only while a skeleton is in sight: one observer
+// hears of each skeleton added, another says which of them are on screen,
+// and the look stops itself once none is. One left in a page the reader
+// went away from while it loaded is in sight of nobody: it kept the whole
+// document searched 4 times a second until that page was opened again.
+// With the bird turned off none of them runs (a 1-core server:
 // Yayoi_no_yume on X). With motion reduced the bird never comes, so the
-// look stops and only the observer waits: it went on 4 times a second for
-// a skeleton left in the page while "Reduce motion" was on (氘氚 on
-// Discord).
+// look doesn't either (氘氚 on Discord).
 let skelSince = 0, skelFlying = false, skelTick = 0;
+const skelIn = new Set();
 // Once come, the bird lands three times (~1.6s) before a read goes in (the
 // owner, 10-30). At most 3s: a hidden window draws no frames.
 let skelGate = null, skelWaiting = 0;
@@ -8919,24 +8980,34 @@ async function skelHold() {
   skelWaiting++;
   try { await skelGate; } finally { skelWaiting--; }
 }
+const skelLook = new IntersectionObserver((es) => {
+  for (const { target: s, isIntersecting: on } of es) {
+    on ? skelIn.add(s) : skelIn.delete(s);
+    s.isConnected || skelLook.unobserve(s);
+  }
+  if (!skelIn.size || skelTick || calm()) return;
+  skelTick = setInterval(() => {
+    for (const s of skelIn) s.isConnected && s.matches(SKEL) || skelIn.delete(s);
+    if (calm() || !skelFlying && !skelIn.size) return (clearInterval(skelTick), skelTick = skelSince = 0);
+    if (skelFlying || document.hidden) return (skelSince = 0);
+    if (!skelSince) return (skelSince = Date.now());
+    if (Date.now() - skelSince >= 450 && skelSeen(skelIn).length) skelBird();
+  }, 250);
+});
+const skelFind = (n) => { for (const s of n.querySelectorAll(SKEL)) skelLook.observe(s); };
 const skelAdded = new MutationObserver((recs) => {
-  for (const r of recs) for (const n of r.addedNodes) if (n.nodeType === 1 && (n.matches(SKEL) || n.querySelector(SKEL))) return skelWatch();
+  for (const r of recs) for (const n of r.addedNodes) if (n.nodeType === 1) n.matches(SKEL) && skelLook.observe(n), skelFind(n);
 });
 function skelWatch() {
   if (birdOff()) {
     clearInterval(skelTick);
     skelTick = skelSince = 0;
+    skelIn.clear();
+    skelLook.disconnect();
     return skelAdded.disconnect();
   }
-  if (skelTick) return;
-  if (calm() || !document.querySelector(SKEL)) return skelAdded.observe(document.body, { childList: true, subtree: true });
-  skelAdded.disconnect();
-  skelTick = setInterval(() => {
-    if (calm() || !skelFlying && !document.querySelector(SKEL)) return (skelSince = 0, clearInterval(skelTick), skelTick = 0, skelWatch());
-    if (skelFlying || document.hidden) return (skelSince = 0);
-    if (!skelSince) return (skelSince = Date.now());
-    if (Date.now() - skelSince >= 450 && skelSeen().length) skelBird();
-  }, 250);
+  skelAdded.observe(document.body, { childList: true, subtree: true });
+  skelFind(document);
 }
 skelWatch();
 // A form row whose control starts with a text field is set at its top,
@@ -9090,7 +9161,7 @@ $("#modal").addEventListener("keydown", (e) => {
 });
 // A dialog stays centred while it fills in, until the reader's first press
 // or key (the owner 10-24); then it holds what was last pressed in place.
-const modalHold = { off: 0, at: null, y: 0, cap: null, capSet: "", touched: false, copy: null, box: "" };
+const modalHold = { off: 0, at: null, y: 0, scroll: 0, full: 0, h: 0, cap: null, capSet: "", touched: false, copy: null, box: "" };
 // openModal giving a redraw's focus back: not a new place to hold
 let modalRefocus = false;
 // how far down the dialog an element sits, its animation left out: one
@@ -9120,9 +9191,11 @@ function modalDepth(a, d) {
 function modalMark(a) {
   const d = $("#modal").firstElementChild, y = modalDepth(a, d);
   if (y == null) return;
-  // a new place to hold lets go of the last one's cap, at the next change
-  if (a !== modalHold.at) modalHold.cap = null;
-  modalHold.at = a; modalHold.y = y;
+  // a new place among the fields lets go of the last one's cap, at the next
+  // change; the bar's buttons would go down with the foot
+  const b = a.closest(".ebody");
+  if (a !== modalHold.at && b) modalHold.cap = null;
+  modalHold.at = a; modalHold.y = y; modalHold.scroll = b?.scrollTop;
   // its place, its parts' scroll left out
   modalHold.screen = modalHold.off + y + modalScrolled(a);
   // its way down from its id'd part and from the dialog, for a redraw
@@ -9131,13 +9204,14 @@ function modalMark(a) {
   modalHold.ways = [...(own && own !== d && d.contains(own) ? [[own.id, way(own)]] : []), ["", way(d)]];
 }
 // the copy a redraw put for the pressed element: where it was, alike and
-// saying the same (standIn)
-function modalStandIn(d) {
+// saying the same (standIn), or with any words: one that says what it does
+// now (Show, then Hide)
+function modalStandIn(d, any) {
   const a = modalHold.at, said = a?.textContent.trim();
   for (const [id, p] of modalHold.ways || []) {
     const top = id ? d.querySelector("#" + CSS.escape(id)) : d;
     const s = top && p.reduce((n, i) => n?.children[i], top);
-    if (s && a && s.tagName === a.tagName && s.classList[0] === a.classList[0] && s.textContent.trim() === said) return s;
+    if (s && a && s.tagName === a.tagName && s.classList[0] === a.classList[0] && (any || s.textContent.trim() === said)) return s;
   }
   // or moved among its own (a time's field gone before Off)
   const [id] = modalHold.ways?.[0] || [], top = id && d.querySelector("#" + CSS.escape(id));
@@ -9160,15 +9234,16 @@ function holdModal(later) {
   let y = modalDepth(modalHold.at, d), stood = false;
   // a redraw's copy openModal found (the pressed one of several alike, a
   // refresh button it put back), held as one standIn finds
-  const copy = modalHold.copy;
+  const copy = modalHold.copy, depth = modalDepth(copy, d);
   modalHold.copy = null;
-  if (copy?.isConnected && d.contains(copy)) { const c = modalDepth(copy, d); if (c != null) { modalHold.at = copy; y = c; stood = true; } }
+  if (depth != null) { modalHold.at = copy; y = depth; stood = true; }
   if (y == null && !modalHold.at?.isConnected) {
     const s = modalStandIn(d);
     if (s) { modalHold.at = s; y = modalDepth(s, d); stood = y != null; }
   }
+  const b = y != null && modalHold.at.closest(".ebody");
   if (y == null && d.contains(document.activeElement)) { modalHold.at = document.activeElement; y = modalDepth(modalHold.at, d); }
-  const c = getComputedStyle(m), h = d.getBoundingClientRect().height;
+  const c = getComputedStyle(m), h = d.offsetHeight;
   const space = m.clientHeight - parseFloat(c.paddingTop) - parseFloat(c.paddingBottom);
   if (!modalHold.touched) {
     // untouched: centred, as it opened, over what it holds now; measured
@@ -9177,7 +9252,7 @@ function holdModal(later) {
     // growing from short would take a frame a step to reach the middle, and
     // one let go by a resize would be centred at its held height
     d.style.maxHeight = "100%";
-    modalHold.off = Math.max(0, (space - Math.min(d.offsetHeight, space)) / 2);
+    modalHold.off = Math.max(0, (space - (modalHold.h = d.offsetHeight)) / 2);
     modalHold.cap = null;
     d.style.top = modalHold.off + "px";
     modalHold.capSet = "";
@@ -9185,28 +9260,46 @@ function holdModal(later) {
     modalHold.screen = modalHold.off + modalHold.y + modalScrolled(modalHold.at);
     return;
   }
+  // fields scrolled to their end and now fewer (Custom's login gone as
+  // Direct is picked) come down under what was pressed, and a dialog as tall
+  // as the window has no room to go up by it: it gives that up at its foot,
+  // as one that needn't scroll does, to no less than half its room. Not
+  // for a redraw, short only until its rows come in
+  const a = modalHold.at, y0 = modalHold.y, s0 = modalHold.scroll;
+  const fell = () => {
+    if (!b || stood || b.scrollTop + b.clientHeight < b.scrollHeight - 1) return 0;
+    const n = Math.min(s0 - b.scrollTop, (modalDepth(a, d) ?? y0) - y0, d.offsetHeight - space / 2);
+    return n < 1 ? 0 : n;
+  };
+  // grown again (a fold opened once more), they have their room back
+  if (b && b.scrollHeight > modalHold.full + 1) modalHold.cap = null;
   // The top recovered from a press's scale can be a fraction of a pixel
   // off. As for the scroll correction below, don't add that to each press.
-  const shift = y == null ? 0 : modalHold.y - y;
+  const shift = y == null ? 0 : y0 - y + fell();
   const want = modalHold.off + (Math.abs(shift) < 0.5 ? 0 : shift);
   // grown to the window's foot it stays, capped there, its fields scrolling;
   // it moves up only for a window grown too short to show half of it
   modalHold.off = Math.max(0, Math.min(want, Math.max(space - h, modalHold.off), space / 2));
-  if (y != null && want < -0.5) {
-    // no room above: the fields over a button below them give way
-    const body = d.querySelector(".ebody");
-    if (body && !body.contains(modalHold.at)) modalHold.cap = Math.max(0, h + want);
-  }
+  // no room above: the fields over a button below them give way. That keeps
+  // a dialog from growing; it never makes one shorter than it was, or than
+  // half the window
+  if (want < -0.5 && d.querySelector(".ebody")?.contains(modalHold.at) === false) modalHold.cap = Math.max(modalHold.h, space / 2, h + want);
   d.style.top = modalHold.off + "px";
   const cap = () => {
     if (m.classList.contains("held") && modalCap() !== modalHold.capSet) d.style.maxHeight = modalHold.capSet = modalCap();
+    const n = fell();
+    if (n) {
+      // (Chromium would scroll them back to where they were as they grow)
+      b.style.overflowAnchor = "none";
+      modalHold.cap = d.offsetHeight - n;
+      d.style.maxHeight = modalHold.capSet = modalCap();
+      b.scrollTop += n;
+    }
     // at the window's edge, a redrawn copy of the pressed element is held
     // by scrolling its part; the element itself pushed down (a fold's
     // button) stays. In content terms, so a scroll put back is no move
-    const at = modalHold.at;
-    if (y == null || !at?.isConnected) return;
-    const now = modalDepth(at, d);
-    if (now == null) return;
+    const at = modalHold.at, now = modalDepth(at, d);
+    if (y == null || now == null) return;
     const at0 = modalHold.off + now + modalScrolled(at);
     if (!stood || modalHold.screen == null) { modalHold.screen = at0; return; }
     // a key switched off or on can move its row (the key in use goes
@@ -9224,66 +9317,18 @@ function holdModal(later) {
       return;
     }
   };
-  if (later) requestAnimationFrame(() => { cap(); keepPin(); });
-  else { cap(); keepPin(); }
+  if (later) requestAnimationFrame(() => { cap(); modalPin?.keep(); });
+  else { cap(); modalPin?.keep(); }
   // measured once the cap is set, which can move it
   if (y != null) modalHold.y = modalDepth(modalHold.at, d) ?? y;
+  modalHold.scroll = b?.scrollTop;
+  modalHold.full = b?.scrollHeight;
+  modalHold.h = d.offsetHeight;
 }
-// modalPin: the field being typed in stays where the reader left it on the
-// screen. Only the reader's wheel, touch, press or scroll key moves it; a
-// redraw drawn short before its rows come in, or a scroll no one asked for,
-// is put back (CattenLinger on X, KDE: the provider editor jumped up as he
-// typed in its proxy field, an engine with no scroll anchoring to put it
-// back). A field not seen whole where it is held is let be revealed.
-const modalPin = { el: null, y: 0, until: 0, down: false };
-const typedField = (a) => !!a?.matches?.("textarea, input:not([type=checkbox], [type=radio], [type=button], [type=submit], [type=range], [type=color], [type=file])");
-function pinScroller(a) {
-  for (let x = a?.parentElement; x && x.id !== "modal"; x = x.parentElement) if (/auto|scroll/.test(getComputedStyle(x).overflowY)) return x;
-  return null;
-}
-const pinDepth = (a, s) => a.getBoundingClientRect().top - s.getBoundingClientRect().top - s.clientTop;
-function pinField(a) {
-  const s = typedField(a) && $("#modal").contains(a) && pinScroller(a);
-  modalPin.el = s ? a : null;
-  if (s) modalPin.y = pinDepth(a, s);
-}
-const readerMoves = () => modalPin.down || performance.now() < modalPin.until;
-function keepPin() {
-  const a = modalPin.el;
-  if (!a) return;
-  if (a !== document.activeElement || !a.isConnected) { modalPin.el = null; return; }
-  const s = pinScroller(a);
-  if (!s) return;
-  if (readerMoves()) { modalPin.y = pinDepth(a, s); return; }
-  const by = pinDepth(a, s) - modalPin.y;
-  if (Math.abs(by) < 0.5) return;
-  if (modalPin.y < 0 || modalPin.y + a.offsetHeight > s.clientHeight) { modalPin.y = pinDepth(a, s); return; }
-  s.scrollTop += by;
-}
-{
-  const m = $("#modal");
-  const free = (ms) => { modalPin.until = Math.max(modalPin.until, performance.now() + ms); };
-  m.addEventListener("wheel", () => free(600), { capture: true, passive: true });
-  m.addEventListener("touchstart", () => { modalPin.down = true; }, { capture: true, passive: true });
-  // a press in a field places its caret; one elsewhere (a scrollbar, a
-  // button) is the reader's, and what it does too
-  m.addEventListener("pointerdown", (e) => {
-    if (typedField(e.target)) return;
-    modalPin.down = true;
-    modalPin.el = null;
-  }, true);
-  const up = () => { if (modalPin.down) { modalPin.down = false; free(400); } };
-  for (const ev of ["pointerup", "pointercancel", "touchend", "touchcancel"]) addEventListener(ev, up, true);
-  m.addEventListener("keydown", (e) => {
-    // typing in the field holds it; a key that moves the focus or scrolls
-    // is the reader's (Tab, Page Up, Enter on a button)
-    if (!typedField(e.target) || /^(Tab|Enter|Escape|PageUp|PageDown|ArrowUp|ArrowDown)$/.test(e.key)) return free(600);
-    if (modalPin.el !== e.target) pinField(e.target);
-  }, true);
-  // a field the reader moved to, its reveal included, once it is shown
-  m.addEventListener("focusin", (e) => { if (!modalRefocus) requestAnimationFrame(() => document.activeElement === e.target && pinField(e.target)); }, true);
-  m.addEventListener("scroll", keepPin, true);
-}
+// modalPin (modalpin.js): the field being typed in stays where the reader left
+// it on the screen. Brought in with the first dialog, its focus.
+let modalPin = null;
+$("#modal").addEventListener("focusin", () => import("./modalpin.js").catch(() => {}), { capture: true, once: true });
 {
   const m = $("#modal"), d = m.firstElementChild, later = () => holdModal(true);
   new ResizeObserver(later).observe(d);
@@ -9332,16 +9377,19 @@ function openModal(content, quiet) {
   for (const c of ["wide", "roomy", "wn-outlined"]) d.classList.toggle(c, content.classList.contains(c));
   // Keep focus through a redraw of an open editor.
   const active = d.contains(document.activeElement) ? document.activeElement : null;
-  const focusID = active?.id;
   // found again by what it is and says, its aria-label or its label's
   // words: the same one of several alike (each account's Refresh this
   // card); by its place among the controls only when none is, since a
   // block gone above it moves that place (the tick under switch-only gave
-  // the focus and the hold to Import accounts below it, #6645)
-  const ctl = "input, textarea, select, button";
-  const said = (n) => n.tagName + n.type + (n.getAttribute("aria-label") ?? (n.closest("label") || n).textContent);
-  const me = active && said(active), alike = (n) => [...n.querySelectorAll(ctl + ", [aria-label]")].filter((c) => said(c) == me);
-  const focusIndex = active ? [...d.querySelectorAll(ctl)].indexOf(active) : -1, focusNth = alike(d).indexOf(active);
+  // the focus and the hold to Import accounts below it, #6645). Alike is in
+  // the same kind of row too: the bar's Remove, the provider's, taken for
+  // that of an account just removed, was held at that one's height and cut
+  // the dialog to a strip (huige545 on X). By its number a button is only
+  // another button (WebKit scrolls to a field), never the bar's Remove
+  const tag = active?.tagName, ctl = (tag == "BUTTON" ? "" : "input, textarea, select, ") + "button:not(.bar .danger)";
+  const said = (n) => n.type + n.parentNode.classList[0] + (n.getAttribute("aria-label") ?? (n.closest("label") || n).textContent);
+  const me = active && said(active), alike = (n) => [...n.querySelectorAll(tag)].filter((c) => said(c) == me);
+  const focusIndex = [...d.querySelectorAll(ctl)].indexOf(active), focusNth = alike(d).indexOf(active);
   const held = !fresh && d.contains(modalHold.at) ? modalHold.at : null;
   if (fresh) modalReturnFocus = document.activeElement;
   d.replaceChildren(content);
@@ -9352,22 +9400,24 @@ function openModal(content, quiet) {
   if (title) { title.id = "modalTitle"; d.setAttribute("aria-labelledby", title.id); d.removeAttribute("aria-label"); }
   else { d.removeAttribute("aria-labelledby"); d.setAttribute("aria-label", t("Settings")); }
   m.hidden = false;
-  if (fresh) modalBackground(true);
-  if (fresh) markModalSaved();
+  if (fresh) modalBackground(true), markModalSaved();
   const keyID = active?.matches(".key-switch") && active.closest("[data-account-id]")?.dataset.accountId;
-  const focus = keyID && content.querySelector(`[data-account-id="${CSS.escape(keyID)}"] .key-switch`)
-    || focusID && content.querySelector("#" + CSS.escape(focusID))
+  let focus = keyID && content.querySelector(`[data-account-id="${CSS.escape(keyID)}"] .key-switch`)
+    || active?.id && content.querySelector("#" + CSS.escape(active.id))
     || alike(content)[focusNth]
-    || content.querySelectorAll(ctl)[focusIndex];
+    || active && held === active && modalStandIn(d, true);
   // the focus given back is not a press: what was pressed stays held, by
-  // the element a redraw put back or by the focused copy of it
+  // the element a redraw put back or by the focused copy of it. One found
+  // by its number alone is another control: held where a removed account's
+  // Remove was, it scrolled the list
   const copy = held && (content.contains(held) ? held : held === active && focus) || null;
+  focus ||= content.querySelectorAll(ctl)[focusIndex];
   modalRefocus = !!copy;
   try { (focus || content.querySelector("input:not([disabled]), textarea, select, button:not([disabled])") || d).focus(NO_SCROLL); }
   finally { modalRefocus = false; }
   // the field typed in, drawn again, is held where it was (modalPin)
-  if (modalPin.el && modalPin.el === active) modalPin.el = focus && said(focus) === me && focus === document.activeElement && typedField(focus) ? focus : null;
-  modalHold.copy = copy;
+  if (modalPin?.el && modalPin.el === active) modalPin.el = focus && said(focus) === me && focus === document.activeElement && modalPin.typed(focus) ? focus : null;
+  if (!(modalHold.copy = copy)) modalHold.cap = null;
   const body = content.querySelector(":scope > .ebody");
   if (body) { body.scrollTop = top; if (wasHolds && body.scrollHeight > body.clientHeight + 1) body.classList.add("holds"); } // a re-render keeps the place
   for (const [k, top] of kept) { const n = content.querySelector(`[data-keep="${CSS.escape(k)}"]`); if (n) n.scrollTop = top; }
@@ -9392,7 +9442,7 @@ function openModal(content, quiet) {
   m.animate([{ ...veilOff(), offset: 0 }], { duration: 280, easing: "ease-out" });
   if (calm()) { d.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 160 }); return; }
   const to = d.getBoundingClientRect(), from = originRect(modalOrigin);
-  const grow = d.animate(from ? [morphFrom(from, to), { transform: "none", clipPath: MORPH_REST }] : [{ transform: "translateY(24px) scale(.94)" }, { transform: "none" }], { duration: 440, easing: SPRING });
+  const grow = d.animate(from ? [morphFrom(from, to), { transform: "none", clipPath: MORPH_REST }] : [{ transform: "translateY(24px) scale(.94)" }, { transform: "none" }], { duration: from ? 280 : 180, easing: "cubic-bezier(.2, .8, .4, .88)" });
   d.animate([{ opacity: 0 }, { opacity: 1 }], { duration: from ? 140 : 240, easing: "ease-out" });
   if (!from) return;
   // an editor can settle its size after it was measured (a provider's grew
@@ -9586,7 +9636,7 @@ function slides(list) {
   for (const d of due) if (d.set) thumbs.set(...d.set);
   thumbsPut(moves.map(({ th, to }) => [th, to]));
   for (const { th, from, to } of moves) {
-    if (!from || thumbSame(from, to)) continue;
+    if (!from || thumbSame(from, to) || calm()) continue;
     // the height is the strip's unless it wraps: only a wrapped one's glides
     const f = thumbAt(from), t = thumbAt(to);
     if (from.h && to.h) { f.height = from.h + "px"; t.height = to.h + "px"; }
@@ -9657,7 +9707,7 @@ function baseAPIOf(p) {
 
 // draftOf is a saved provider as its editor's form holds it.
 function draftOf(p) {
-  return { id: p.id, name: p.name, preset: p.preset, chat: p.chat, responses: p.responses, anthropic: p.anthropic, gemini: p.gemini || "", decisions: p.decisions, catalog: p.catalog, decide: p.decide || "", key: "", api: baseAPIOf(p), chosen: pickedOf(p), match: [...p.match || []], matched: p.matched || [], none: !!p.noModels, best: !!p.bestInFamily, free: !!p.freeOnly, extra: [], headers: headerRows(p.headers), extraBody: extraBodyText(p.extraBody), replyHeaders: (p.replyHeaders || []).join(", "), passHeaders: (p.passHeaders || []).join(", "), icon: p.icon || "", iconFrom: p.iconFrom || "", fallback: [...(p.fallback || [])], unlisted: !!p.unlisted, hiddenDrawers: [...(p.hiddenDrawers || [])], hiddenVideomakers: [...(p.hiddenVideomakers || [])], hiddenApiModels: [...(p.hiddenApiModels || [])], searches: !!p.searches, unredacted: !!p.unredacted, countFree: !!p.countFree, billing: p.billing || "", insecureTLS: !!p.insecureTLS, http1: !!p.http1, clientCert: p.clientCert || "", clientKey: p.clientKey || "", serverCA: p.serverCA || "", serverPin: p.serverPin || "", resolve: p.resolve, addresses: [...(p.addresses || [])], socket: p.socket || "", limitRestOff: !!p.limitRestOff, limitRestCap: p.limitRestCap || 0, retryInPlaceOff: !!p.retryInPlaceOff, retryCount: p.retryCount ?? null, retryCodes: p.retryCodes || "", passCodes: p.passCodes || "", noBalanceProbe: !!p.noBalanceProbe, upstreamProviders: !!p.upstreamProviders, passErrors: !!p.passErrors, imageFilesOff: !!p.imageFilesOff, nativeFetch: !!p.nativeFetch, flex: !!p.flex, nativeCompaction: !!p.nativeCompaction, passUserAgent: p.passUserAgent !== false, pinUpstream: !!p.pinUpstream, authHeader: p.authHeader || "", balanceURL: p.balanceURL || "", balancePath: p.balancePath || "", balanceMethod: p.balanceMethod || "", modelsURL: p.modelsURL || "", listOff: !!p.listOff, contexts: contextsText(p.contexts), outputs: contextsText(p.outputs), compacts: contextsText(p.compacts), keysUrl: p.keysUrl || "", ...proxyDraft(p), ...concurrencyDraft(p), rateWindows: (p.rateWindows || []).map((w) => ({ ...w })) };
+  return { id: p.id, name: p.name, preset: p.preset, chat: p.chat, responses: p.responses, anthropic: p.anthropic, gemini: p.gemini || "", decisions: p.decisions, catalog: p.catalog, decide: p.decide || "", key: "", api: baseAPIOf(p), chosen: pickedOf(p), match: [...p.match || []], matched: p.matched || [], none: !!p.noModels, best: !!p.bestInFamily, free: !!p.freeOnly, away: p.picksAway || [], picking: !!p.picksAway?.[0], extra: [], headers: headerRows(p.headers), extraBody: extraBodyText(p.extraBody), replyHeaders: (p.replyHeaders || []).join(", "), passHeaders: (p.passHeaders || []).join(", "), icon: p.icon || "", iconFrom: p.iconFrom || "", fallback: [...(p.fallback || [])], unlisted: !!p.unlisted, hiddenDrawers: [...(p.hiddenDrawers || [])], hiddenVideomakers: [...(p.hiddenVideomakers || [])], hiddenApiModels: [...(p.hiddenApiModels || [])], searches: !!p.searches, unredacted: !!p.unredacted, countFree: !!p.countFree, billing: p.billing || "", insecureTLS: !!p.insecureTLS, http1: !!p.http1, clientCert: p.clientCert || "", clientKey: p.clientKey || "", serverCA: p.serverCA || "", serverPin: p.serverPin || "", resolve: p.resolve, addresses: [...(p.addresses || [])], socket: p.socket || "", ...limitRestBody({}, p), retryCount: p.retryCount ?? null, noBalanceProbe: !!p.noBalanceProbe, upstreamProviders: !!p.upstreamProviders, passErrors: !!p.passErrors, imageFilesOff: !!p.imageFilesOff, nativeFetch: !!p.nativeFetch, flex: !!p.flex, nativeCompaction: !!p.nativeCompaction, passUserAgent: p.passUserAgent !== false, pinUpstream: !!p.pinUpstream, authHeader: p.authHeader || "", balanceURL: p.balanceURL || "", balancePath: p.balancePath || "", balanceMethod: p.balanceMethod || "", modelsURL: p.modelsURL || "", listOff: !!p.listOff, contexts: contextsText(p.contexts), outputs: contextsText(p.outputs), compacts: contextsText(p.compacts), keysUrl: p.keysUrl || "", ...proxyDraft(p), ...concurrencyDraft(p), rateWindows: (p.rateWindows || []).map((w) => ({ ...w })) };
 }
 
 // duplicateProvider opens the Add form on a copy of p, its key p's unless another is pasted (#268).
@@ -9665,7 +9715,7 @@ function duplicateProvider(p) {
   const name = t("{name} copy", { name: p.name });
   editing = p.preset && providers.presets.some((x) => x.id === p.preset) ? { preset: p.preset } : { custom: true };
   const d = draftOf(p);
-  draft = { ...d, id: slug(name), name, chosen: [], extra: d.chosen, copyOf: p.id };
+  draft = { ...d, id: slug(name), name, chosen: [], extra: [...d.chosen, ...d.away], away: [], picking: false, copyOf: p.id };
   if (p.zhipuTeam) draft.zhipuTeam = { org: p.zhipuTeam.org || "", project: p.zhipuTeam.project || "" };
   if (p.vertex) draft.vertex = { project: p.vertex.project || "", location: p.vertex.location || "", credentials: p.vertex.credentials || "", impersonate: p.vertex.impersonate || "", baseUrl: p.vertex.baseUrl || "" };
   renderProviders();
@@ -9697,8 +9747,8 @@ function renderEditor(p, presetID) {
 function drawEditor(p, presetID) {
   const pr = presetID ? providers.presets.find((x) => x.id === presetID) : p?.preset ? providers.presets.find((x) => x.id === p.preset) : null;
   const isNew = !p, custom = !pr && !p?.account, decides = !!(p?.decide || pr?.decide);
-  // "Set it aside when out of quota or rate limited", its row in
-  // limitrest.js: a provider of the user's and a plugin's, a moved
+  // Rests, what sets its keys and accounts aside, is
+  // limitrest.js's row: a provider of the user's and a plugin's, a moved
   // built-in's among them (provider.TakesLimitRestOff)
   const restOff = custom || p?.takesLimitRestOff;
   const restRow = () => { const at = document.createComment(""), of = draft; advIn.append(at); import("./limitrest.js").then(() => draft === of && limitRestRow({ draft, at }), statusErr); };
@@ -9901,7 +9951,7 @@ function drawEditor(p, presetID) {
     url.oninput = () => {
       draft[apiField[draft.api]] = url.value;
       if (carried) { draft[carried.from] = carried.value; carried = null; fillEndpoints(); }
-      showSearch(); showLocal(); showTLS(); showAuth(); showCompaction(); showSocket();
+      showSearch(); showLocal(); showAuth(); showCompaction(); showSocket();
     };
     const urlWrap = el("div", "stack");
     urlWrap.append(seg, url);
@@ -9976,7 +10026,7 @@ function drawEditor(p, presetID) {
   if (p?.account) {
     const a = p.account, sub = subOf(a.agent);
     if (sub) {
-      if (a.agent === "claude" && !p.switchOnly) ed.append(claudeModeRow());
+      if (a.agent === "claude" && !p.switchOnly) ed.append(claudeModeRow(p.models));
       // switched connected or not (Greatrobbort on X)
       const via = a.wsl ? t("Runs through WSL · {distro}: Claude Code there signs in and answers; Windows has none of its own.", { distro: a.wsl }) + " " : "", alone = /^c(laude|odex)$/.test(a.agent) ? " " + t("Just want accounts switched? {agent} needn't be connected to magpie.", { agent: a.agentName }) : "";
       // a subscription whose agent keeps a sign-in of its own says so,
@@ -10008,6 +10058,7 @@ function drawEditor(p, presetID) {
       if (!prefs) loadSettings().then(draw, () => {});
       advIn.append(...field(t("Codex client"), box, t("Which Codex requests to your ChatGPT accounts say they come from: the CLI or the desktop app")));
     }
+    advImport("Display name", import("./dispname.js"), (at) => dispName(p, draft, at));
     // a subscription's window too: Codex's backend says 272K for models
     // that take 872K (#120)
     const cx = input(draft.contexts || "", t("e.g. 128k · or gpt-6=1m, comma separated"));
@@ -10060,7 +10111,7 @@ function drawEditor(p, presetID) {
       const own = accountProxiesOfDraft();
       if (own.missing) {
         const line = [...ed.querySelectorAll(".acct-proxy")].find((x) => x.dataset.user.toLowerCase() === own.missing);
-        shown(line?.querySelector(".proxy-url"))?.focus(NO_SCROLL);
+        focusStill(line?.querySelector(".proxy-url"));
         return editorError(t("Proxy of {user}: type its address, like http://127.0.0.1:7890", { user: line?.querySelector(".who")?.textContent || line?.dataset.user || own.missing }), "warn");
       }
       const maxConcurrency = concurrencyOfDraft();
@@ -10076,10 +10127,10 @@ function drawEditor(p, presetID) {
       if (priceTypedError(ed)) return;
       const picked = accountModelsDraft(p);
       if (picked === false) return pickError();
-      const body = { id: p.id, models: chosenIds(), byHand: addedIds(), match: draft.match, noModels: noneChosen(), bestInFamily: bestChosen(), freeOnly: freeChosen(), unlisted: draft.unlisted, ...self.mediaHidden?.(draft), fallback: draft.fallback, contexts: cx.map, outputs: ox.map, compacts: cpx.map, maxImages, imageSide: self.imageSideOf?.(ed), proxy, accountProxies: own.map, maxConcurrency, maxAccounts, ...queue, priceRate, rateWindows, modelPrefs: modelPrefsOfDraft(), pinUpstream: !!draft.pinUpstream, unredacted: !!draft.unredacted, countFree: !!draft.countFree, billing: draft.billing || "", ...(p.carriesCompaction && { nativeCompaction: !!draft.nativeCompaction }), ...(p.takesSocket && { socket: draft.socket || "" }), ...routingOfDraft(p) };
+      const body = { id: p.id, models: chosenIds(), byHand: addedIds(), match: draft.match, noModels: noneChosen(), bestInFamily: bestChosen(), freeOnly: freeChosen(), ...awayDropped(p), unlisted: draft.unlisted, ...self.mediaHidden?.(draft), fallback: draft.fallback, contexts: cx.map, outputs: ox.map, compacts: cpx.map, maxImages, imageSide: self.imageSideOf?.(ed), proxy, accountProxies: own.map, maxConcurrency, maxAccounts, ...queue, priceRate, rateWindows, modelPrefs: modelPrefsOfDraft(), pinUpstream: !!draft.pinUpstream, unredacted: !!draft.unredacted, countFree: !!draft.countFree, billing: draft.billing || "", ...(p.carriesCompaction && { nativeCompaction: !!draft.nativeCompaction }), ...(p.takesSocket && { socket: draft.socket || "" }), displayName: draft.displayName, ...routingOfDraft(p) };
       if (restOff) limitRestBody(body, draft);
       saving(saveBtn, t("Saving…"));
-      saveAccountModelsDraft(picked).then(() => savePluginOptions(subOf(a.agent))).then(() => self.saveGatewayKeys?.(p)).then(() => self.saveAgentAccounts?.(p)).then(() => providerAction("save", body, t("{name} saved", { name: p.name })), (e) => { doneSaving(saveBtn); editorError(e.message || String(e)); }); };
+      saveAccountModelsDraft(picked).then(() => savePluginOptions(subOf(a.agent))).then(() => self.saveGatewayKeys?.(p)).then(() => self.saveAgentAccounts?.(p)).then(() => providerAction("save", body, t("{name} saved", { name: p.name })), (e) => { doneSaving(saveBtn); editorError(tRefusal(e.message || String(e))); }); };
     bar.append(cancel, saveBtn);
     ed.append(bar);
     return ed;
@@ -10164,7 +10215,7 @@ function drawEditor(p, presetID) {
     if (curlBase && !c.api) notes.push(t("Its URL isn't an address ending in /chat/completions, /messages or /responses: type the base URL."));
     if (curlBase && c.urlHole) notes.push(t("Replace {part} in the base URL.", { part: c.urlHole }));
     if (c.placeholder) notes.push(t("Its key, {key}, only stands for one: paste your own API key.", { key: c.placeholder }));
-    if (!c.key) shown(key)?.focus({ preventScroll: true });
+    if (!c.key) focusStill(key);
     editorError(notes.join(" "), "note");
     return true;
   };
@@ -10300,7 +10351,7 @@ function drawEditor(p, presetID) {
     const [stk, scb] = tick(t("Searches the web by itself"), !!draft.searches);
     scb.onchange = () => { draft.searches = scb.checked; };
     const row = field(t("Web search"), stk, t("For a relay in front of Anthropic's or OpenAI's API: Claude Code's WebSearch and Codex's web_search and web.run go to it as sent, not through magpie's search. magpie doesn't automatically search with it for other models, but you can name it as the searcher."));
-    showSearch = () => { for (const e of row) e.style.display = searchable() ? "" : "none"; };
+    showSearch = shownWhile(row, searchable);
     showSearch();
     advIn.append(...row);
   }
@@ -10319,7 +10370,7 @@ function drawEditor(p, presetID) {
     const seg = segs([["", t("Both")], ["x-api-key", "x-api-key"], ["bearer", "Authorization: Bearer"]], draft.authHeader || "", (v) => { draft.authHeader = v; });
     seg.classList.add("auth-header");
     const row = field(t("Key header"), seg, t("Which header the API key goes in on the Anthropic API. Most services take both; pick one for a service that refuses the two together. magpie also switches to one by itself when a service says so."));
-    showAuth = () => { for (const e of row) e.style.display = twoKeyHeaders() ? "" : "none"; };
+    showAuth = shownWhile(row, twoKeyHeaders);
     showAuth();
     advIn.append(...row);
   }
@@ -10333,7 +10384,8 @@ function drawEditor(p, presetID) {
   }
 
   const addressOf = (k) => (draft[k] ?? (isNew && pr ? pr[k] : "")) || "";
-  const addresses = () => ["chat", "responses", "anthropic", "gemini", "decide", "decisions"].map(addressOf);
+  // every address it is asked at (provider.UncheckedHosts)
+  const addresses = () => [...["chat", "responses", "anthropic", "gemini", "decide", "decisions"].map(addressOf), draft.mediaURL ?? p?.mediaURL, ...draft.addresses || []];
   // another magpie masks by its own Settings (CrazyMouse_TT on X)
   const remote = (p?.preset || pr?.id) === "remote-magpie";
   advIn.append(...unmaskRow(t(remote ? "The other magpie gets requests as written and masks them by its own Settings › Privacy & Security. Off, they are masked here first." : "For a model running on this computer or your local network: secrets, personal data and your masked words go to it as written. Leave it off for a local relay or proxy that passes requests on to a vendor."), () => remote ? [] : addresses()));
@@ -10342,12 +10394,15 @@ function drawEditor(p, presetID) {
   const tlsTakes = () => custom && (!p || !!p.takesInsecureTLS);
   const http1Takes = () => p ? !!p.takesHTTP1 : custom || remote;
   const onHTTPS = () => addresses().some((u) => /^\s*https:\/\//i.test(u));
+  // whichever field an address is typed in; one blurred as the editor
+  // closes has no draft
+  ed.addEventListener("input", () => draft && showTLS());
   if (tlsTakes()) {
     const [ctk, ccb] = tick(t("Don't check its certificate"), !!draft.insecureTLS);
     ctk.classList.add("insecure-tls");
     ccb.onchange = () => { draft.insecureTLS = ccb.checked; };
     const row = field(t("Certificate"), ctk, t("For your own server with a self-signed certificate or one from your company's CA. magpie then can't tell it from another machine answering at its address: turn it on only on a network you trust."), t("Turn it on only on a network you trust."));
-    showTLS = () => { for (const e of row) e.style.display = onHTTPS() ? "" : "none"; };
+    showTLS = shownWhile(row, onHTTPS);
     showTLS();
     ed.append(...row);
   }
@@ -10356,12 +10411,12 @@ function drawEditor(p, presetID) {
   const certTakes = () => p ? !!p.takesClientCert : (custom || remote);
   // an editor closed before the import is in (#6216) has no draft, or
   // another editor's: no rows for it
-  advImport("", import("./tlscerts.js"), (at) => tlsCertRows({ p, pr, draft, at, certTakes, http1Takes, onHTTPS, addressOf, asTyped, show: (f) => { const was = showTLS; showTLS = () => { was(); f(); }; showTLS(); }, save: (f) => { pinBody = f; } }));
+  advImport("", import("./tlscerts.js"), (at) => tlsCertRows({ p, pr, draft, at, certTakes, http1Takes, onHTTPS, addresses, asTyped, show: (f) => { const was = showTLS; showTLS = () => { was(); f(); }; showTLS(); }, save: (f) => { pinBody = f; } }));
   // Responses over WebSocket (#5781, #10767), its row in socketrow.js, which
   // hands back socketable without the vendors that have none, for save too
   let socketable = () => /^\s*https?:\/\//i.test(addressOf("responses"));
   advImport("WebSocket", import("./socketrow.js"), (at) => (socketable = socketRow({ p, pr, draft, at, socketable, addressOf, show: (f) => { showSocket = f; f(); } })));
-  // off, a 429 or quota refusal rests none of its keys (LimitRestOff, zoecats)
+  // what its keys rest for (LimitRests, zoecats, asterwyx)
   if (restOff) restRow();
 
   // Errors and Streaming (passerrors.js)
@@ -10601,7 +10656,7 @@ function drawEditor(p, presetID) {
     ed.append(...wsRow);
     fill();
     // Jev's own presets name it; the others ask their own decision models
-    const jev = decideOnly(p || pr) && /jev/i.test(pr?.name || p?.name || "");
+    const jev = (p?.preset || pr?.id) === "cloudflare-jev" || decideOnly(p || pr) && /jev/i.test(pr?.name || p?.name || "");
     ed.append(...field(t(jev ? "Jev endpoint" : "System One endpoint"), du, tmpl().includes(WORKSPACE) ? t("The address the decision model is asked at, POST …/systemone under it; the workspace ID above fills it in") : jev ? t("The address Jev is asked at; paste the one from your gateway's docs, e.g. Cloudflare's …/accounts/<account id>/ai/run") : t("The address its decision models are asked at, POST …/systemone under it")));
   }
 
@@ -10645,7 +10700,7 @@ function drawEditor(p, presetID) {
       const add = (label, key, ph, hint) => {
         if (apiField[draft.api] === key) return;
         const i = input(draft[key], ph, "url");
-        i.oninput = () => { draft[key] = i.value; if (carried?.from === key) carried = null; showSearch(); showLocal(); showTLS(); showAuth(); showCompaction(); showSocket(); draft.onModelPrefs?.(); };
+        i.oninput = () => { draft[key] = i.value; if (carried?.from === key) carried = null; showSearch(); showLocal(); showAuth(); showCompaction(); showSocket(); draft.onModelPrefs?.(); };
         eps.append(...field(t(label), i, t(hint)));
       };
       add("OpenAI URL", "chat", "https://…/v1", "if the vendor also serves chat completions");
@@ -10727,22 +10782,22 @@ function drawEditor(p, presetID) {
     if (keyNote && draft.keyName?.trim() && splitKeys(draft.key || "").length < 2) body.keyName = draft.keyName.trim();
     if (isNew && draft.copyOf) body.copyOf = draft.copyOf;
     const xb = extraBodyOf(draft.extraBody);
-    if (xb.error) { shown(ed.querySelector(".extra-body textarea"))?.focus(NO_SCROLL); return editorError(t("Extra body: {why}", { why: xb.error }), "warn"); }
+    if (xb.error) { focusStill(ed.querySelector(".extra-body textarea")); return editorError(t("Extra body: {why}", { why: xb.error }), "warn"); }
     body.extraBody = xb.value;
     const rh = replyHeadersOf(draft.replyHeaders);
-    if (rh.error) { shown(ed.querySelector(".reply-headers"))?.focus(NO_SCROLL); return editorError(t("Reply headers: {why}", { why: rh.error }), "warn"); }
+    if (rh.error) { focusStill(ed.querySelector(".reply-headers")); return editorError(t("Reply headers: {why}", { why: rh.error }), "warn"); }
     body.replyHeaders = rh.value;
     const ph = replyHeadersOf(draft.passHeaders, true);
-    if (ph.error) { shown(ed.querySelector(".pass-headers"))?.focus(NO_SCROLL); return editorError(t("Request headers to pass: {why}", { why: ph.error }), "warn"); }
+    if (ph.error) { focusStill(ed.querySelector(".pass-headers")); return editorError(t("Request headers to pass: {why}", { why: ph.error }), "warn"); }
     body.passHeaders = ph.value;
     if (decides || custom) body.decide = (draft.decide || "").trim();
     body.decisions = draft.decisions?.trim();
-    if ((body.decide || "").includes(WORKSPACE)) { ed.querySelector(".workspace-id")?.focus(NO_SCROLL); return editorError(t("Give the workspace ID your API key belongs to, or pick the Token Plan"), "warn"); }
+    if ((body.decide || "").includes(WORKSPACE)) { focusStill(ed.querySelector(".workspace-id")); return editorError(t("Give the workspace ID your API key belongs to, or pick the Token Plan"), "warn"); }
     if (custom) {
       // the API picked for the Base URL is saved with it, and one left with
       // no URL is said rather than lost: the editor would open on another
       if (!(draft[apiField[draft.api]] || "").trim() && ["chat", "responses", "anthropic", "gemini", "decide"].some((k) => (draft[k] || "").trim())) {
-        ed.querySelector(".base-url")?.focus(NO_SCROLL);
+        focusStill(ed.querySelector(".base-url"));
         return editorError(t("Base URL: type the {api} URL, or pick the API the URL you have is for", { api: t(API_NAMES[draft.api]) }), "warn");
       }
       body.baseAPI = draft.api === "openai" ? "chat" : draft.api;
@@ -10750,9 +10805,9 @@ function drawEditor(p, presetID) {
     if (custom) { body.icon = draft.icon || "generic"; body.iconFrom = draft.iconFrom || ""; body.modelsURL = (draft.modelsURL || "").trim(); }
     if (balSlot) { body.balanceURL = (draft.balanceURL || "").trim(); body.balancePath = (draft.balancePath || "").trim(); body.balanceMethod = draft.balanceMethod || ""; body.presetBalance = !custom; }
     if (p?.takesListOff) body.listOff = !!draft.listOff;
-    if (p) { body.match = draft.match; body.fallback = draft.fallback; body.unlisted = draft.unlisted; Object.assign(body, self.mediaHidden?.(draft)); body.noModels = noneChosen(); body.bestInFamily = bestChosen(); body.freeOnly = freeChosen(); body.modelPrefs = modelPrefsOfDraft(); Object.assign(body, routingOfDraft(p)); }
+    if (p) { body.match = draft.match; body.fallback = draft.fallback; body.unlisted = draft.unlisted; Object.assign(body, self.mediaHidden?.(draft)); body.noModels = noneChosen(); body.bestInFamily = bestChosen(); body.freeOnly = freeChosen(); Object.assign(body, awayDropped(p)); body.modelPrefs = modelPrefsOfDraft(); Object.assign(body, routingOfDraft(p)); }
     body.searches = !!draft.searches && searchable();
-    for (const k of ["libraryMCP", "libraryShared", "connectAgents", "reportAgents", "mediaURL", "mediaAPI", "quotaGroups", "balanceEvery", "streamOff", "streamOnly"]) if (draft[k] != null) body[k] = draft[k];
+    for (const k of ["libraryMCP", "libraryShared", "connectAgents", "reportAgents", "mediaURL", "mediaAPI", "quotaGroups", "balanceEvery", "streamOff", "streamOnly", "replayReasoning"]) if (draft[k] != null) body[k] = draft[k];
     body.pinUpstream = !!draft.pinUpstream;
     if (twoKeyHeaders()) body.authHeader = draft.authHeader || "";
     body.unredacted = !!draft.unredacted;
@@ -10791,7 +10846,7 @@ function drawEditor(p, presetID) {
       const own = accountProxiesOfDraft();
       if (own.missing) {
         const line = ed.querySelector(`.acct-proxy[data-key="${own.missing}"]`);
-        shown(line?.querySelector(".proxy-url"))?.focus(NO_SCROLL);
+        focusStill(line?.querySelector(".proxy-url"));
         return editorError(t("Proxy of {user}: type its address, like http://127.0.0.1:7890", { user: line?.querySelector(".who")?.textContent || own.missing }), "warn");
       }
       body.accountProxies = own.map;
@@ -10814,7 +10869,7 @@ function drawEditor(p, presetID) {
     if (team) {
       // both or neither: {} clears them
       const org = (draft.zhipuTeam.org || "").trim(), project = (draft.zhipuTeam.project || "").trim();
-      if (!org !== !project) { ed.querySelector(org ? ".team-project" : ".team-org")?.focus(NO_SCROLL); return editorError(t("Team plan: give both the organization ID and the project ID"), "warn"); }
+      if (!org !== !project) { focusStill(ed.querySelector(org ? ".team-project" : ".team-org")); return editorError(t("Team plan: give both the organization ID and the project ID"), "warn"); }
       body.zhipuTeam = org ? { org, project } : {};
     }
     if (access) {
@@ -10827,16 +10882,16 @@ function drawEditor(p, presetID) {
         if (draft.sessionToken) body.sessionToken = draft.sessionToken;
         else if (draft.clearSessionToken) body.clearSessionToken = true;
       }
-      if (accessShown() && body.accessKeyID && !body.secretAccessKey && !(access.secretSet && !draft.clearAccessKey)) { adv.open = true; ed.querySelector(".volc-sk")?.focus(NO_SCROLL); return editorError(t("Give the access key's Secret too"), "warn"); }
+      if (accessShown() && body.accessKeyID && !body.secretAccessKey && !(access.secretSet && !draft.clearAccessKey)) { adv.open = true; focusStill(ed.querySelector(".volc-sk")); return editorError(t("Give the access key's Secret too"), "warn"); }
     }
     if (vertex) body.vertex = vertexOfDraft();
     if (isNew && custom && !body.name) { name.focus(); return editorError(t("Give it a name"), "warn"); }
     if (isNew && custom && !body.chat && !body.anthropic && !body.responses && !body.gemini && !body.decide) { url.focus(); return editorError(t("A base URL is needed"), "warn"); }
     if (endpoint && !body.chat && !body.responses) { endpoint.focus(); return editorError(t(pr.endpointNeeded || "Your resource's endpoint is needed"), "warn"); }
-    if (vertex && !body.vertex.project && !(draft.key || "").trim() && !p?.key?.set) { vertexProject?.focus(NO_SCROLL); return editorError(t("Google Vertex AI needs the id of your Google Cloud project"), "warn"); }
+    if (vertex && !body.vertex.project && !(draft.key || "").trim() && !p?.key?.set) { focusStill(vertexProject); return editorError(t("Google Vertex AI needs the id of your Google Cloud project"), "warn"); }
     if (address) {
       const a = (draft.address || "").trim();
-      if (localAddress(a) === null) { address.focus(NO_SCROLL); return editorError(t("Address: {v} isn't an address like http://localhost:11434", { v: a }), "warn"); }
+      if (localAddress(a) === null) { focusStill(address); return editorError(t("Address: {v} isn't an address like http://localhost:11434", { v: a }), "warn"); }
       Object.assign(body, movedURLs(draft));
     }
     editorError("");
@@ -10844,7 +10899,7 @@ function drawEditor(p, presetID) {
     if (picked === false) return pickError();
     saving(saveBtn, t(isNew ? "Adding…" : "Saving…"));
     const okMsg = t(isNew ? "{name} added" : "{name} saved", { name: draft.name || draft.id });
-    saveAccountModelsDraft(picked).then(() => self.saveGatewayKeys?.(p)).then(() => self.saveAgentAccounts?.(p)).then(() => providerAction("save", body, okMsg), (e) => { doneSaving(saveBtn); editorError(e.message || String(e)); });
+    saveAccountModelsDraft(picked).then(() => self.saveGatewayKeys?.(p)).then(() => self.saveAgentAccounts?.(p)).then(() => providerAction("save", body, okMsg), (e) => { doneSaving(saveBtn); editorError(tRefusal(e.message || String(e))); });
   };
   saveBtn.onclick = save;
   bar.append(cancel, saveBtn);
@@ -10942,7 +10997,7 @@ function nativeCompactionField(show, chatgpt = false) {
   const row = chatgpt
     ? field(t("Compaction"), ntk, t("Codex's compaction is asked of this provider as Codex sent it, and the summary it seals goes back to Codex unchanged. Off, magpie writes the summary. A conversation compacted this way continues on the ChatGPT account that compacted it, or on another of your ChatGPT accounts when that one can't: another provider is refused with an error, never sent without the context."), t("A conversation compacted this way continues only on your ChatGPT accounts."))
     : field(t("Compaction"), ntk, t("Codex's compaction is asked of this provider as Codex sent it, and the summary it seals goes back to Codex unchanged. Off, magpie writes the summary. A conversation compacted this way continues only on this provider and account: another is refused with an error, never sent without the context."), t("A conversation compacted this way continues only on this provider and account."));
-  const refresh = () => { for (const e of row) e.style.display = show() ? "" : "none"; };
+  const refresh = shownWhile(row, show);
   refresh();
   return [row, refresh];
 }
@@ -10958,24 +11013,24 @@ function compactField(p) {
 }
 
 function compactError(ed, v) {
-  shown(ed.querySelector("input.compacts"))?.focus(NO_SCROLL);
+  focusStill(ed.querySelector("input.compacts"));
   return editorError(t("Compact at: {v} is not a number of tokens like 272k", { v }), "warn");
 }
 
 function contextError(ed, v) {
-  shown(ed.querySelector("input.contexts"))?.focus(NO_SCROLL);
+  focusStill(ed.querySelector("input.contexts"));
   return editorError(t("Context window: {v} is not a length like 128k or 1m", { v }), "warn");
 }
 
 const pickError = () => editorError(t("Pick at least one model for the account, or choose All models"), "warn");
 
 function proxyError(ed) {
-  shown(ed.querySelector(".proxy-url"))?.focus(NO_SCROLL);
+  focusStill(ed.querySelector(".proxy-url"));
   return editorError(t("Proxy: type its address, like http://127.0.0.1:7890"), "warn");
 }
 
 function outputError(ed, v) {
-  shown(ed.querySelector("input.outputs"))?.focus(NO_SCROLL);
+  focusStill(ed.querySelector("input.outputs"));
   return editorError(t("Max output: {v} is not a number of tokens like 32k", { v }), "warn");
 }
 
@@ -11140,7 +11195,8 @@ function renderImport(im) {
   if (p.models?.length) {
     const chips = el("div", "mchips");
     for (const m of p.models) {
-      const c = el("span", "mchip on", m);
+      const c = el("span", "mchip on");
+      c.append(el("span", "", m));
       if (namedFree(m)) c.append(freeBadge(false));
       chips.append(c);
     }
@@ -11508,8 +11564,15 @@ const addedIds = () => [...draft.added || [], ...typedIds(draft.typed)];
 
 // noneChosen: Select none kept, nothing picked or served (#1818)
 const noneChosen = () => !!draft.none && !chosenIds().length;
-// Picked only, none picked: Save is refused (yuancjun)
-const pickingNone = () => !!draft.picking && !chosenIds().length && !draft.match?.[0];
+// Picked only, none picked: Save is refused (yuancjun), unless its picks are
+// only away from the list now (draft.away)
+const pickingNone = () => !!draft.picking && !chosenIds().length && !draft.match?.[0] && !draft.away?.[0];
+// awayText: the picks a provider serves none without, not in its list now
+// (33333 on Discord)
+const awayText = (ids) => ids.length === 1 ? t("{model} isn't listed now", { model: ids[0] }) : t("{n} picked models aren't listed now", { n: ids.length });
+// awayDropped: Vendor's list or another way clicked while picks were away
+// gives them up; any other Save keeps waiting for them
+const awayDropped = (p) => p?.picksAway?.[0] && !draft.away?.[0] ? { delisted: [] } : {};
 // matchedIds: those a pattern picks (pickmatch.js), not picked by hand
 const matchedIds = () => draft.match?.[0] ? (draft.matched || []).filter((id) => !draft.chosen.includes(id)) : [];
 // bestChosen: Best in family kept, with nothing picked
@@ -11559,7 +11622,7 @@ function renderModels(p) {
     // the API it was asked on said, where the answer says (01huadalang:
     // 右键选择测试只能测试出是不是通的，不能说什么协议是通的)
     const via = x?.protocol ? apiLabel(x.protocol) : "";
-    c.title = !x ? t("Testing…") : x.byKey || (x.queued ? queuedSaid(x) : x.ok ? (via ? t("Answered via {api} in {took}", { api: via, took: ledTook(x.ms) }) : t("Answered in {took}", { took: ledTook(x.ms) })) : (via ? via + " · " : "") + testSaid(x));
+    c.title = (c.title && id + "\n") + (!x ? t("Testing…") : x.byKey || (x.queued ? queuedSaid(x) : x.ok ? t(via ? "Answered via {api} in {took}" : "Answered in {took}", { api: via, took: ledTook(x.ms) }) : (via ? via + " · " : "") + testSaid(x)));
   };
   // a chip's right-click tests that model alone (yonghe); off, saying why, where it can't be (ARNO)
   const noTest = modelTestWhy(p);
@@ -11567,9 +11630,11 @@ function renderModels(p) {
   const apis = modelAPIs(p);
   const apiNow = (id) => draft.modelPrefs?.[id]?.api ?? p.models.find((m) => m.id === id)?.api ?? "";
   // a model on none of the provider's APIs isn't offered and is dimmed (#2094)
-  // dashed: what the vendor's list serves (Best in family: m.best; Free
-  // only: every free one, uncut)
-  const dashed = () => p.models.filter((m) => !noAPI(m) && (draft.free ? listsFree(m) : !draft.best || m.best)).slice(0, draft.free ? 1e9 : 24).map((m) => m.id);
+  // dashed: what the vendor's list serves, as provider.Exposed does (Best
+  // in family: m.best, 48 of them; Free only: every free one, uncut, as
+  // another magpie's are; else the first 24, but for those magpie found
+  // for Bedrock)
+  const dashed = () => p.models.filter((m) => !noAPI(m) && (draft.free ? listsFree(m) : draft.best ? m.best : !m.found)).slice(0, draft.free || p.preset === "remote-magpie" ? 1e9 : draft.best ? 48 : 24).map((m) => m.id);
   const noAPI = (m) => {
     const set = draft.modelPrefs?.[m.id]?.api;
     if (set === "decide") return false;
@@ -11618,7 +11683,7 @@ function renderModels(p) {
         // each account's answer at once (accttests.js; CNYellowMaster on X)
         if (p.testPicks) acts.push({ name: "Test on every account", icon: PLAY_ICON, tip: t("One small request to each account, three at a time, to find the ones that don't answer"), run: () => modDraw("testEveryAccount", () => import("./accttests.js"), () => testEveryAccount(p, id, c, draw), statusErr) });
         // which model answered each, right or not, how fast (servedcheck.js; 蛋仔 on Discord)
-        if (p.servedCheck) acts.push({ name: "Check each account's model", icon: PLAY_ICON, run: () => modDraw("checkServed", () => import("./servedcheck.js"), () => checkServed(p, id, c), statusErr) });
+        if (p.servedCheck) acts.push({ name: p.servedCheck === 1 ? "Check which model answers" : "Check each account's model", icon: PLAY_ICON, run: () => modDraw("checkServed", () => import("./servedcheck.js"), () => checkServed(p, id, c), statusErr) });
       }
       // its id as agents and the gateway name it, to paste where a model is
       // typed (ARNO, Discord: 右击菜单除了测试模型外，还能添加拷贝模型id的功能)
@@ -11786,7 +11851,7 @@ function renderModels(p) {
     drawServes();
     drawPats();
     why.textContent = decideOnly(p) ? t("Agents never see them: a routing group picks one as its classifier.")
-      : !picks && draft.picking ? t("Pick a model first.")
+      : !picks && draft.picking ? draft.away?.[0] ? t("{models}: not in its list now, so it serves none until it is listed again.", { models: draft.away.join(", ") }) : t("Pick a model first.")
       : !picks && draft.none ? t("None selected: no agent or routing group uses its models. Its balance and usage still show. Click a model to pick it.")
       : bestChosen() && !draft.unlisted ? t(BEST_TIP, { n: 48 })
       : freeChosen() && !draft.unlisted ? t(FREE_TIP)
@@ -12229,11 +12294,12 @@ function renderModels(p) {
     b.title = t(tip, { n: v === "best" ? 48 : 24 });
     b.onclick = () => {
       if (v !== "picked" && (draft.chosen[0] || draft.match?.[0])) picksLeft = { id: p.id, picks: [...draft.chosen], match: draft.match };
-      if (v !== "picked") { draft.chosen = []; draft.match = []; draft.typed = ""; draft.none = v === "none"; draft.best = v === "best"; draft.free = v === "free"; draft.picking = false; }
+      if (v !== "picked") { draft.chosen = []; draft.match = []; draft.typed = ""; draft.none = v === "none"; draft.best = v === "best"; draft.free = v === "free"; draft.picking = false; draft.away = []; }
       else {
         if (!draft.chosen[0] && picksLeft?.id === p.id) { draft.chosen = picksLeft.picks; draft.match = picksLeft.match || []; draft.none = true; }
         // none picked: it picks none, not the first 24 (yuancjun)
         draft.picking = !draft.chosen[0] && !draft.match?.[0];
+        if (draft.picking) draft.away = p.picksAway || [];
         unpickedShown = null; draft.best = draft.free = false;
       }
       draw();
@@ -12260,7 +12326,7 @@ function renderModels(p) {
   };
   const allOff = el("button", "text action", t("Select none"));
   allOff.title = t("Unpick every model");
-  allOff.onclick = () => { draft.chosen = []; draft.match = []; draft.none = true; draft.picking = false; draw(); };
+  allOff.onclick = () => { draft.chosen = []; draft.match = []; draft.away = []; draft.none = true; draft.picking = false; draw(); };
   bulk.append(allOn, allOff);
   // unpicks those whose last test failed (H20 on Discord)
   const workOn = el("button", "text action works-only", t("Working only"));
@@ -12351,8 +12417,8 @@ function renderModels(p) {
       const r = await provTest(p.id, { ...asTyped(), test: [id], as, account });
       const x = got[id] = r.results[0];
       const api = x.protocol ? apiLabel(x.protocol) : "", took = ledTook(x.ms), model = id, error = testSaid(x);
-      status((x.queued ? model + ": " + queuedSaid(x) : x.ok ? (api ? t("{model} answered via {api} in {took}", { model, api, took }) : t("{model} answered in {took}", { model, took }))
-        : api ? t("{model} didn't answer via {api}: {error}", { model, api, error }) : t("{model} didn't answer: {error}", { model, error })) + (p.testPicks && x.account ? " · " + shownText(p, x.account) : ""), x.queued ? "" : x.ok ? "ok" : "err");
+      status((x.queued ? model + ": " + queuedSaid(x) : x.ok ? t(api ? "{model} answered via {api} in {took}" : "{model} answered in {took}", { model, api, took })
+        : t(api ? "{model} didn't answer via {api}: {error}" : "{model} didn't answer: {error}", { model, api, error })) + (p.testPicks && x.account ? " · " + shownText(p, x.account) : ""), x.queued ? "" : x.ok ? "ok" : "err");
     } catch (e) { delete got[id]; testErr(e); }
     draw();
   };
@@ -13632,8 +13698,11 @@ function renderAccounts(a, p) {
       at.hidden = 1, (l.accessOnly || l.pi ? line : tools).append(at);
       modDraw("codexTicks", () => import("./codexticks.js"), () => codexTicks(a, l, at));
     }
-    const held = capHeldOf(quota?.[l.user], capFor);
-    if (held) line.append(capHeldNote(held, held.cap, several, direct, !p?.capStop && p?.fallback?.length));
+    const held = capHeldOf(quota?.[l.user], capFor, (w) => windowPacedOf(p, l.user, w));
+    // ahead of its pace, when it goes on again is what matters: a line of its
+    // own, under its windows, as a key's (keySpendFill)
+    const heldLine = held?.pace ? el("div", "key-rest-line key-cap-line") : line;
+    if (held) heldLine.append(capHeldNote(held, held.cap, several, direct, !p?.capStop && p?.fallback?.length));
     // stopped for a while: when it is used again
     if (l.offUntil) line.append(el("span", "using", t("Back at {time}", { time: restBack(l.offUntil) })));
     line.append(el("span", "grow"));
@@ -13717,7 +13786,7 @@ function renderAccounts(a, p) {
     }
     // agy-cli's and agy-tui's are read only when refreshed, each account on its own row (provider.UsageReadWhenAsked, #8908)
     if (quota && !l.lapsed) line.querySelector(".plan").after(accountRefresh(a.agent, p, l.user));
-    const aq = accountQuota(l.lapsed ? { [l.user]: { error: t(l.lapsed) } } : a.noUsage ? { [l.user]: { error: t(AGY_NO_USAGE), said: t("magpie doesn't read Antigravity's usage") } } : quota, l.user, capFor, p ? (m, w) => windowCapMeter(m, p, l.user, w) : null, a.agent);
+    const aq = accountQuota(l.lapsed ? { [l.user]: { error: t(l.lapsed) } } : a.noUsage ? { [l.user]: { error: t(AGY_NO_USAGE), said: t("magpie doesn't read Antigravity's usage") } } : loginUsage[a.agent]?.loading && !quota?.[l.user] ? null : quota, l.user, capFor, p ? (m, w) => windowCapMeter(m, p, l.user, w) : null, a.agent);
     // its plan's end, under its line (danzi002); a ChatGPT API sign-in
     // tells none, its Codex twin's reading does (tmr11235 on X)
     const until = l.until || !l.lapsed && quota?.[l.user]?.until;
@@ -13736,6 +13805,7 @@ function renderAccounts(a, p) {
     }
     row.append(aq);
     row.classList.add("with-aq"); // not :has(.aq), which Safari 15.0 lacks (#220)
+    if (heldLine !== line) row.append(heldLine);
     if (p) row.append(...accountRestLines(p, l.user)); // maxleebeta on Discord
     // a plugin's account still signed in is signed in again under ⋯, to
     // give it what its sign-in asks beside: Loomy's web session for its
@@ -13814,9 +13884,9 @@ function renderAccounts(a, p) {
 // claudeModeRow: TUI or claude -p, and why; /api/claude/mode kept 30s, the
 // row drawn by claudemode.js, loaded with its first read
 let claudeMode = null, claudeModeAt = 0, claudeModeRead = null;
-function claudeModeRow() {
+function claudeModeRow(models) {
   const box = el("div", "claude-mode");
-  const draw = () => window.claudeModeDraw(box, claudeMode);
+  const draw = () => window.claudeModeDraw(box, claudeMode, models);
   if (claudeMode && Date.now() - claudeModeAt < 30000) draw();
   else {
     claudeModeRead ||= Promise.all([api("claude/mode"), import("./claudemode.js")]).then(([m]) => { claudeMode = m; claudeModeAt = Date.now(); })
@@ -13846,21 +13916,6 @@ async function startImport(agent, accessOnly = false) {
   document.querySelector(".signing.import textarea")?.focus();
 }
 
-// Each account's allowance loads on its own and fills the rows in.
-const loginUsage = {}; // agent → { at, data: { user: quota }, loading }
-function loginUsageOf(agent) {
-  const u = (loginUsage[agent] ||= {});
-  if (!u.loading && !(Date.now() - (u.at || 0) < 60000)) {
-    u.loading = api("login/usage?agent=" + agent)
-      .then((d) => { u.data = d || {}; }, () => { u.data = u.data || {}; })
-      .finally(() => {
-        u.at = Date.now(); u.loading = null;
-        redrawAccounts(agent);
-      });
-  }
-  return u.data;
-}
-
 // the readings in: the open editor's accounts drawn again, not the page
 // and the editor around them (#5310); the focus kept on the same control
 // of the same account (by its first class: a refresh pressed is busy), as
@@ -13875,6 +13930,8 @@ function redrawAccounts(agent) {
   const f = document.activeElement, id = old.contains(f) && f.closest(".acc")?.dataset.accountId;
   const same = (l) => [...(l.querySelector(`[data-account-id="${CSS.escape(id)}"]`)?.getElementsByTagName(f.tagName) || [])].filter((x) => x.classList[0] == f.classList[0]);
   const at = id ? same(old).indexOf(f) : -1, list = renderAccounts(p.account, p), body = old.closest(".ebody"), top = body?.scrollTop;
+  // one still to come keeps its bars: the loading bird may be on them
+  window.skelKeep?.(old, list);
   old.replaceWith(list);
   // the place kept, as a full draw keeps it: the focus taken out moved it (scroll anchoring)
   if (body) body.scrollTop = top;
@@ -14038,7 +14095,10 @@ function accountRefresh(agent, p, user) {
     loginUsageOf(agent);
     await loginUsage[agent].loading;
   });
-  b.classList.remove("reading");
+  // turning till the last account is in, on through each redraw
+  const on = loginUsage[agent]?.loading && loginUsage[agent].data;
+  b.classList.toggle("reading", !!on);
+  b.querySelector("path").style.animationDelay = on ? -(performance.now() % 800) + "ms" : "";
   b.title = t("Read this account's usage again");
   return b;
 }
@@ -14276,7 +14336,9 @@ function accountCapOf(p, user) { return p?.accountCaps?.[String(user).toLowerCas
 function windowOwnCapOf(p, user, w) {
   return (w?.capId && p?.accountWindowCaps?.[String(user).toLowerCase()]?.[w.capId]) || 0;
 }
-function windowCapsOf(p, user) { const k = String(user).toLowerCase(); return Object.keys({ ...p?.accountWindowCaps?.[k], ...p?.accountWindowAmounts?.[k] }).length; }
+function windowCapsOf(p, user) { const k = String(user).toLowerCase(); return Object.keys({ ...p?.accountWindowCaps?.[k], ...p?.accountWindowAmounts?.[k], ...p?.accountWindowPaces?.[k] }).length; }
+// a window kept to its pace (provider.AccountWindowPaces, chet030714 on X)
+const windowPacedOf = (p, user, w) => !!p?.accountWindowPaces?.[String(user).toLowerCase()]?.[w.capId];
 // a window's cap at an amount of its unit (provider.AccountWindowAmounts), 0 for none
 function windowAmountOf(p, user, w) {
   return (w?.capId && p?.accountWindowAmounts?.[String(user).toLowerCase()]?.[w.capId]) || 0;
@@ -14292,26 +14354,35 @@ function windowCapOf(p, user, w) {
 // capNum: a cap as shown, its one decimal kept (99.9, dzxx on Discord); one
 // an amount makes (a third of a window) whole, rounded up if up
 const capNum = (v, up) => Math.abs(v * 10 - Math.round(v * 10)) < 1e-9 ? Math.round(v * 10) / 10 : up ? Math.ceil(v) : Math.round(v);
-// capHeldOf: the fullest window at its cap, its cap and renewal, or null
-function capHeldOf(q, capFor) {
+// capHeldOf: the fullest window at its cap, its cap and renewal, or null.
+// One kept to its pace (paced) and ahead of it is held as well (aheadUntil,
+// by the reckoning routing goes by): the one that goes on last is said, as
+// provider.CapHeldWithin picks it
+function capHeldOf(q, capFor, paced = () => 0) {
   if (!q || q.error || !q.windows?.length) return null;
   const now = Date.now();
   // a window of some models holds only for those (#760)
-  const all = { used: 0, cap: 0, back: 0, unknown: false, n: 0 }, some = { used: 0, cap: 0, back: 0, unknown: false, n: 0, names: [] };
+  const none = () => ({ used: 0, cap: 0, back: 0, unknown: false, n: 0, names: [] }), all = none(), some = none();
   for (const w of q.windows) {
-    const cap = w.capped ? capFor(w) : 0;
+    if (!w.capped) continue;
+    const h = w.capsSome ? some : all, nm = w.pool && !w.family ? w.pool + " · " + winName(w) : w.name, until = paced(w) && Date.parse(w.aheadUntil);
+    if (until > now) {
+      const names = h.pace?.some || [];
+      if (!names.includes(nm)) names.push(nm);
+      h.pace = { ...(h.pace?.back >= until ? h.pace : { pace: 1, name: nm == w.name ? winName(w) : nm, used: w.used, cap: quotaElapsed(w), back: until, all: h === all }), some: names };
+    }
+    const cap = capFor(w);
     if (!cap || w.used < cap) continue;
     const r = w.resetsAt ? Date.parse(w.resetsAt) : 0;
     if (r && r <= now) continue; // renewed since it was read
-    const h = w.capsSome ? some : all;
     h.n++;
     if (w.used >= h.used) { h.used = w.used; h.cap = cap; }
-    const nm = w.pool && !w.family ? w.pool + " · " + winName(w) : w.name;
-    if (w.capsSome && !some.names.includes(nm)) some.names.push(nm);
+    if (!h.names.includes(nm)) h.names.push(nm);
     if (!r) h.unknown = true; else h.back = Math.max(h.back, r);
   }
-  const h = all.n ? all : some.n ? some : null;
-  return h && { used: h.used, cap: capNum(h.cap, 1), back: h.unknown ? 0 : h.back, all: h === all, some: some.names };
+  const h = all.n || all.pace ? all : some;
+  if (h.pace && (!h.n || !h.unknown && h.pace.back > h.back)) return h.pace;
+  return h.n ? { used: h.used, cap: capNum(h.cap, 1), back: h.unknown ? 0 : h.back, all: h === all, some: h.names } : null;
 }
 // directNote: why the cap can't stop an agent signed in itself
 function directNote(agent) {
@@ -14320,6 +14391,17 @@ function directNote(agent) {
 // fallsBack: past every account's cap, requests go on to the provider's
 // fallbacks (Stop at the caps off)
 function capHeldNote(held, cap, several, direct, fallsBack) {
+  const alone = several ? "" : "\n" + (fallsBack ? t("With no other account on, requests go to this provider's fallbacks until then") : t("With no other account on, requests are refused with a usage-cap error until then"));
+  if (held.pace) {
+    // ahead of its pace: when time has caught up, the date once that is
+    // over a day away
+    const at = new Date(held.back), far = held.back - Date.now() > 864e5;
+    const n = el("span", "using acap-held" + (direct ? " acap-direct" : ""), (held.all ? "" : held.some.join(", ") + " · ")
+      + (direct ? t("Ahead of its pace · {agent} still uses it", { agent: direct }) : far ? t("Ahead of its pace · back {when}", { when: resetClock(at) }) : t("Ahead of its pace · back {in}", { in: untilText(at) })));
+    n.title = t("{window} is {n}% used with {gone}% of its time gone by, and is kept to its pace: magpie sends this account nothing {window} counts until {when}, when time has caught up", { window: held.name, n: Math.round(held.used), gone: Math.floor(held.cap), when: at.toLocaleString(intlLang()) })
+      + (direct ? "\n" + directNote(direct) : alone);
+    return n;
+  }
   const back = held.back ? " · " + resetTip(new Date(held.back)) : "";
   if (direct) {
     const n = el("span", "using acap-held acap-direct", t("At its cap · {agent} still uses it", { agent: direct }));
@@ -14338,8 +14420,7 @@ function capHeldNote(held, cap, several, direct, fallsBack) {
   }
   const n = el("span", "using acap-held", held.back ? t("At its cap · back {in}", { in: untilText(held.back) }) : t("At its cap"));
   n.title = t("A usage window is at {n}%, past this account's {cap}% cap, so magpie counts it as used up and sends requests to the other accounts until that window renews", { n: Math.round(held.used), cap })
-    + back
-    + (several ? "" : "\n" + (fallsBack ? t("With no other account on, requests go to this provider's fallbacks until then") : t("With no other account on, requests are refused with a usage-cap error until then")));
+    + back + alone;
   return n;
 }
 function capMark(track, w, cap) {
@@ -14373,53 +14454,34 @@ function pillNumber(at, val, ph, cls, label, parse, bad, own, set) {
   i.focus(NO_SCROLL);
 }
 
-// windowCapMeter: a window's meter as the button setting its own cap
+// windowCapMeter: a window's meter as the button setting its own cap, by
+// the menu windowcap.js opens
 function windowCapMeter(m, p, user, w) {
   const ids = (w.tiers || [w]).map((x) => x.capId), owns = ids.map((capId) => windowOwnCapOf(p, user, { capId }));
   const amounts = ids.map((capId) => windowAmountOf(p, user, { capId }));
-  const amount = new Set(amounts).size > 1 ? 0 : amounts[0];
-  if (!ids.every(Boolean) || w.ownCap && !(owns[0] % 100) && !amount && !(w.limit > 0)) return m;
-  const own = new Set(owns).size > 1 ? 0 : owns[0], cap = accountCapOf(p, user);
+  const amount = new Set(amounts).size > 1 ? 0 : amounts[0], paced = ids.every((capId) => windowPacedOf(p, user, { capId }));
+  if (!ids.every(Boolean) || w.ownCap && !(owns[0] % 100) && !amount && !paced && !(w.limit > 0)) return m;
+  const own = new Set(owns).size > 1 ? 0 : owns[0];
   const name = winName(w);
   const unit = w.limit > 0 && w.unit ? t(w.unit) : "";
   const amountText = (v) => (countFormat.format(v) + " " + unit).trim();
-  const b = spanBtn(el("span", m.className + " aq-set" + (own || amount ? " own" : "")));
+  const b = spanBtn(el("span", m.className + " aq-set" + (own || amount || paced ? " own" : "")));
   b.append(...m.childNodes);
   if (amount) b.append(el("span", "aq-own", t("Cap {n}", { n: amountText(amount) })));
   else if (own) b.append(el("span", "aq-own", own >= 100 ? t("No cap") : t("Cap {n}%", { n: own })));
+  if (paced) b.append(el("span", "aq-own aq-paced", t("Keep pace")));
   const reset = m.title || (w.resetsAt ? resetTip(new Date(w.resetsAt)) : "");
   b.title = [reset, w.extra && (amount || own && own < 100) ? t("Once this account has spent {n} of its extra usage, magpie sends it nothing past its plan: it is used until its plan runs out, then rests until the plan renews. Click to change", { n: amount ? amountText(amount) : own + "%" })
     : amount ? t("{window} has a cap of its own: magpie counts this account as used up once it has used {n} of {window}, until it renews. Click to change", { window: name, n: amountText(amount) })
     : own >= 100 ? t("No cap on {window}: it is used to 100%, whatever this account's cap. Click to change", { window: name })
     : own ? t("{window} has a cap of its own: magpie counts this account as used up once {window} is at {n}%, until it renews. Click to change", { window: name, n: own })
-    : t("Click to give {window} a cap of its own, apart from this account's", { window: name })].filter(Boolean).join("\n");
+    : !paced && t("Click to give {window} a cap of its own, apart from this account's", { window: name }),
+    paced && t("{window} is kept to its pace: magpie stops using this account while more of it is used than its time gone by, and goes on once time has caught up. Its first 5% is always free to use. Click to change", { window: name })].filter(Boolean).join("\n");
   menuOpener(b);
-  const set = (v) => accountAction("provider/windowcap", { id: p.id, account: user, window: w.capId, ...w.tiers && { windows: ids }, cap: v },
-    v === 0 && !w.ownCap ? t("{window} of {who} follows the account's cap", { window: name, who: refShown(p, user) })
-      : !(v % 100) ? t("{window} of {who} has no cap", { window: name, who: refShown(p, user) })
-      : t("{who} stops at {n}% of {window}", { who: refShown(p, user), n: v, window: name }));
-  const other = () => pillNumber(b, own && own < 100 ? String(own) : "", "0.1–99.9", "acap-in", t("Cap for {window}, in percent", { window: name }), capOf, t("A cap is a share from 0.1% to 99.9%, one decimal place at most"), own, set);
-  const setAmount = (v) => accountAction("provider/windowcap", { id: p.id, account: user, window: w.capId, ...w.tiers && { windows: ids }, amount: v },
-    t("{who} stops at {n} of {window}", { who: refShown(p, user), n: amountText(v), window: name }));
-  const amountOf = (v) => { v = Number(v.replace(/[\s,]/g, "")); return v > 0 && Number.isFinite(v) ? v : null; };
-  const otherAmount = () => pillNumber(b, amount ? String(amount) : "", unit, "acap-in", t("Cap for {window}, in {unit}", { window: name, unit }), amountOf, t("An amount above 0"), amount, setAmount);
   b.onclick = (e) => {
     e.stopPropagation();
     if (b.classList.contains("open")) return closeProtoMenu();
-    const mine = own && own < 100 ? own : 0;
-    const shares = CAP_SHARES.includes(mine) || !mine ? CAP_SHARES : [...CAP_SHARES, mine].sort((a, c) => a - c);
-    const opts = [
-      ...w.ownCap ? [] : [{ v: 0, name: cap ? t("Account's cap · {n}%", { n: cap }) : t("Account's cap · none"), note: t("As the account's other windows"), literalName: true }],
-      { v: w.ownCap ? 0 : 100, name: "No cap on this window", note: "Use this window to 100%" },
-    ];
-    for (const n of shares) opts.push({ v: n, name: n + "%", note: "", literalName: true });
-    opts.push({ v: -1, name: "Other…", note: "A share of your own, 0.1–99.9%" });
-    if (unit) opts.push({ v: -2, name: t("Amount…"), note: amount ? amountText(amount) : t("At most this much {unit}", { unit }), literalName: true });
-    openProtoMenu(b, opts, amount ? -2 : w.ownCap ? own % 100 : own, (v) => {
-      if (v === -1) return other();
-      if (v === -2) return otherAmount();
-      if (v !== own || amount) set(v);
-    }, t("Cap for {window}", { window: name }), "sess-menu");
+    import("./windowcap.js").then(() => windowCapMenu(b, p, user, w, { ids, own, amount, paced, name, unit, amountText }), () => {});
   };
   return b;
 }
@@ -14436,21 +14498,10 @@ function accountCapPill(p, user, cap, direct, forKey, claudeCode) {
     + (claudeCode && (cap || byWindow) ? "\n" + t("Claude Code's auto mode check isn't held by a cap: it may use the room past it") : "")
     + (direct ? "\n\n" + directNote(direct) : "");
   menuOf(pill);
-  const set = (v) => accountAction("provider/accountcap", { id: p.id, account: user, cap: v },
-    v ? t("{who} stops at {n}% of each window", { who: refShown(p, user), n: v }) : t("{who} has no usage cap", { who: refShown(p, user) }));
-  // a share of the user's own, typed where the pill was
-  const other = () => pillNumber(pill, cap ? String(cap) : "", "0.1–99.9", "acap-in", t("Usage cap, in percent"), capOf, t("A cap is a share from 0.1% to 99.9%, one decimal place at most"), cap, set);
   pill.onclick = (e) => {
     e.stopPropagation();
     if (pill.classList.contains("open")) return closeProtoMenu();
-    const shares = CAP_SHARES.includes(cap) || !cap ? CAP_SHARES : [...CAP_SHARES, cap].sort((a, b) => a - b);
-    const opts = [{ v: 0, name: "No cap", note: "Use each window to 100%" }];
-    for (const n of shares) opts.push({ v: n, name: n + "%", note: "", literalName: true });
-    opts.push({ v: -1, name: "Other…", note: "A share of your own, 0.1–99.9%" });
-    openProtoMenu(pill, opts, cap, (v) => {
-      if (v === -1) return other();
-      if (v !== cap) set(v);
-    }, "Usage cap", "sess-menu");
+    import("./windowcap.js").then(() => accountCapMenu(pill, p, user, cap), () => {});
   };
   return pill;
 }
@@ -15078,7 +15129,7 @@ function renderKeyAccounts(p) {
         providers = await api("keys/import", { id: p.id, key: keys.value, protocol: addingKey.protocol || "" });
       } catch (e) {
         doneSaving(add);
-        if (!editorError(e.message, "err")) statusErr(e);
+        if (!editorError(tRefusal(e.message), "err")) statusErr(e);
         return;
       }
       const { added = 0, had = 0 } = providers;
@@ -15649,7 +15700,7 @@ async function providerAction(action, body, okMsg, base = "provider/") {
         }
       } catch { /* the error below says enough */ }
     }
-    if (!editorError(e.message, "err")) statusErr(e);
+    if (!editorError(tRefusal(e.message), "err")) statusErr(e);
     for (const b of document.querySelectorAll(".editor .busy")) doneSaving(b);
   }
 }
@@ -15993,8 +16044,10 @@ const dayOfKey = (k) => new Date(k + "T12:00:00");
 // this one way
 let chineseUnits = false, inUncached = false;
 // what the allowance cards leave off a window's reset line: "pace",
-// "whole" and "cost", and "resets" their row of resets, wherever an
-// allowance is shown (settings.CardHide, Yi_timeL on X)
+// "whole" and "cost", "resets" all a card says of resets, the Auto-use
+// resets lines too, wherever an allowance is shown, and "credits" its Use
+// credits line (settings.CardHide, Yi_timeL on X); the editor of ChatGPT's
+// provider keeps each account's switches, and hiding never turns one
 let cardHide = [];
 const resetsShown = () => !cardHide.includes("resets");
 function fmtN(n) {
@@ -16550,77 +16603,10 @@ function quotaRecordedCycles(l) {
   }
   return cycles;
 }
-// The longest recorded window owns the cycle picker (usually a week).
-// Shorter windows still draw, with their own reset breaks, in that range.
-function quotaPastCycles(lines, now) {
-  const longest = lines.reduce((a, b) => {
-    const span = (l) => Math.max(...l.points.map((p) => p.reset != null && p.start != null ? p.reset - p.start : 0));
-    return span(b) > span(a) ? b : a;
-  });
-  return { line: longest, cycles: quotaRecordedCycles(longest).filter((c, i, all) => i < all.length - 1 || c.end <= now).reverse() };
-}
 const quotaCyclePicks = new Map(); // account -> recorded cycle's first reading
 const quotaCycleHolds = new Map(); // account and completed cycle -> its own estimates
-function quotaCycleHoldsOf(sub, picked) {
-  if (!sub.user || sub.from) return { windows: [], pending: false };
-  const key = usageAcctKey(sub) + "\0" + picked.id + "\0" + picked.end;
-  if (!quotaCycleHolds.has(key)) {
-    const entry = { windows: [], pending: true };
-    quotaCycleHolds.set(key, entry);
-    const args = new URLSearchParams({ provider: sub.provider, user: sub.user || "", from: new Date(picked.start).toISOString(), to: new Date(picked.end).toISOString() });
-    api("usage/quotas/history/holds?" + args).then((cards) => {
-      if (quotaCycleHolds.get(key) !== entry || !Array.isArray(cards)) return;
-      entry.windows = cards.flatMap((q) => q.windows || []);
-    }).catch(() => {}).finally(() => {
-      if (quotaCycleHolds.get(key) !== entry) return;
-      entry.pending = false;
-      if (quotaCyclePicks.get(usageAcctKey(sub)) === picked.id && quotaRange === "cycle") renderQuotas();
-    });
-  }
-  return quotaCycleHolds.get(key);
-}
-
-// One selection drives both the meters and the curve. A snapshot contains
-// only the fields history actually kept, never today's counts or holds.
-function quotaHistoryView(sub, lines = quotaLines(sub), now = Date.now()) {
-  if (quotaRange !== "cycle" || sub.error || !lines.length) return null;
-  const past = quotaPastCycles(lines, now);
-  const picked = past.cycles.find((c) => c.id === quotaCyclePicks.get(usageAcctKey(sub)));
-  if (!picked) return null;
-  const shown = lines.map((l) => {
-    const points = l === past.line ? picked.points : l.points.filter((p) => p.at >= picked.start && p.at < picked.end);
-    const last = points.at(-1);
-    return { ...l, points, cycle: l === past.line ? { start: picked.start, reset: picked.end } : last ? { start: last.start ?? points[0].at, reset: last.reset } : {} };
-  });
-  return { picked, shown };
-}
-function quotaHistoryCard(sub, { picked, shown }) {
-  const estimates = quotaCycleHoldsOf(sub, picked);
-  const windows = familyWindows(sub.windows).map((w) => {
-    // a pool's row is named "Gemini · 5 hours" already (poolWindows), its
-    // own name kept as window: history keeps it under pool and own name,
-    // so the row looked for "Gemini · Gemini · 5 hours" and said no
-    // reading in a cycle the curve drew (tmr11235 on X)
-    const name = w.pool ? w.pool + " · " + (w.window ?? w.name) : w.name;
-    const last = shown.find((l) => l.name === name)?.points.at(-1);
-    const base = { name: w.name, pool: w.pool, historyMissing: !last };
-    if (!last) return base;
-    // the server reckons a past whole for an account's own windows only
-    const est = w.pool || w.family ? null : estimates.windows.find((x) => x.name === w.name);
-    return { ...base, used: 100 - last.left, recordedAt: last.at,
-      holds: est?.holds, holdsWhy: est?.holdsWhy, holdsPending: estimates.pending,
-      resetsAt: new Date(Math.min(last.reset ?? picked.end, picked.end)).toISOString() };
-  });
-  const at = Math.max(...windows.filter((w) => !w.historyMissing).map((w) => w.recordedAt));
-  return { ...sub, windows, history: true, asOf: null, readAt: Number.isFinite(at) ? new Date(at).toISOString() : null };
-}
-function quotaCycleLength(c) {
-  let minutes = Math.max(1, Math.round((c.end - c.start) / 60e3));
-  const days = Math.floor(minutes / 1440); minutes %= 1440;
-  const hours = Math.floor(minutes / 60); minutes %= 60;
-  return [[days, "day"], [hours, "hour"], [minutes, "minute"]].filter(([n]) => n).map(([n, unit]) =>
-    new Intl.NumberFormat(intlLang(), { style: "unit", unit, unitDisplay: "short" }).format(n)).join(" ");
-}
+// quotaPastCycles, quotaHistoryView and quotaHistoryCard, a past cycle
+// picked, are in plugins/usage/page.js
 // the current cycle of a line: its start and its reset, the window's as
 // the card has it, else its last reading's
 function quotaCycle(l, now) {
@@ -17354,13 +17340,16 @@ function renderPanelUse() {
   const tools = el("span", "pu-tools");
   tools.append(...(copts.length ? [comp] : []), pick, el("span", "grow"), open);
   bar.append(per, tools);
-  const out = [bar, el("p", "usage-note", t("Calls through magpie or not; local rejections excluded from totals."))];
+  const none = l && !l.total && !l.day;
+  // why calls may be missing, in plugins/usage/page.js's words once it has run
+  const unread = l?.unread && (self.logUnread?.(l.unread) || "—");
+  const out = [bar, el("p", "usage-note", (unread && !none ? unread + " " : "") + t("Calls through magpie or not; local rejections excluded from totals."))];
   if (!l) {
     out.push(el("span", "skeleton pu-sk"), el("span", "skeleton pu-sk"));
-  } else if (!l.total && !l.day) {
-    const none = el("div", "pu-none");
-    none.append(el("b", "", t(panelUseProvider || panelUsePeriod !== "today" ? "No requests here" : "No requests today")), t("Every request an agent sends to magpie, and every call the agents' own session files record, is counted here."));
-    out.push(none);
+  } else if (none) {
+    const why = el("div", "pu-none", unread || "");
+    if (!unread) why.append(el("b", "", t(panelUseProvider || panelUsePeriod !== "today" ? "No requests here" : "No requests today")), t("Every request an agent sends to magpie, and every call the agents' own session files record, is counted here."));
+    out.push(why);
   } else {
     const hitRate = cacheHitOf(l);
     const tot = el("div", "pu-tot");
@@ -17514,7 +17503,9 @@ function renderPanelQuota(lazy) {
   for (const part of parts) {
     if (part.bals) { panelFrom(box, part.bals[0]).append(panelBalances(part.bals)); continue; }
     const { name, qs } = part;
-    if (qs.every((q) => zero.has(q)) && (atZero += qs.length) && !panelZeroOpen) continue;
+    // one with nothing to show keeps no used up vendor in sight
+    const none = qs.filter((q) => zero.has(q)).length;
+    if (none && qs.every((q) => zero.has(q) || quotaSilent(q)) && (atZero += none) && !panelZeroOpen) continue;
     const g = el("div", "pq-group");
     g.dataset.provider = qs[0].provider;
     const head = el("div", "pq-gh");
@@ -17712,6 +17703,12 @@ function panelQuotaCard(q, first = false) {
     const l = pqLine(quotaError(q.error, q), q, " err", q.error);
     card.append(l);
     quotaFixAt(q, l.firstChild);
+    return card;
+  }
+  // nothing told, or only windows left out (besideShown, page.js)
+  if (quotaSilent(q)) {
+    card.classList.add("norings");
+    card.append(pqLine(t("No allowance reported"), q));
     return card;
   }
   if (q.asOf) card.classList.add("stale");
@@ -17963,7 +17960,7 @@ function autoResetStatus(user, w) {
 
 // autoResetRow: that say on an account's card, each time on a line with its switch (#719, #2078).
 function autoResetRow(q, cls) {
-  if (!autoResetKept(q)) return null;
+  if (!resetsShown() || !autoResetKept(q)) return null;
   const on = autoResetOn(q);
   const row = el("div", cls + " ar-split" + (on ? " on" : ""));
   const say = el("span", "ar-say");
@@ -18024,10 +18021,10 @@ const resetInDays = (ms, s = state?.settings) => ms >= (s?.codexResetDaysLeast |
 
 // autoResetBrief: the say and its switch beside an account's name in brief (#801).
 function autoResetBrief(q) {
-  if (!autoResetKept(q)) return null;
+  if (!resetsShown() || !autoResetKept(q)) return null;
   const on = autoResetOn(q);
   const s = el("span", "acct-auto" + (on ? " on" : ""));
-  const n = resetsShown() && q.resets?.count;
+  const n = q.resets?.count;
   if (n) s.append(el("span", "acct-auto-n", "↺ " + n + " ·"));
   s.append(el("span", "acct-auto-say", t("Auto-use")), autoResetButton(q));
   const w = autoResetWhen(q);
@@ -18082,9 +18079,11 @@ function creditsFirst(q) {
 }
 const creditsSay = (q) => t(q.wallet ? "Use wallet balance:" : "Use credits:");
 
-// creditsRow: that say on an account's card, its switches beside it.
+// creditsRow: that say on an account's card, its switches beside it. Off
+// the cards when Settings takes it off (cardHide), it stays under the
+// account's ⋯; a wallet's switch is nowhere else, so its line stays
 function creditsRow(q, cls) {
-  if (!creditsKept(q)) return null;
+  if (!creditsKept(q) || !q.wallet && cls !== "acc-credits" && cardHide.includes("credits")) return null;
   const on = creditsOn(q);
   const row = el("div", cls + (on ? " on" : ""));
   const say = el("span", "ar-say");
@@ -18645,6 +18644,14 @@ function quotaWindows(sub) {
     return box;
   }
   if (sub.error) return failed();
+  // read, and nothing told, or only windows of models it doesn't serve
+  // (besideShown, page.js): said, as in the provider's row; not over the
+  // figures of a provider shown inside this card (drawBound)
+  if (!sub.windows?.length && !sub.made && !sub.bound) {
+    const e = el("div", "subscription-error", t("No allowance reported"));
+    e.append(quotaRefresh(sub));
+    return e;
+  }
   const windows = el("div", "quota-windows");
   for (const w of sub.windows) {
     const quota = el("div", "quota");
@@ -19546,7 +19553,7 @@ async function loadSettings() {
   // the state's copy too, which the other pages draw from (#1433)
   prefs = state.settings = s;
   applyFeatures(s.builtins);
-  setHold(useForApply(s));
+  setHold(import("./usefor.js").then(() => self.useForSet(s), () => {}));
   // the WebDAV setup can have been changed from outside the window (magpie
   // webdav at the terminal): the page's copy of it is dropped, so the page
   // is drawn from a fresh read. Coming back to the window is safe with a
@@ -19791,10 +19798,12 @@ let mirrorEditing = false, mirrorDraft = "", mirrorErr = "";
 // window[name] may be index.html's element of that id (#trayWindowsRow).
 // modDrawing: the draws of modules still being loaded, which a jump to a
 // row they draw (openSettingsAt) waits for
+// modWait: each one's own, by its name.
 let modDrawing = Promise.resolve();
+const modWait = {};
 function modDraw(name, load, f, e = () => {}) {
   if (typeof window[name] == "function") return f();
-  const p = load().then(f, e);
+  const p = modWait[name] = load().then(f, e);
   modDrawing = Promise.all([modDrawing, p]);
   return p;
 }
@@ -20744,10 +20753,10 @@ function telemetryRow(a) {
 const OMP_ADVISOR = ["advisor_review", "advisor_wait", "advisor_wake"], ompAdvisorKey = (f) => OMP_ADVISOR.includes(f.key), ompAdvisorHas = (a) => a.fields.some((f) => f.key === OMP_ADVISOR[0]);
 function ompAdvisorIn(list, a) {
   if (!ompAdvisorHas(a)) return;
-  const at = el("span");
+  const at = el("span"), put = () => at.replaceWith(...ompAdvisorRows(a));
   at.hidden = true;
   list.append(at);
-  import("./ompadvisor.js").then(() => at.replaceWith(...ompAdvisorRows(a)), () => {});
+  window.ompAdvisorRows ? put() : import("./ompadvisor.js").then(put, () => {});
 }
 const PREFS_GLYPH = "M2.75 4.75h10.5M2.75 11.25h10.5M5.75 3.25v3M10.25 9.75v3";
 let agentPrefRowEls = null;
@@ -20760,22 +20769,26 @@ function homeAgentPrefRows() {
   for (const r of agentPrefRowEls) if (!r.isConnected) box.append(r);
 }
 
+// agentRowsIn: every row an agent's settings hold is there and drawn:
+// Codex's background compaction is Settings' own, drawn once its script is in
+const agentRowsIn = (read) => Promise.all([read && loadSettings(), import("./agentrows.js")]).then(() => modWait.drawCodexAsync);
 // openAgentPrefs: the agent's own settings in a sheet, as the Manage
 // agents one opens; the settings read first, so it opens on what is set
 async function openAgentPrefs(a) {
   const ids = agentPrefsOf(a);
   if (!ids) return;
-  // its masking among them too (agentmask.js)
-  try { await Promise.all([loadSettings(), a.wired && !window.agentMaskPref && import("./agentmask.js")]); } catch (e) { return statusErr(e); }
+  // every row of it too (agentrows.js), so it opens whole
+  try { await agentRowsIn(true); } catch (e) { return statusErr(e); }
   homeAgentPrefRows();
   const ed = el("div", "editor agent-prefs");
   const head = el("div", "ehead");
   head.append(el("b", "", t("{agent} settings", { agent: a.name })));
   const list = el("div", "list prefs");
   for (const id of ids) list.append($("#" + id));
-  agentCompactIn(list, ids, a);
   if (a.telemetry) list.append(telemetryRow(a));
   ompAdvisorIn(list, a);
+  // last, as in Details
+  agentCompactIn(list, ids, a);
   const bar = el("div", "bar");
   const done = el("button", "primary", t("Done"));
   done.type = "button";
@@ -21149,109 +21162,6 @@ function renderReplies(s, keep) {
   rl.replaceChildren(f, a, k, $("#busyLoadRow"), $("#contextCapRow"));
   modDraw("fallbackAllFill", () => import("./fallbackall.js"), () => fallbackAllFill(rl, s, keep));
   modDraw("keepHeldRow", () => import("./keepheld.js"), () => keepHeldRow($("#modelsMoreList"), s, keep));
-}
-
-// REDACT_KINDS are redact.Categories as Settings lists them: id, name,
-// what it finds, and whether it is masked until the user chooses (a Go test
-// holds the ids and the defaults to redact's). The ones in nearly every
-// coding request (the agent's folder, logs, configs) are off.
-const REDACT_KINDS = [
-  ["ssn", "Social Security numbers", "US SSNs, in the ranges that are given out", true],
-  ["passport", "Passport numbers", "After the word passport, 护照 or パスポート", true],
-  ["iban", "IBANs", "Bank account numbers whose checksum adds up", true],
-  ["birthday", "Birthdays", "A date after birthday, DOB, born or 生日; a date alone stays", true],
-  ["mac", "MAC addresses", "A network card's hardware address", true],
-  ["serial", "Serial numbers", "After S/N, Serial or 序列号", true],
-  ["uscc", "China's Unified Social Credit Codes", "Labeled 18-character business codes with a valid checksum", false],
-  ["home", "User name in home folders", "The name in /Users/name, /home/name and C:\\Users\\name. Off by default: agents send their folder with every request", false],
-  ["userhost", "User and computer names", "user@host in a shell prompt or an ssh command, and hostname or user lines", false],
-  ["ip", "Public IP addresses", "Private, local and documentation addresses stay. Off by default: logs and configs are full of them", false],
-  ["bucket", "Cloud storage buckets", "The bucket in s3://, gs://, oss://, cos:// and storage URLs; the path in it stays", false],
-];
-
-// renderRedact: what the gateway masks before a request goes to a vendor —
-// secrets, personal data, the user's own words — and puts back in what the
-// vendor answers. The page says it in three parts under what masking did
-// (Insights › Masking): how it is found (the local model first, then the
-// rules), what to mask, what is shared.
-function renderRedact(s, keep) {
-  const box = $("#redactList"), find = $("#findList"), share = $("#shareList");
-  box.replaceChildren();
-  find.replaceChildren();
-  share.replaceChildren();
-  // masking's one switch (plugins/redact/settings.js) and what it did
-  $("#maskMasterList")?.replaceChildren();
-  featOff(box, s, "redact", t("Nothing is masked until it is on. Choosing anything to mask below turns it on"));
-  const rowIn = (into, name, sub, ...tools) => {
-    const r = el("div", "row pref");
-    const who = el("div", "who");
-    who.append(el("div", "name", name), el("div", "sub", sub));
-    const val = el("div", "val");
-    val.append(...tools);
-    r.append(who, val);
-    into.append(r);
-    return r;
-  };
-  const row = (...a) => rowIn(box, ...a);
-  const onOff = (on, fn) => segs([["off", t("Off")], ["on", t("On")]], on ? "on" : "off", (v) => fn(v === "on"));
-  row(t("Mask secrets"), t("API keys, private keys, tokens and passwords go to vendors as placeholders, and come back as they were"),
-    onOff(s.redact, (redact) => savePrefs({ ...keep, redact })));
-  if (s.redact) row(t("Keep a key's form"), t("A key goes as a made-up one of the same form (sk_… stays sk_…), not a placeholder, and comes back as it was"),
-    onOff(s.redactShape, (redactShape) => savePrefs({ ...keep, redactShape }))).id = "redactShapeRow";
-  row(t("Mask personal data"), t("Emails, phone numbers, ID and bank card numbers too. Turning it on turns on Hide accounts as well"),
-    onOff(s.redactPersonal, (redactPersonal) => {
-      if (redactPersonal) window.hideAccounts?.set(true, true);
-      savePrefs({ ...keep, redactPersonal });
-    }));
-  if (s.redactPersonal) for (const [id, name, sub, on] of REDACT_KINDS) {
-    const kinds = s.redactKinds || {};
-    const r = el("div", "row pref redact-kind");
-    r.dataset.redact = id;
-    const who = el("div", "who");
-    who.append(el("div", "name", t(name)), el("div", "sub", t(sub)));
-    const val = el("div", "val");
-    val.append(onOff(kinds[id] ?? on, (v) => savePrefs({ ...keep, redactKinds: { ...kinds, [id]: v } })));
-    r.append(who, val);
-    box.append(r);
-  }
-  row(t("Masked words in any case"), t("A word also matches in other capitals: Nightjar masks NIGHTJAR and nightjar too"),
-    onOff(s.redactWordsAnyCase, (redactWordsAnyCase) => savePrefs({ ...keep, redactWordsAnyCase }))).id = "redactWordsAnyCaseRow";
-  row(t("Whole words only"), t("A word is not masked inside a longer one: ABC masks ABC and 'ABC' but not XABCD, and 123456 not 0.123456"),
-    onOff(s.redactWordsWhole, (redactWordsWhole) => savePrefs({ ...keep, redactWordsWhole }))).id = "redactWordsWholeRow";
-  renderRedactRules(s, row);
-  renderMaskActions(s);
-  modDraw("renderMaskTry", () => import("./masktry.js"), () => renderMaskTry(s));
-  // masking turned off as a whole (maskingOff) masks nothing, as masking.Live
-  const masking = !s.maskingOff && (s.redact || s.redactPersonal);
-  const why = t("Turn on Mask secrets or Mask personal data first");
-  privacyModelRow(find, masking ? "" : why);
-  const always = el("span", "static-pill" + (masking ? " on" : ""), masking ? t("Always on") : t("Off"));
-  rowIn(find, t("Rules"), masking ? t("Keys, tokens, emails and numbers whose checksum adds up: patterns that are certain, checked on every request") : why, always).id = "maskRulesRow";
-  if (window.hideAccounts) rowIn(share, t("Hide accounts"), t("Email addresses, account names, and the names and addresses you gave providers are blurred on every page, for a screenshot to share"),
-    onOff(window.hideAccounts.on(), (on) => { window.hideAccounts.set(on); renderSettings(); }));
-  // what the last requests said, on Routing and Gateway (llxth1 on X);
-  // off, the gateway keeps none of it (gateway/request_text.go). In
-  // gateway mode off unless turned on here (TuChuan9527 on X)
-  rowIn(share, t("Show request content"), t("What the last requests said, on the Routing and Gateway pages, kept in memory only. Off, magpie keeps none of it"),
-    onOff(!s.requestTextHidden, (on) => savePrefs({ ...keep, hideRequestText: !on, showRequestText: on }))).id = "hideRequestTextRow";
-  rowIn(share, t("Turn off telemetry for all agents"), t("Over each agent's own Telemetry switch, an agent found later too"),
-    onOff(s.agentTelemetryOff, (off) => writingPrefs(api("settings/agent-telemetry", { off })).then((ns) => {
-      prefs = state.settings = ns;
-      // as an agent's own switch says (telemetryRow): read when it starts
-      status(ns.refused || t("Takes effect when each agent next starts"), ns.refused ? "err" : "ok");
-      renderSettings();
-      refreshAfterSync();
-    }, settingsErr))).id = "agentTelemetryAllRow";
-  rowIn(share, t("Count me as a user"), t("Once a day, a random id for this computer with magpie's version and system"),
-    onOff(!s.noStats, (on) => savePrefs({ ...keep, noStats: !on })));
-  if (!s.noStats) rowIn(share, t("Share the agents, providers, models and plugins I use"), t("With it, by magpie's own ids: which and how many (your own provider is “custom”), and Plugins page and partner counts. To usemagpie.ai: which of Discover's plugins and market MCP servers are here, and shared groups, rules and instructions you imported. No names, addresses, accounts, keys or usage"),
-    onOff(!s.noUsageStats, (on) => savePrefs({ ...keep, noUsageStats: !on })));
-  if (!featureHides($('#nav button[data-view="masking"]'))) {
-    const open = el("button", "", t("Open"));
-    open.type = "button";
-    open.onclick = () => openMaskRecord(0);
-    rowIn($("#maskMasterList") || box, t("What was masked"), t("Each request masking changed, what the vendor saw, and how, on Insights › Masking"), open).id = "maskWhatRow";
-  }
 }
 
 // ---------- what masking swapped (maskrec) ----------
@@ -21735,6 +21645,7 @@ function savePrefs(body) {
       // reads a check-in at 09:00 in UTC+8 at 09:00 there (plugins#1346)
       prefs = await api("settings", { ...prefsKeep(prefs), ...change, clockZone: Intl.DateTimeFormat().resolvedOptions().timeZone });
       if (state) state.settings = prefs;
+      await wordsFor(prefs.lang); // a language just picked
     } catch (e) {
       failed = true;
       statusErr(e);
@@ -21770,7 +21681,7 @@ const FRAMES = 3, FRAMES_MS = 2000, SHUT = { n: 0, cap: 0 };
 let frameNo = 0, counting = false, purposeFrames = SHUT, flingFrames = SHUT;
 const frameWin = () => ({ n: frameNo + FRAMES, cap: performance.now() + FRAMES_MS });
 const frameOpen = (w) => frameNo < w.n && performance.now() < w.cap;
-const frameTicks = () => { frameNo++; counting = frameOpen(purposeFrames) || frameOpen(flingFrames); if (counting) requestAnimationFrame(frameTicks); };
+const frameTicks = () => { frameNo++; counting = [purposeFrames, flingFrames, modalPin?.frames ?? SHUT].some(frameOpen); if (counting) requestAnimationFrame(frameTicks); };
 const countFrames = () => { if (!counting) { counting = true; requestAnimationFrame(frameTicks); } };
 // the reader's window is open: their scroll is theirs
 const readerTurn = () => performance.now() < purposeUntil || frameOpen(purposeFrames);
@@ -21790,6 +21701,11 @@ function arrived(v) {
   readerLeaves(v);
   purposeUntil = performance.now(); purposeFrames = SHUT;
 }
+// cutOff: some of x is above or below what v shows
+function cutOff(x, v) {
+  const r = x.getBoundingClientRect(), b = v.getBoundingClientRect();
+  return r.top < b.top || r.bottom > b.bottom;
+}
 const SCROLL_KEYS = new Set(["PageUp", "PageDown", "Home", "End", "ArrowUp", "ArrowDown", " "]);
 // Enter/Space can move focus to another field (opening a form, or validation).
 // Reveal that field only when the keyboard action moved it out of sight.
@@ -21801,8 +21717,7 @@ function keyboardFocus(e) {
     if (focused === before) return;
     const v = focused?.closest(".view");
     if (!v || v.hidden) return;
-    const r = focused.getBoundingClientRect(), b = v.getBoundingClientRect();
-    if ((r.top < b.top || r.bottom > b.bottom) && scrollOnPurpose(e, 400)) focused.scrollIntoView({ block: "nearest" });
+    if (cutOff(focused, v) && scrollOnPurpose(e, 400)) focused.scrollIntoView({ block: "nearest" });
   }));
 }
 // A wheel or touch may scroll before the page hears of it: what was put back
@@ -21990,9 +21905,9 @@ function backToReader(v) {
   // unless the reader scrolled it away (scrolledFrom): else a middle press's
   // button, left behind by the autoscroll, pulled the page back to it.
   const f = document.activeElement;
-  if (f && f !== document.body && f !== scrolledFrom.get(v) && v.contains(f)) {
-    const r = f.getBoundingClientRect(), b = v.getBoundingClientRect();
-    if (r.bottom > b.bottom || r.top < b.top) { readerScrolls(1000); guardUntil = purposeUntil; f.scrollIntoView({ block: "nearest" }); }
+  if (f && f !== document.body && f !== scrolledFrom.get(v) && v.contains(f) && cutOff(f, v)) {
+    readerScrolls(1000); guardUntil = purposeUntil;
+    f.scrollIntoView({ block: "nearest" });
   }
 }
 // A load come in puts the view back where the reader left it, a redraw
@@ -22184,6 +22099,19 @@ for (const v of document.querySelectorAll(".view")) {
 addEventListener("scroll", () => import("./scrollends.js"), { capture: true, passive: true, once: true });
 
 let settingsLoad = Promise.resolve(); // show()'s read of Settings, for openSettingsAt
+// WebKit keeps the style of every element of a page each time the page is
+// shown, and lets none go until a style sheet changes: 1 to 2 MB a switch,
+// for as long as the window lives. A rule nothing matches, put in and taken
+// out once the page rests after some switches, lets them go (~13 ms). What
+// moves on it goes on.
+let switches = 0, stylesRest, spareSheet;
+function letStylesGo() {
+  switches = 0;
+  spareSheet ||= document.head.appendChild(document.createElement("style")).sheet;
+  spareSheet.insertRule("magpie-none{}", 0);
+  spareSheet.deleteRule(0);
+  document.body.offsetWidth; // now: a page out of sight never draws
+}
 async function show(v) {
   const jump = jumpNext;
   jumpNext = false;
@@ -22235,6 +22163,8 @@ async function show(v) {
   if (v === "settings") $("#prefs").setAttribute("aria-current", "page"); else $("#prefs").removeAttribute("aria-current");
   navSubs();
   for (const id of ["agents", "providers", "plugins", "settings", ...magpie.pages()]) $("#view-" + id).hidden = v !== id;
+  clearTimeout(stylesRest);
+  if (++switches >= 8) stylesRest = setTimeout(letStylesGo, 2e3);
   // the room in the title bar, on the page's head too (app.js tools)
   if (mode === "window" && sideNav()) self.sideTools?.();
   // back to where the reader was in it, and again once it has what it loads
@@ -22319,6 +22249,8 @@ function applyFeatures(list) {
   for (const f of list) if (f.schema) magpie.configure(f.id, f.config);
   const off = new Set(list.filter((f) => !f.on).map((f) => f.id));
   if (off.size === featuresOff.size && [...off].every((id) => featuresOff.has(id))) return;
+  // the pages of what comes on (usefor.js)
+  self.useForCame?.(list);
   featuresOff = off;
   featureStyle();
   if (mode === "panel" && panelTab !== "agents") setPanelTab(panelTab); // its tab may be gone
@@ -22535,7 +22467,7 @@ async function refreshPage(kind) {
       await magpie.call("usage", "reload");
       return t("Usage refreshed");
     case "allowances":
-      await loadQuotas("all");
+      await quotasAll();
       return t("Allowances refreshed");
     case "requests":
       await loadPanelUse();
@@ -22543,7 +22475,11 @@ async function refreshPage(kind) {
   }
   state = await api("sync", {});
   renderAgents();
+  // a provider of several keys is read when each of them is (#9997)
+  const missed = [...state.unread || [], ...(state.partly || []).map((p) => `${p.name} (${t("{n} of {m} keys", { n: p.unread, m: p.keys })})`)];
   if (providers) await loadProviders();
+  // a list not read stays the one it was (#7026)
+  if (missed.length) return [t("Model lists refreshed, {n} not read: {names}", { n: missed.length, names: missed.join(t(", ")) }), "warn", 9000];
   return t("Model lists refreshed");
 }
 syncTitle();
@@ -22554,7 +22490,8 @@ $("#sync").onclick = async () => {
   b.classList.add("spin");
   const kind = refreshKind();
   try {
-    status(await refreshPage(kind), "ok");
+    const done = await refreshPage(kind);
+    Array.isArray(done) ? status(...done) : status(done, "ok");
   } catch (e) {
     status(kind === "models" ? t("Sync failed: {e}", { e: e.message }) : e.message, "err");
   } finally {
@@ -22645,14 +22582,20 @@ matchMedia(PHONE_NAV).addEventListener?.("change", () => { layoutNav(); fitTop()
 // the magpie, and Update becomes its arrow; narrower still, the tabs stop
 // centring and take the room between, and at the narrowest they draw in,
 // further still when they don't fit (the 560px window at 150%).
+// The middle has room for them when it also holds one mark, Update's arrow
+// or the busy one (each as wide as an icon), up or not or still opening: one
+// coming or going put the tabs halfway or back, 97px apart (煮酒 on Discord).
 function fitTop() {
-  const top = $(".top"), nav = $("#nav"), brand = $(".brand"), actions = $(".actions"), st = $(".side-top");
+  const top = $(".top"), nav = $("#nav"), brand = $(".brand"), actions = $(".actions"), st = $(".side-top"), c = top.classList;
+  // Find goes first: ⌘K and Settings' own box still reach it; the tabs closer
+  // together are tried in the middle (#442) before they go in the row
+  const steps = ["spare", "tight", "cramped", "inrow", "crowded", "packed"];
   st?.classList.remove("tight");
   st?.classList.toggle("tight", st.scrollWidth > st.clientWidth);
   // a phone's browser: the tabs have a row of their own (app.css), at their size;
   // and beside the sidebar the header holds only where the reader is and the icons
-  if (phoneWeb() || sideNav()) { top.classList.remove("spare", "tight", "cramped", "inrow", "crowded", "packed"); return; }
-  const fits = () => {
+  if (phoneWeb() || sideNav()) { c.remove(...steps); return; }
+  const fits = (held = 0) => {
     const a = actions.getBoundingClientRect();
     // the buttons sit against the padding; under a page zoom (the text size)
     // their edge can measure a hair past it, which isn't running off (#457)
@@ -22662,22 +22605,15 @@ function fitTop() {
       : top.getBoundingClientRect().left + parseFloat(getComputedStyle(top).paddingLeft);
     if (!nav?.offsetParent) return left + 8 <= a.left;
     const n = nav.getBoundingClientRect();
-    return left + 8 <= n.left && n.right + 8 <= a.left;
+    return left + 8 <= n.left && n.right + 8 + held <= a.left;
   };
-  top.classList.remove("spare", "tight", "cramped", "inrow", "crowded", "packed");
-  if (fits()) return;
-  // Find goes first: ⌘K and Settings' own box still reach it
-  top.classList.add("spare");
-  if (fits()) return;
-  top.classList.add("tight");
-  if (fits()) return;
-  // the tabs closer together are tried in the middle first (#442)
-  top.classList.add("cramped");
-  if (fits()) return;
-  top.classList.add("inrow");
-  if (fits()) return;
-  top.classList.add("crowded");
-  if (!fits()) top.classList.add("packed");
+  const wide = (q) => $(q).getBoundingClientRect().width;
+  c.remove(...steps);
+  c.add("spare", "tight", "cramped");
+  const middle = fits($("#pageBusy").hidden ? Math.max(0, wide("#prefs") - wide(".update-wrap")) : 0);
+  c.remove(...steps);
+  let i = 0;
+  while (i < 6 && !((i > 3 || middle) && fits())) c.add(steps[i++]);
 }
 const topFit = new ResizeObserver(fitTop);
 for (const e of [".top", ".brand", ".actions"]) topFit.observe($(e));
@@ -23348,8 +23284,10 @@ import("./plugindot.js").catch(() => {});
 // the accounts the API's answers named (noteAccounts).
 const accountNames = new Set();
 // words no account is named, lest each is hidden: "api key", "signed in"
-// (and "(2)") name a plugin's nameless account (pluginLabels, outloudvi)
-const NOT_ACCOUNTS = new Set(["default", "own", "desktop", "account", "main", "local", "unknown", "none", "free", "pro", "api key", "signed in"]);
+// (and "(2)") name a plugin's nameless account (pluginLabels, outloudvi).
+// magpie's own name is on every page: an account, a sync or proxy user or a
+// provider called just that hides none of them (chen on Discord)
+const NOT_ACCOUNTS = new Set(["magpie", "default", "own", "desktop", "account", "main", "local", "unknown", "none", "free", "pro", "api key", "signed in"]);
 // one letter is a name past ASCII only: 他 (Shinji_Zl), never "a"
 const nameLike = (s) => [...s].length > 1 || /^(?!\p{ASCII})\p{L}$/u.test(s);
 function noteAccount(s) {
@@ -23361,8 +23299,10 @@ function noteAccount(s) {
 // addresses they gave it (/api/providers' hideWords, canlee886 on X),
 // hidden with the accounts on every page, labels too. The server leaves
 // out a name of vendors' words alone ("Opencode"), which says whose plan
-// a row is (chen in #help). providerWordsRead: a list of providers was read.
-const providerWords = new Set();
+// a row is (chen in #help). Each word maps to whether it is a name (or the
+// id made from it), which hideNames leaves in sight, or an address.
+// providerWordsRead: a list of providers was read.
+const providerWords = new Map();
 let providerWordsRead = false;
 // noteAccounts: an answer's user, account, route account (kind account),
 // or an API key as shown, masked: a provider's, a search vendor's, a
@@ -23376,9 +23316,10 @@ function noteAccounts(x, depth = 0) {
   if (Array.isArray(x)) { for (const v of x) noteAccounts(v, depth + 1); return; }
   if (Array.isArray(x.providers) && Array.isArray(x.presets)) providerWordsRead = true;
   if (Array.isArray(x.hideWords)) for (const w of x.hideWords) {
-    const v = typeof w == "string" && w.trim();
-    if (!v || !nameLike(v) || /[\n\r]/.test(w) || providerWords.has(v)) continue;
-    providerWords.add(v);
+    const v = typeof w == "string" && w.trim(), name = v === x.name?.trim() || v === x.id;
+    // known already, unless what was an address is a provider's name too
+    if (!v || !nameLike(v) || /[\n\r]/.test(w) || providerWords.get(v) >= name) continue;
+    providerWords.set(v, name);
     // learnt while hidden: what is drawn already is hidden afresh, once
     clearTimeout(noteAccounts.again);
     noteAccounts.again = setTimeout(() => window.hideAccounts?.again());
@@ -23433,6 +23374,13 @@ window.noteAccounts = noteAccounts;
     return [...all].filter((n) => nameLike(n) && !IS_EMAIL.test(n) && !/^[•*]+$/.test(n) && !not.has(n.toLowerCase().replace(/ \(\d+\)$/, ""))).sort((a, b) => b.length - a.length);
   }
   let findKey = null, find = EMAIL, lean = EMAIL;
+  // whether the names the user gave providers are hidden too: some name
+  // one for an account or a resource (canlee886 on X), some need it to tell
+  // their providers apart on a shared screen (Jiabubu on Discord). Their
+  // addresses hide either way
+  const NAMES = "magpie.maskNames";
+  let hideNames = true;
+  try { hideNames = localStorage.getItem(NAMES) !== "0"; } catch {}
   // whole, not its address: Kiro's "a@b.c (GitHub)" (outloudvi); the
   // longest first, a provider's word and an account's together
   const at = (n) => n.includes("@"), byLength = (a, b) => b.length - a.length;
@@ -23441,7 +23389,8 @@ window.noteAccounts = noteAccounts;
   // a provider's own word; lean is a label's, an address and a provider's
   // own word, never an account's name (#3656)
   function finder() {
-    const own = [...providerWords], ns = [...new Set([...names(), ...own])].sort(byLength), key = ns.join("\n");
+    const own = [...providerWords].filter(([w, name]) => low(w) !== "magpie" && (hideNames || !name)).map(([w]) => w);
+    const ns = [...new Set([...names(), ...own])].sort(byLength), key = own.length + "\n" + ns.join("\n");
     if (key !== findKey) {
       findKey = key;
       find = pattern(ns);
@@ -23481,8 +23430,11 @@ window.noteAccounts = noteAccounts;
   const PII_ATTRS = [["title", "piiTitle"], ["placeholder", "piiPlaceholder"]];
   const OBS = { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ["title", "placeholder"] };
   const SKIP = new Set(["SCRIPT", "STYLE", "OPTION", "TEXTAREA"]);
-  // a demo's made-up text (data-no-pii) is never hidden (outloudvi)
-  const KEEP = "[data-no-pii]";
+  // a demo's made-up text (data-no-pii) is never hidden (outloudvi), nor
+  // what a page is called, a plugin's too: its tab, its frame, the header
+  // (but for the provider named after Providers there), a list of pages
+  // (.page-name; light-cheng's account is named Light, #10475)
+  const KEEP = "[data-no-pii], #nav > [data-view], #pageTitle, .page-name, .plugin-frame, #crumb > :not(.crumb-up ~ b)";
   // Sessions and Context come from the agents' logs, which name no account:
   // only an address is hidden there (#1973, a project lingting-react-ui)
   const NAMELESS = "#sessionsPane, #contextPane";
@@ -23670,9 +23622,19 @@ window.noteAccounts = noteAccounts;
     page: () => { if (cur().on !== masked) page(cur().on); },
     // a provider's word learnt while hidden (providerWords)
     again: () => { if (masked) page(true); },
+    // whether providers' names hide with the accounts; on given, set
+    names: (on) => {
+      if (on !== undefined) {
+        hideNames = on;
+        try { localStorage.setItem(NAMES, on ? "1" : "0"); } catch {}
+        if (masked) page(true);
+      }
+      return hideNames;
+    },
   };
   // turned in the window: the tray panel (or another window) follows
   window.addEventListener("storage", (e) => {
+    if (e.key === NAMES) { hideNames = e.newValue !== "0"; if (masked) page(true); }
     const s = sw.find((x) => x.k === e.key);
     if (!s) return;
     s.c = e.newValue;

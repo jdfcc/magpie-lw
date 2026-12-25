@@ -353,6 +353,18 @@ further (`State.Since`), unless a range is picked.
   and the row says how many (`State.Left`) (`TestBacklogReadAtOnce`,
   `TestStopEndsTheRun`). Before, every run read 10, and 400 took 40
   hours (RealZeroP27 on X).
+- An agent magpie learns to read after someone switched this on (`later`:
+  dsh, Cline, Droid, Alma) doesn't have all its old conversations sent on the update. It
+  starts as learning itself does when first switched on: the last seven
+  days before the first run that could read it (`State.From`,
+  `startLater`), whatever range was picked before, for the hourly run and
+  Read now alike. A range picked after it, or switching off and on, looks
+  back on it as far as on every agent (`State.start`)
+  (`TestAgentReadableLaterStartsAWeekBack`, `TestLaterAgentInANewStart`).
+  An agent added to `sessions.HasTranscript` is added to `later` in the
+  same commit (`TestEveryReadableAgentHasAStart`). Consent, masking and
+  routing are the same for every agent: there is one switch, off until
+  switched on, and one request path (below).
 - State is `distill.json` beside the `memory` folder (`memdistill.Path`):
   the switch, the model, the reasoning level, the range, Keep, the
   conversations done, and the last run's time, counts, error and how
@@ -462,7 +474,29 @@ further (`State.Since`), unless a range is picked.
   (`sessions.HasTranscript`); `noTranscriptYet` in sessions' tests names
   the agents listed without one. Hermes Agent was one until its rows were
   read (`hermesTranscript`, every profile's `state.db`; CFK on Discord,
-  `TestHermesSessionsRead`).
+  `TestHermesSessionsRead`). DeepSeek Harness, the CLI and the Desktop
+  app, was one until `dshTranscript` (`transcript_dsh.go`; lcc580 on X,
+  Desktop 0.3.0-rc4, `TestDshSessionsRead`): the Sessions page listed its
+  files, packed ones (`session.v4.jsonl.zstd`) too, and nothing read
+  their words. A dsh event says who wrote a message (`source.kind`):
+  `user` is the user's, a relayed one (`agent-message`, `team-message`,
+  `im`) or one typed by a reader of a shared session is someone else's
+  (`Part.By`), and every other kind is dsh's own, context
+  (`TestDshTranscript`, `TestDshTranscriptOthersWords`).
+  Cline followed (`clineTranscript`, `TestClineTranscript`): a message's
+  `metadata` (`kind`, `displayRole`, `displayOnly`, `userRunSpan`) says
+  which ones Cline wrote as the user, and a prompt's words stand in
+  `<user_input>`, apart from the notices beside them (`clineTyped`).
+  Droid followed (`droidTranscript`, `TestDroidTranscript`): a message it
+  keeps from its own views (`visibility`, `isUserVisible`,
+  `hiddenFromUserViews`, a hook's) is context, as are the tags it puts in
+  a prompt (`droidTags`), and one from another session, `droid exec` or
+  an automation (`sender`, `userMessageSource`) is not the user's
+  (`droidBy`).
+  Alma followed (`almaTranscript`, `TestAlmaTranscript`), the last one
+  named there: the messages its thread shows (`metadata.activePath`), a
+  turn no person took told by Alma's own rule (`almaBy`), and what it
+  wrote before a message from a chat split off as context (`almaTyped`).
 - A turn counts by what the user said, a user `text` part. WorkBuddy
   (and WorkBuddy AI, CodeBuddy Code) writes each turn as one block, its
   `<system-reminder>` context and then the words in `<user_query>`, in
@@ -534,6 +568,17 @@ further (`State.Since`), unless a range is picked.
   `TestSideCallOffThatThinksIsRemembered`,
   `TestSideCallOffRefusedIsRemembered`,
   `TestSideCallChatNoneRefusedIsRemembered`, `TestSideCallWaitIsBounded`).
+  The nightly tidy's requests name how large a reply their memories need
+  (`memdistill.ReplyRoom`, under Dreaming), and every try but the last
+  one, thinking off after a picked level, has at least that
+  (`gateway.WithSideRoom`), held to the model's known output (`SideRoom`)
+  and with as much longer to answer (`sideWaitFor`, 281s for 19200). A
+  provider that turns the larger limit away with no figure is asked at
+  the usual one (`SideRoomRefused`), and a model that spent it at a
+  picked level and then answered with thinking off isn't given it at a
+  picked level again in that process (`SideRoomSpent`,
+  `TestTidyRoomSpentAtALevelIsRemembered`). The other calls ask what they
+  did.
   An artifact page's sample (`WithSideEffort`) keeps its room on every
   API, as it has no second try; Image recognition and the searcher keep
   their own levels (`askVisionWith`, `searchEffort`).
@@ -656,7 +701,8 @@ off until switched on under Memory → Tidy up every night.
 
 - Due once a day from 03:00 local (`DreamHour`), never before the first
   03:00 after it was switched on (`Dreams`, `TestDreamsOnceANight`). `Keep`
-  runs it after the hourly distill run; Tidy now runs it at once. It
+  runs it after the hourly distill run, reading conversations on or off
+  (`TestKeepTidiesWithReadingOff`); Tidy now runs it at once. It
   shares distillation's model, run lock and `distill.json`.
 - What is sent: the code finds what may say the same thing and the
   model judges only that (#8815, ApocalypseYun). Before, each scope went
@@ -730,8 +776,36 @@ off until switched on under Memory → Tidy up every night.
   it keeps claude-mem's dates, so it would be archived unseen. Undo keeps
   a merged memory whose member was removed since: it is all that is left
   of it (`TestUntidyKeepsAMergeWhoseMemberWasPruned`).
-- A failed request changes nothing and is kept to show
-  (`TestDreamFailureChangesNothing`).
+- The reply limit follows the memories shown, 160 tokens each
+  (`replyPerNote`): 19200 for 120. Thinking is spent comparing them and
+  counts against it. 120 took gzoldou's MiniMax-M3.1-Flash 15447 tokens at
+  `low`, 129 a memory, 14869 of them thinking (#10705), so at 4096, then
+  8192, every request was cut and no tidy ever finished
+  (`TestTidyOfManyNotesIsAskedOnce`). It isn't the model's maximum:
+  glm-5.4 and others think until they are stopped (#8874), and spend all of
+  whatever they are given (`TestTidyThatNeverAnswersIsBounded`). Fewer
+  memories a request would need less, but more requests of the 20 a night,
+  and nobody has measured that the thinking shrinks with them. That one
+  measurement is all the figure stands on. Around it, not measured: a tidy
+  of few memories has 8192 (`leastReply`), and memories longer than those
+  were (400 bytes each, `usualNote`) count by their text, so fewer go in a
+  request and none has more than 19200
+  (`TestDreamReplyRoomFollowsTheNotes`).
+- A request cut with nothing said, or out of time (`Cut`), is left for the
+  next night and the rest go on; what they answered stands
+  (`TestDreamCutLeavesTheRest`). A second one ends the night's asking. When
+  nothing was answered, the error is kept to show and the nightly tidy is
+  left for a night, then 2, 4 and 7 while it ends so again
+  (`State.DreamCut`, in distill.json;
+  `TestDreamCutIsLeftLongerEachTime`): before, it was asked again every
+  hour, and cut every hour. It starts again from a night with another
+  model or level, when over half of the memories it would show are others,
+  or after Tidy now (`TestDreamCutStartsAgain`). The page then says the
+  model ran out of room or time, in place of the error (`DreamSpent`).
+- A request that fails any other way (a 429, an outage) changes nothing,
+  is kept to show and is tried on the next hourly tick
+  (`TestDreamFailureChangesNothing`). It doesn't make the wait after a cut
+  one longer (`TestDreamFailureDoesNotLengthenTheWait`).
 - What the last tidy did is kept in `distill.json` (`changes`). Undo puts
   it back once (`Untidy`), leaving what the user changed since: a memory
   they brought back or archived, or a merged one they edited

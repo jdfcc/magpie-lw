@@ -95,6 +95,10 @@ type State struct {
 	// Since is when it was switched on or the range picked, less the
 	// range: older sessions aren't read. Zero with All
 	Since time.Time `json:"since,omitzero"`
+	// From is Since for each agent magpie learned to read later (later):
+	// Since as switched on or ranged since, else Back from the first run
+	// that could read it (startLater)
+	From map[string]time.Time `json:"from,omitempty"`
 	// Done is each read session's last turn when it was read, by
 	// agent/id
 	Done map[string]time.Time `json:"done,omitempty"`
@@ -127,9 +131,14 @@ type State struct {
 	DreamSince time.Time `json:"dreamSince,omitzero"`
 	// the last tidy that went through: when, with which model, and what it
 	// changed, undone or not; DreamError is what stopped the last one tried
-	Dreamt     time.Time       `json:"dreamt,omitzero"`
-	DreamModel string          `json:"dreamModel,omitempty"`
-	DreamError string          `json:"dreamError,omitempty"`
+	Dreamt     time.Time `json:"dreamt,omitzero"`
+	DreamModel string    `json:"dreamModel,omitempty"`
+	DreamError string    `json:"dreamError,omitempty"`
+	// DreamSpent: DreamError is the model having said nothing (Cut), which
+	// the page says in its own words. DreamCut is how long the nightly
+	// tidy leaves such a one, nil once a tidy goes through
+	DreamSpent bool            `json:"dreamSpent,omitempty"`
+	DreamCut   *CutTidy        `json:"dreamCut,omitempty"`
 	Changes    []memory.Change `json:"changes,omitempty"`
 	Undone     bool            `json:"undone,omitempty"`
 	// Tidied is when the model was last shown each group of memories
@@ -282,6 +291,46 @@ func since(days int, t time.Time) time.Time {
 	return t.Add(-time.Duration(days) * 24 * time.Hour).UTC()
 }
 
+// later are the agents whose conversations magpie read as text only after
+// learning from them was there. Someone who had it on then agreed to it
+// without them, and may have a year of their sessions: those aren't sent
+// on an update. Such an agent starts as learning itself does, with the
+// last Back, whatever range was picked before it; picking a range, or
+// switching off and on, after it takes the older ones too.
+var later = []string{"dsh", "cline", "droid", "alma"}
+
+// start is reading switched on, or a range picked, now: every agent
+// readable is looked back on as far as the range says.
+func (s *State) start() {
+	s.Since = since(s.Days, now())
+	s.From = map[string]time.Time{}
+	for _, a := range later {
+		s.From[a] = s.Since
+	}
+}
+
+// startLater gives each agent of later with no start of its own one, Back
+// from now: s was switched on in a magpie that couldn't read it.
+func (s *State) startLater() {
+	for _, a := range later {
+		if _, ok := s.From[a]; ok {
+			continue
+		}
+		if s.From == nil {
+			s.From = map[string]time.Time{}
+		}
+		s.From[a] = since(0, now())
+	}
+}
+
+// from is the oldest a session of agent's read may be.
+func (s State) from(agent string) time.Time {
+	if at, ok := s.From[agent]; ok {
+		return at
+	}
+	return s.Since
+}
+
 // Set switches distilling on or off and picks its model ("" automatic).
 // Switched on from off, it looks back the range picked (Back by default)
 // from now; switched off, the run going stops.
@@ -291,7 +340,7 @@ func Set(on bool, model string) (State, error) {
 	}
 	return change(func(s *State) {
 		if on && !s.On {
-			s.Since = since(s.Days, now())
+			s.start()
 		}
 		s.On, s.Model = on, strings.TrimSpace(model)
 	})
@@ -308,7 +357,8 @@ func SetRange(days int) (State, error) {
 		if days == 7 {
 			days = 0 // Back, kept as before a range could be picked
 		}
-		s.Days, s.Since = days, since(days, now())
+		s.Days = days
+		s.start()
 	})
 }
 
@@ -386,6 +436,7 @@ func runUpTo(ctx context.Context, auto string, complete Complete, limit int) (Re
 		model = auto
 	}
 	reread(&st)
+	st.startLater()
 	var res ran
 	var runErr error
 	if model == "" {
@@ -403,6 +454,7 @@ func runUpTo(ctx context.Context, auto string, complete Complete, limit int) (Re
 			s.Error = runErr.Error()
 		}
 		reread(s)
+		s.startLater()
 		if s.Done == nil {
 			s.Done = map[string]time.Time{}
 		}
@@ -529,7 +581,7 @@ func due(st State, t time.Time) ([]sessions.Session, time.Time, map[string]bool)
 		switch {
 		case s.Agent == Agent, !s.Transcript,
 			s.ParentSession != "",
-			t.Sub(s.Last) < Quiet, s.Last.Before(st.Since):
+			t.Sub(s.Last) < Quiet, s.Last.Before(st.from(s.Agent)):
 			continue
 		}
 		if at, ok := st.Done[key(s)]; ok && !s.Last.After(at) {
@@ -1325,17 +1377,17 @@ func Keep(ctx context.Context, first, interval time.Duration, auto func() string
 				log.Printf("memory: %d memories found in what a program wrote, tagged %q", n, memory.Automated)
 			}
 		}
-		// switched off (the default): nothing to read, nor a model to
-		// ask. auto picks one from every provider's models, and that
+		// reading switched off (the default): nothing to read, nor a model
+		// to ask. auto picks one from every provider's models, and that
 		// loaded the whole catalog (3.6 MB) for a run that read nothing
-		if st, err := Load(); err == nil && !st.On {
-			continue
+		if st, err := Load(); err != nil || st.On {
+			if _, err := Run(ctx, auto(), complete); err != nil && !errors.Is(err, ErrRunning) {
+				log.Println("memory: reading conversations:", err) // and in the Memory tab
+			}
 		}
-		if _, err := Run(ctx, auto(), complete); err != nil && !errors.Is(err, ErrRunning) {
-			log.Println("memory: reading conversations:", err) // and in the Memory tab
-		}
-		if st, err := Load(); err == nil && Dreams(st, now()) {
-			if _, err := Dream(ctx, auto(), complete); err != nil && !errors.Is(err, ErrRunning) {
+		// the tidy has a switch of its own, reading on or off
+		if st, err := Load(); err == nil && dreamDue(st, auto, now()) {
+			if _, err := dream(ctx, auto(), complete, false); err != nil && !errors.Is(err, ErrRunning) {
 				log.Println("memory: tidying:", err)
 			}
 		}

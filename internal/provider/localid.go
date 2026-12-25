@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"slices"
@@ -173,8 +174,17 @@ func (p Provider) ids() localIDs {
 
 // OwnModelID is the provider's own id of its model listed as model: the
 // id the vendor is asked for it by, the same as model unless the user
-// lists it by another (SetModelID).
-func (p Provider) OwnModelID(model string) string { return p.ids().ownOf(model) }
+// lists it by another (SetModelID). One the user gave no id is told from
+// the settings' map as it is: the Providers page asks this of every model
+// it lists, and few have one.
+func (p Provider) OwnModelID(model string) string {
+	if all := sharedModelIDs(); len(all) == 0 {
+		return model
+	} else if _, given := all[p.ID+"/"+model]; !given {
+		return model
+	}
+	return p.ids().ownOf(model)
+}
 
 // OwnModelIDs is OwnModelID with pid's model ids read once, for a ledger
 // scan whose records all keep the ids their providers list them by
@@ -187,6 +197,49 @@ func (p Provider) ListedModelID(own string) string {
 		return local
 	}
 	return own
+}
+
+// listedFor is the id p lists the model by that a request names as model,
+// where it lists it by another: the one the user gave it for the vendor's
+// own (SetModelID), a family's for its id at a level (effort_variants.go,
+// LevelInID), and the one it has now for one a plugin listed it by before
+// (plugin_former.go). A request may name a model by any of them, and what
+// the user said of the model, disabled or unticked, they said of the id
+// they see. It is model itself for an id p lists, and one it knows nothing
+// of. The case is ignored where a vendor may ignore it too.
+func (p Provider) listedFor(model string) string {
+	if l := p.givenID(p.nowListedAs(model)); l != model {
+		return l
+	}
+	base, _ := p.LevelInID(model)
+	if base == "" {
+		return model
+	}
+	if x := p.relayFamilies(); x != nil && x.by[base] != nil {
+		if _, folded := p.family(base); !folded {
+			return model // listed beside the family's others, as it is
+		}
+	}
+	return p.givenID(base)
+}
+
+// givenID is the id the user gave p's model id (SetModelID), the vendor's
+// own id in whatever case it is written, or id itself.
+func (p Provider) givenID(id string) string {
+	ids := p.ids()
+	if _, ok := ids.own[id]; ok {
+		return id // an id the user gave: that model's, whoever's it was
+	}
+	if l, ok := ids.local[id]; ok {
+		return l
+	}
+	listed := ""
+	for own, l := range ids.local {
+		if strings.EqualFold(own, id) && (listed == "" || l < listed) {
+			listed = l
+		}
+	}
+	return cmp.Or(listed, id)
 }
 
 // ModelIDs are the ids the user lists p's models by, from each one to the

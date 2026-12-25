@@ -215,12 +215,18 @@ func (s *Server) codexVoice(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		// as OpenAI said it, for Codex to act on: it asks again on a 404,
 		// for a call not there yet. No account is rested for it
-		refuse(code, told.Replace(err.Error()))
+		code, err = agentLeft(r, code, errors.New(told.Replace(err.Error())))
+		refuse(code, err.Error())
 		return
 	}
 	defer up.CloseNow()
 	up.SetReadLimit(realtimeReadLimit)
 	sess := &realtimeSession{to: call.Provider, host: provider.HostOf(codexAPIBase), mask: mask}
+	if !keyLevels(r.Context()).Open() {
+		sess.levels = func(b []byte) []byte {
+			return s.realtimeWithinKeyLevels(r.Context(), b, provider.Provider{ID: "codex"}, "")
+		}
+	}
 	status, why := s.relayRealtime(ctx, w, r, up, sess)
 	if status == 0 {
 		return
@@ -243,6 +249,9 @@ func voiceRefused(r *http.Request) (int, string) {
 		return http.StatusForbidden, "magpie joins a voice call for Codex only, on Codex's own ChatGPT sign-in. For a realtime model, open GET /v1/realtime?model=<provider>/<model>"
 	}
 	who, held := keyHolds(r)
+	if who.Bars("codex") {
+		return http.StatusForbidden, "ChatGPT is kept to other agents (the provider's settings in magpie, Advanced, Allowed agents), and a voice call goes on Codex's own ChatGPT sign-in"
+	}
 	if held || accountHoldsOn(r, "codex") {
 		return http.StatusForbidden, "the gateway key " + quoteName(who.KeyName) + " is held to some models or accounts, and a voice call goes on Codex's own ChatGPT sign-in, outside them"
 	}

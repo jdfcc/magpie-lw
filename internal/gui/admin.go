@@ -78,7 +78,7 @@ var adminGroupActions = []string{
 // actions on this computer's apps (show, move, adopt, restartapp, …).
 var adminProviderActions = []string{
 	"save", "delete", "on", "off", "name", "efforts", "images", "arrange",
-	"accountmodels", "accountadded", "agentaccount", "keylisted", "accountcap", "accountname", "windowcap",
+	"accountmodels", "accountadded", "agentaccount", "onlyagents", "keylisted", "accountcap", "accountname", "windowcap",
 	"accountconcurrency", "keyspendcap", "budget", "keyownbalance", "keybalancerefill",
 	"keyexpiring", "accountweight", "route", "affinity", "sink", "usefirst",
 	"test", "teststop", "detect", "balance", "models", "list",
@@ -89,7 +89,7 @@ var adminProviderActions = []string{
 var adminKeyActions = []string{
 	"add-key", "rotate-key", "rename-key", "limit-key", "reset-limit-key",
 	"models-key", "aliases-key", "accounts-key", "mcp-key", "quotas-key", "kinds-key",
-	"concurrency-key", "sessions-key", "tier-key", "routing-key", "redact-key", "group-key", "issuer-key", "access-key",
+	"concurrency-key", "sessions-key", "skydive-key", "tier-key", "efforts-key", "routing-key", "redact-key", "group-key", "issuer-key", "access-key",
 	"on-key", "off-key", "remove-key", "move-key",
 }
 
@@ -576,7 +576,7 @@ var adminProviderFree = map[string]bool{
 	"maxconcurrency": true, "maxaccounts": true, "queuelimit": true, "queuewait": true,
 	"noqueue": true, "firsttoken": true, "maxrpm": true, "maxsessions": true,
 	"maximages": true, "imageside": true, "limit": true, "ratewindows": true,
-	"limitrestoff": true, "limitrestcap": true, "retryinplaceoff": true,
+	"limitrestoff": true, "raterestoff": true, "limitrestcap": true, "retryinplaceoff": true,
 	"retrycount": true, "retrycodes": true, "passcodes": true, "restcap": true,
 	"quotarest": true, "quotaresetat": true, "hours": true,
 

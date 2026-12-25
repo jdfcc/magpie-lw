@@ -574,8 +574,9 @@ func localFile(rel string) bool {
 		!slices.Contains(strings.Split(rel, "/"), "..")
 }
 
-// WithoutSecrets empties the values of the servers' environment variables
-// and headers that secret says hold one; their names stay, to be filled in.
+// WithoutSecrets empties the values of the servers' environment variables,
+// headers and tools' default arguments that secret says hold one; their
+// names stay, to be filled in.
 func (b *Bundle) WithoutSecrets(secret func(string) bool) {
 	// billion-context.json holds no keys (bili takes a key's variable or
 	// its own store's name), except a storage DSN's password: a file
@@ -597,6 +598,7 @@ func (b *Bundle) WithoutSecrets(secret func(string) bool) {
 	for i, s := range b.MCP {
 		c := *s
 		c.Env, c.Headers = blank(s.Env, secret), blank(s.Headers, secret)
+		c.ToolDefaults = s.ToolDefaults.Blank(secret)
 		c.Accounts = nil
 		for _, a := range s.Accounts {
 			a.Headers = blank(a.Headers, secret)
@@ -651,6 +653,7 @@ func (b *Bundle) WithSecrets(have *Bundle, secret func(string) bool) *Bundle {
 		i := slices.IndexFunc(have.MCP, func(h *Server) bool { return h.Name == s.Name })
 		if i >= 0 {
 			c.Env, c.Headers = filled(s.Env, have.MCP[i].Env, secret), filled(s.Headers, have.MCP[i].Headers, secret)
+			c.ToolDefaults = s.ToolDefaults.Filled(have.MCP[i].ToolDefaults, secret)
 			c.Accounts = nil
 			for _, a := range s.Accounts {
 				if j := slices.IndexFunc(have.MCP[i].Accounts, func(h Account) bool { return h.ID == a.ID }); j >= 0 {
@@ -1054,8 +1057,15 @@ func Put(b *Bundle) (*Result, error) {
 	return res, err
 }
 
+// sameSource is whether two skills come from one place, whoever installed
+// them (Source.Anonymous).
 func sameSource(a, b *Source) bool {
-	return (a == nil) == (b == nil) && (a == nil || *a == *b)
+	if a == nil || b == nil {
+		return a == b
+	}
+	x, y := *a, *b
+	x.Anonymous, y.Anonymous = false, false
+	return x == y
 }
 
 // sameFiles reports whether a folder here has what c carries.

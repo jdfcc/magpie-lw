@@ -228,7 +228,7 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 			if p.Hidden {
 				continue
 			}
-			name, icon := p.Name, p.Icon
+			name, icon := p.Shown(), p.Icon
 			if name == "" {
 				n, i := provider.KnownFace(p.ID)
 				name = n
@@ -362,6 +362,10 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		f := ledgerFilter(r)
 		now := usage.Clock().In(f.Zone)
 		rows := usage.LedgerOfAt(p, f, now).Rows
+		if err := usage.NotCounted(len(rows)); err != nil {
+			fail(rw, err) // an empty file says there were none
+			return
+		}
 		rw.Header().Set("Content-Type", "text/csv; charset=utf-8")
 		rw.Header().Set("Content-Disposition", `attachment; filename="`+csvStamp(p, q.Get("day"), now)+`.csv"`)
 		usage.WriteCSV(rw, rows)
@@ -373,6 +377,10 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 		f := ledgerFilter(r)
 		now := usage.Clock().In(f.Zone)
 		rows := usage.LedgerOfAt(p, f, now).Rows
+		if err := usage.NotCounted(len(rows)); err != nil {
+			fail(rw, err)
+			return
+		}
 		var b bytes.Buffer
 		if err := usage.WriteCSV(&b, rows); err != nil {
 			fail(rw, err)
@@ -421,7 +429,10 @@ func usageRoutes(mux *http.ServeMux, w Windows) {
 			}
 			ctx = provider.Asked(ctx)
 		}
-		ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		// its cards are looked at now, and it asks again while a read is
+		// under way (X-Magpie-Reading)
+		provider.UsageSeen()
+		ctx, cancel := context.WithTimeout(provider.InParts(ctx), 12*time.Second)
 		defer cancel()
 		// a WorkBuddy (China) account's card says how its daily check-in
 		// went (#694)

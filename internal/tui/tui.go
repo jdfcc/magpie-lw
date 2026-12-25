@@ -136,6 +136,7 @@ type model struct {
 	period    usage.Period
 	sum       usage.Summary
 	direct    usage.Summary                // the agents' own calls, read from their session files
+	unread    *usage.LogFault              // why the usage log couldn't be read for the two, nil when it could
 	quotas    []provider.SubscriptionQuota // nil while the vendors are asked
 	qasked    bool                         // quotas were asked for
 	qaskedAt  time.Time                    // when they were last asked for (an asked read)
@@ -265,7 +266,7 @@ func (m *model) reload() {
 			m.gsel = clamp(m.gsel, len(g.Members)+len(g.Rules))
 		}
 	case pageUsage:
-		m.sum, m.direct = usage.Summaries(m.period)
+		m.reloadUsage()
 	case pageSessions:
 		m.reloadSessions()
 	case pageLibrary:
@@ -313,7 +314,7 @@ func (m model) Init() tea.Cmd {
 type modelsMsg struct{ missing bool }
 
 func fetchModelsCmd() tea.Msg {
-	return modelsMsg{missing: provider.FetchNew(20 * time.Second)}
+	return modelsMsg{missing: provider.FetchNewAtStart(20 * time.Second)}
 }
 
 // modelsRetry is how long the terminal waits to ask again for a list it
@@ -909,7 +910,7 @@ func (m model) View() string {
 		switch m.page {
 		case pageProviders:
 			body = m.viewProviders()
-			footer = hints("↑↓", "provider", "↵", "models", "e", "key", "w", "address", "g", "quota groups", "a", "add", "f", "family", "u", "list/groups only", "o", "on/off", "m", "fetch models", "t", "test", "b", "balances", "d", "remove", m.pagesKeys(), "pages")
+			footer = hints("↑↓", "provider", "↵", "models", "e", "key", "w", "address", "g", "quota groups", "a", "add", "f", "family", "u", "list/groups only", "l", "rests", "o", "on/off", "m", "fetch models", "t", "test", "b", "balances", "d", "remove", m.pagesKeys(), "pages")
 		case pageGroups:
 			body = m.viewGroups()
 			footer = hints("↑↓", "group", "↵", "open", "n", "new", "o", "routing", "d", "remove", "u", "bring back", m.pagesKeys(), "pages", "q", "quit")

@@ -17,6 +17,7 @@ import (
 
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/filelock"
 )
 
 // A library plugin given to an agent that has a plugin system of its own
@@ -40,6 +41,8 @@ import (
 //   - Codex, the same marketplace through `codex plugin marketplace add`
 //     and `codex plugin add` (its loader reads .claude-plugin/plugin.json,
 //     codex-rs core-plugins 0.172; config.toml [plugins."p@magpie-library"]).
+//     It reads no hook's args, so a plugin whose hooks have them goes to it
+//     in parts (plugin_hook_args.go).
 //   - Claude Desktop's Cowork, in each account's cowork_plugins, the way
 //     its own "Upload plugin" puts one there (2.7032's LocalPluginsWriter):
 //     a copy in marketplaces/local-desktop-app-uploads/<name>, listed in
@@ -47,6 +50,10 @@ import (
 //     known_marketplaces.json, and turned on in cowork_settings.json. A
 //     copy is magpie's by its mark (.magpie-plugin); one of the user's own
 //     under that name is never touched.
+//   - Antigravity, through agy's `agy plugin install <folder>` (1.5.6 and
+//     later), which turns a Claude Code plugin into its own and copies it
+//     to ~/.gemini/config/plugins/<name>, where the app reads it too. It is
+//     magpie's by the same mark (plugin_native_agy.go).
 //
 // Every other agent gets the parts as before. A plugin is given whole
 // only as it came: one whose parts the user took out one by one, a Pi
@@ -74,6 +81,15 @@ const (
 // no test runs a real agent's command.
 var nativeDelivery = !testing.Testing()
 
+// NativeDelivery turns the plugins' delivery on or off and returns what it
+// was: a test of another package turns it on with the agents' commands
+// faked on PATH.
+func NativeDelivery(on bool) (was bool) {
+	was = nativeDelivery
+	nativeDelivery = on
+	return was
+}
+
 // nativeRun runs an agent's own plugin command. A var for tests.
 var nativeRun = func(bin string, env []string, args ...string) (string, error) {
 	return ctxRun(bin, env, args...)
@@ -88,8 +104,24 @@ var nativeBin = func(a *agent.Agent) string {
 	return ctxBin(a)
 }
 
-// nativeMu keeps one native delivery at a time.
+// nativeMu keeps one native delivery at a time in this magpie, and
+// nativeLock among the magpies on this computer: the app that runs all
+// day, and a command run from a terminal meanwhile. Two at once each saved
+// plugin-native.json as they had read it, so what one installed was in
+// nobody's record and never taken out.
 var nativeMu sync.Mutex
+
+func nativeLock() (unlock func()) {
+	nativeMu.Lock()
+	// longer than filelock.Wait: an agent's own command, run under it, can
+	// take a while (Codex's fetches, Claude Code's start)
+	let, _ := filelock.Lock(nativeStateFile()+".lock", nativeWait)
+	return func() { let(); nativeMu.Unlock() }
+}
+
+// nativeWait is how long a delivery waits for another magpie's. A var for
+// tests.
+var nativeWait = 2 * time.Minute
 
 func nativeStateFile() string { return filepath.Join(Dir(), "plugin-native.json") }
 
@@ -137,20 +169,17 @@ func readNativeState() (*nativeState, error) {
 	return st, nil
 }
 
+// save writes st without its empty lists, which it leaves in st itself:
+// a delivery saves as it goes, and fills them after.
 func (st *nativeState) save() error {
-	for _, m := range []map[string]map[string]string{st.Given, st.Wanted} {
-		for k, g := range m {
-			if len(g) == 0 {
-				delete(m, k)
-			}
-		}
+	some := func(m map[string]map[string]string) map[string]map[string]string {
+		m = maps.Clone(m)
+		maps.DeleteFunc(m, func(_ string, g map[string]string) bool { return len(g) == 0 })
+		return m
 	}
-	for k, g := range st.Elsewhere {
-		if len(g) == 0 {
-			delete(st.Elsewhere, k)
-		}
-	}
-	b, err := json.MarshalIndent(st, "", "  ")
+	out := nativeState{Lanes: st.Lanes, Given: some(st.Given), Wanted: some(st.Wanted), Elsewhere: maps.Clone(st.Elsewhere)}
+	maps.DeleteFunc(out.Elsewhere, func(_ string, g []string) bool { return len(g) == 0 })
+	b, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -163,6 +192,16 @@ func (st *nativeState) save() error {
 // nativeToken says which files of b were installed: a new fetch or an
 // update gives another.
 func nativeToken(b *Plugin) string { return b.Hash + "|" + b.Installed + "|" + b.Version }
+
+// laneToken is b's token as agent id is given it: with how magpie makes the
+// copy, where it makes one (agyStage), so that a copy made another way is
+// replaced.
+func laneToken(id string, b *Plugin) string {
+	if id == "agy" {
+		return nativeToken(b) + "|" + agyStaged
+	}
+	return nativeToken(b)
+}
 
 // nativeWhole is whether b can go to an agent as a plugin: as it came,
 // a Claude Code plugin, every part of it still in the library.
@@ -212,7 +251,7 @@ type nativeLane struct {
 func nativeLanes(all []*Target) []*nativeLane {
 	var out []*nativeLane
 	for _, a := range detected() {
-		if a.WSL != "" || a.ID != "claude" && a.ID != "codex" {
+		if a.WSL != "" || a.ID != "claude" && a.ID != "codex" && !agyPlugs(a) {
 			continue
 		}
 		bin := nativeBin(a)
@@ -220,6 +259,8 @@ func nativeLanes(all []*Target) []*nativeLane {
 		case bin == "":
 		case a.ID == "claude":
 			out = append(out, claudeLane(a, bin))
+		case a.ID == "agy":
+			out = append(out, agyLane(a, bin))
 		default:
 			out = append(out, codexLane(a, bin))
 		}
@@ -236,6 +277,11 @@ func nativeLanes(all []*Target) []*nativeLane {
 		}
 	}
 	return out
+}
+
+// nativeAgent is whether a plugin can go whole to agent id.
+func nativeAgent(id string) bool {
+	return id == "claude" || id == "codex" || id == "claude-desktop" || id == agent.DesktopTwinID
 }
 
 // nativeWants are, by lane, the plugins each is to have, and those it
@@ -261,7 +307,7 @@ func (l *Library) nativeWants(lanes []*nativeLane) (map[string]map[string]*Plugi
 func (l *Library) nativeFor(id string) []*Plugin {
 	var out []*Plugin
 	for _, b := range l.Plugins {
-		if !b.Off && slices.Contains(b.Agents, id) && l.nativeWhole(b) {
+		if !b.Off && b.nativeTo(id) && l.nativeWhole(b) && b.wholeTo(id) {
 			out = append(out, b)
 		}
 	}
@@ -309,13 +355,34 @@ func syncNative(all []*Target, res *Result) (changed bool) {
 	if !nativeDelivery {
 		return false
 	}
-	nativeMu.Lock()
-	defer nativeMu.Unlock()
+	defer nativeLock()()
 	lanes := nativeLanes(all)
+	b := newBackups()
+	// again when the library changed while the commands ran: a plugin
+	// taken out meanwhile is taken out here too. Each round tries once
+	// more what the one before couldn't do, so that one's problems go.
+	for range 3 {
+		had := len(res.Problems)
+		did, again := deliverNative(lanes, b, res)
+		changed = changed || did
+		if !again {
+			break
+		}
+		res.Problems = res.Problems[:had]
+	}
+	if b.dir != "" {
+		res.Backup = b.dir
+	}
+	return changed
+}
+
+// deliverNative is one round of syncNative; again is whether the library
+// has other plugins for the lanes by its end than it had at its start.
+func deliverNative(lanes []*nativeLane, b *backups, res *Result) (changed, again bool) {
 	st, err := readNativeState()
 	if err != nil {
 		res.Problems = append(res.Problems, Problem{Agent: "library", What: "plugins", Error: err.Error()})
-		return false
+		return false, false
 	}
 	var wants map[string]map[string]*Plugin
 	mu.Lock()
@@ -329,22 +396,28 @@ func syncNative(all []*Target, res *Result) (changed bool) {
 	mu.Unlock()
 	if err != nil {
 		res.Problems = append(res.Problems, Problem{Agent: "library", What: "plugins", Error: err.Error()})
-		return false
+		return false, false
 	}
-	b := newBackups()
 	st.Lanes = map[string]string{}
 	for _, ln := range lanes {
 		st.Lanes[ln.key] = ln.agent
-		given := st.Given[ln.key]
-		if given == nil {
-			given = map[string]string{}
-			st.Given[ln.key] = given
+		st.Wanted[ln.key] = nativeTokens(ln.agent, wants[ln.key])
+		if st.Given[ln.key] == nil {
+			st.Given[ln.key] = map[string]string{}
 		}
-		want := wants[ln.key]
-		st.Wanted[ln.key] = map[string]string{}
-		for name, p := range want {
-			st.Wanted[ln.key][name] = nativeToken(p)
+	}
+	// what each is to have is saved before any command runs, for a change
+	// made meanwhile to see it differs (kickNative), and what each was
+	// given after each command, for one stopped halfway to leave nothing
+	// it installed out of the record
+	saved := func() {
+		if err := st.save(); err != nil {
+			res.fail("library", "plugins", err)
 		}
+	}
+	saved()
+	for _, ln := range lanes {
+		given, want := st.Given[ln.key], wants[ln.key]
 		keep := func() bool {
 			for _, p := range ln.files {
 				if err := b.keep(ln.agent, p); err != nil {
@@ -366,12 +439,13 @@ func syncNative(all []*Target, res *Result) (changed bool) {
 				continue
 			}
 			delete(given, name)
+			saved()
 			changed = true
 			res.changed(ln.agent)
 		}
 		for _, name := range slices.Sorted(maps.Keys(want)) {
 			p := want[name]
-			tok := nativeToken(p)
+			tok := laneToken(ln.agent, p)
 			on, err := ln.has(name)
 			if err != nil {
 				// unknown: nothing is installed over it
@@ -393,6 +467,7 @@ func syncNative(all []*Target, res *Result) (changed bool) {
 				continue
 			}
 			given[name] = tok
+			saved()
 			changed = true
 			res.changed(ln.agent)
 		}
@@ -404,13 +479,24 @@ func syncNative(all []*Target, res *Result) (changed bool) {
 	}
 	// a lane no longer here (the agent uninstalled) keeps its record: its
 	// files may be back, and nothing can be taken out of them meanwhile
-	if err := st.save(); err != nil {
-		res.fail("library", "plugins", err)
+	mu.Lock()
+	defer mu.Unlock()
+	if l, err = load(); err != nil {
+		return changed, false // the sync's next step says so
 	}
-	if b.dir != "" {
-		res.Backup = b.dir
+	now, _ := l.nativeWants(lanes)
+	return changed, slices.ContainsFunc(lanes, func(ln *nativeLane) bool {
+		return !maps.Equal(nativeTokens(ln.agent, now[ln.key]), st.Wanted[ln.key])
+	})
+}
+
+// nativeTokens are ps' tokens as agent id is given them, by name.
+func nativeTokens(id string, ps map[string]*Plugin) map[string]string {
+	out := map[string]string{}
+	for name, p := range ps {
+		out[name] = laneToken(id, p)
 	}
-	return changed
+	return out
 }
 
 // kickNative starts a sync in the background when a change left what the
@@ -425,11 +511,21 @@ func (l *Library) kickNative() {
 	if err != nil {
 		return
 	}
+	if _, err := os.Lstat(nativeStateFile()); errors.Is(err, fs.ErrNotExist) {
+		// no delivery yet, and so no lanes to compare: a plugin imported
+		// by a command before magpie's first sync
+		if slices.ContainsFunc(l.Plugins, func(b *Plugin) bool {
+			return !b.Off && (slices.ContainsFunc(b.Agents, nativeAgent) || b.nativeTo("agy")) && l.nativeWhole(b)
+		}) {
+			resync("a plugin change")
+		}
+		return
+	}
 	for key, id := range st.Lanes {
 		want := map[string]string{}
 		for _, b := range l.nativeFor(id) {
 			if !slices.Contains(st.Elsewhere[key], b.Name) {
-				want[b.Name] = nativeToken(b)
+				want[b.Name] = laneToken(id, b)
 			}
 		}
 		if !maps.Equal(want, st.Wanted[key]) {
@@ -453,8 +549,10 @@ func nativeGiven() map[string][]string {
 			continue
 		}
 		for name := range given {
-			if !slices.Contains(out[name], id) {
-				out[name] = append(out[name], id)
+			for _, id := range nativeIDs(id) {
+				if !slices.Contains(out[name], id) {
+					out[name] = append(out[name], id)
+				}
 			}
 		}
 	}
@@ -468,7 +566,8 @@ func nativeGiven() map[string][]string {
 // installed in its own plugin system, for one step of a sync, as
 // claudeAside does for Claude Code: the returned func puts each back.
 // Codex's skills, servers and hooks; Desktop's skills alone, as its
-// servers are its chats' too.
+// servers are its chats' too, and Antigravity's, whose servers magpie
+// gives it apart from the plugin.
 func (l *Library) nativeAside(t *Target) func() {
 	if t == nil || t.Agent == nil || len(l.Plugins) == 0 {
 		return func() {}
@@ -481,15 +580,20 @@ func (l *Library) nativeAside(t *Target) func() {
 		names = codexMagpiePlugins(t.Agent.Dir)
 	case t.Desktop != nil && (id == "claude-desktop" || id == agent.DesktopTwinID):
 		names, skillsOnly = coworkMagpiePlugins(t.Desktop), true
+	case (id == "agy" || id == "antigravity") && t.Agent.WSL == "":
+		names, skillsOnly = agyMagpiePlugins(), true
 	}
 	if len(names) == 0 {
 		return func() {}
 	}
 	var undo []func()
+	// both of Antigravity's: its skills folder is one, and a skill the other
+	// is given would stay in it
+	ids := nativeIDs(id)
 	take := func(agents *[]string) {
-		if slices.Contains(*agents, id) {
+		if slices.ContainsFunc(*agents, func(a string) bool { return slices.Contains(ids, a) }) {
 			old := *agents
-			*agents = slices.DeleteFunc(slices.Clone(old), func(a string) bool { return a == id })
+			*agents = slices.DeleteFunc(slices.Clone(old), func(a string) bool { return slices.Contains(ids, a) })
 			undo = append(undo, func() { *agents = old })
 		}
 	}

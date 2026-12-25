@@ -1,8 +1,11 @@
 package gateway
 
 import (
+	"cmp"
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -54,7 +58,10 @@ func skydiveUp(t *testing.T, answer func(acct string) (int, string)) func() []sk
 	t.Cleanup(up.Close)
 	was := provider.CodexBase
 	provider.CodexBase = up.URL + "/backend-api/codex"
-	t.Cleanup(func() { provider.CodexBase = was })
+	t.Cleanup(func() {
+		skydiveOver()
+		provider.CodexBase = was
+	})
 	return func() []skydiveSeen {
 		mu.Lock()
 		defer mu.Unlock()
@@ -76,7 +83,15 @@ func skydiveOn(t *testing.T) {
 }
 
 func skydiveSend(path, body, secret string) *httptest.ResponseRecorder {
+	return skydiveSendOn("", path, body, secret)
+}
+
+// skydiveSendOn names the account too, as AccountHeader does.
+func skydiveSendOn(account, path, body, secret string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest("POST", path, strings.NewReader(body))
+	if account != "" {
+		r.Header.Set(AccountHeader, account)
+	}
 	r.RemoteAddr = "127.0.0.1:50123"
 	r.Header.Set("User-Agent", "a-client/2")
 	r.Header.Set("X-Other", "its own")
@@ -116,11 +131,14 @@ func TestSkydiveOffer(t *testing.T) {
 		}
 		slices.Sort(names)
 		// Accept-Encoding and Content-Length are Go's transport's
-		if want := []string{"Accept-Encoding", "Authorization", "Chatgpt-Account-Id", "Content-Length", "Content-Type", "User-Agent", "X-Skydive-Preview"}; !slices.Equal(names, want) {
+		if want := []string{"Accept-Encoding", "Authorization", "Chatgpt-Account-Id", "Content-Length", "Content-Type", "Oai-Client-Version", "User-Agent", "X-Skydive-Preview"}; !slices.Equal(names, want) {
 			t.Errorf("%s: headers %v, want %v", path, names, want)
 		}
 		if a := got[0].header.Get("Authorization"); !strings.HasPrefix(a, "Bearer h.") {
 			t.Errorf("%s: signed %.12q", path, a)
+		}
+		if v := got[0].header.Get("OAI-Client-Version"); v != skydiveVersion {
+			t.Errorf("%s: OAI-Client-Version %q", path, v)
 		}
 		if ua := got[0].header.Get("User-Agent"); ua != "skydive-client/1.0" {
 			t.Errorf("%s: User-Agent %q", path, ua)
@@ -155,9 +173,14 @@ func TestSkydiveModelNamed(t *testing.T) {
 	codexSignedIn(t)
 	seen := skydiveUp(t, nil)
 	skydiveOn(t)
-	for _, body := range []string{``, `{`, `{}`, `{"model":"sd-fast"}`, `{"session":{"model":7}}`, `{"session":{"model":"gpt-5.5"}}`, `{"session":{"model":"sd-"}}`, `{"session":{"model":"plan/sd-fast"}}`} {
+	for _, body := range []string{``, `{`, `{}`, `{"model":"sd-fast"}`, `{"session":{"model":7}}`} {
 		if w := skydiveSend("/realtime/sd", body, ""); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "sd-fast") {
 			t.Errorf("%s: %d %s", body, w.Code, w.Body)
+		}
+	}
+	for _, model := range []string{"sd-", "plan/sd-fast", "gpt-5.5"} {
+		if w := skydiveSend("/realtime/sd", `{"session":{"model":"`+model+`"}}`, ""); w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), model) {
+			t.Errorf("%s: %d %s", model, w.Code, w.Body)
 		}
 	}
 	// named twice, what is checked here may not be what ChatGPT reads
@@ -167,7 +190,7 @@ func TestSkydiveModelNamed(t *testing.T) {
 		`{"session":{"model":"gpt-5.5","mod\u0065l":"sd-fast"}}`, `{"session":{"mod\u0065l":"gpt-5.5","model":"sd-fast"}}`,
 		`{"session":{"model":"sd-fast"},"s\u0065ssion":{"model":"gpt-5.5"}}`, `{"session":{"model":["gpt-5.5"],"model":"sd-fast"}}`,
 	} {
-		if w := skydiveSend("/realtime/sd", body, ""); w.Code != http.StatusBadRequest {
+		if w := skydiveSend("/realtime/sd", body, ""); w.Code != http.StatusBadRequest && w.Code != http.StatusNotFound {
 			t.Errorf("%s: %d %s", body, w.Code, w.Body)
 		}
 	}
@@ -257,38 +280,338 @@ func TestSkydiveRefusedByAll(t *testing.T) {
 	}
 }
 
-// An account whose plan has Skydive is asked before the others.
-func TestSkydivePlanFirst(t *testing.T) {
+// skydivePlans signs in one ChatGPT account per plan: acct-1 is Codex's
+// own, the rest magpie's, "<n>@example.com" each.
+func skydivePlans(t *testing.T, plans ...string) {
+	t.Helper()
 	codexSignedIn(t)
 	claims := func(m map[string]any) string {
 		b, _ := json.Marshal(m)
 		return "h." + base64.RawURLEncoding.EncodeToString(b) + ".s"
 	}
-	auth := func(email, acct, plan string) map[string]any {
-		return map[string]any{"auth_mode": "chatgpt", "tokens": map[string]any{
-			"id_token":      claims(map[string]any{"email": email, "https://api.openai.com/auth": map[string]any{"chatgpt_plan_type": plan}}),
+	home, _ := os.UserHomeDir()
+	var saved []map[string]any
+	for i, plan := range plans {
+		user, acct := fmt.Sprintf("%d@example.com", i+1), fmt.Sprintf("acct-%d", i+1)
+		auth := map[string]any{"auth_mode": "chatgpt", "tokens": map[string]any{
+			"id_token":      claims(map[string]any{"email": user, "https://api.openai.com/auth": map[string]any{"chatgpt_plan_type": plan}}),
 			"access_token":  claims(map[string]any{"exp": time.Now().Add(time.Hour).Unix(), "who": acct}),
 			"refresh_token": "r-" + acct, "account_id": acct}}
-	}
-	home, _ := os.UserHomeDir()
-	os.WriteFile(filepath.Join(home, ".codex", "auth.json"), mustJSON(auth("me@example.com", "acct-1", "plus")), 0o600)
-	var saved []map[string]any
-	for i, plan := range []string{"team", "pro"} {
-		user := plan + "@example.com"
-		saved = append(saved, map[string]any{"agent": "codex", "user": user, "on": true, "seen": time.Now(), "plan": plan,
-			"auth": auth(user, "acct-"+string(rune('2'+i)), plan)})
+		if i == 0 {
+			os.WriteFile(filepath.Join(home, ".codex", "auth.json"), mustJSON(auth), 0o600)
+			continue
+		}
+		saved = append(saved, map[string]any{"agent": "codex", "user": user, "on": true, "seen": time.Now(), "plan": plan, "auth": auth})
 	}
 	os.WriteFile(filepath.Join(filepath.Dir(provider.Path()), "logins.json"), mustJSON(saved), 0o600)
 	provider.ForgetAccounts()
+}
+
+// skydiveAsks opens n sessions and gives the accounts asked, those of one
+// session together.
+func skydiveAsks(n int, seen func() []skydiveSeen) string {
+	var out []string
+	for range n {
+		before := len(seen())
+		skydiveSend("/realtime/sd", skydiveAsk, "")
+		out = append(out, strings.ReplaceAll(strings.Join(skydiveAccts(seen()[before:]), ","), "acct-", ""))
+	}
+	return strings.Join(out, " ")
+}
+
+// The accounts whose plan has Skydive are asked first, Pro's before a
+// workspace's. One that rests is behind those that don't, but ahead of a
+// plan without Skydive.
+func TestSkydivePlanFirst(t *testing.T) {
+	skydivePlans(t, "plus", "team", "pro")
 	seen := skydiveUp(t, func(string) (int, string) { return http.StatusForbidden, `{}` })
 	skydiveOn(t)
-	skydiveSend("/realtime/sd", skydiveAsk, "")
-	var accts []string
-	for _, s := range seen() {
+	for i, want := range []string{"3,2,1", "2,3,1"} {
+		if i == 1 {
+			skydiveRests("3@example.com")
+		}
+		if got := skydiveAsks(1, seen); got != want {
+			t.Errorf("asked %s, want %s", got, want)
+		}
+	}
+}
+
+// A session's route holds every account that was on, in the order they are
+// asked and then those left resting, and says it is Skydive's: it held the
+// one asked, and the Routing page said no other was on.
+func TestSkydiveRouteHoldsEveryAccount(t *testing.T) {
+	skydivePlans(t, "plus", "team", "pro")
+	skydiveUp(t, nil)
+	skydiveOn(t)
+	s := New()
+	for _, want := range []string{"3 2 1", "2 1 3"} {
+		if want == "2 1 3" { // of the two resting, 2 is back sooner
+			skydiveRests("2@example.com")
+			skydiveRests("3@example.com")
+		}
+		r := httptest.NewRequest("POST", "/realtime/sd", strings.NewReader(skydiveAsk))
+		r.RemoteAddr = "127.0.0.1:50123"
+		s.Handler().ServeHTTP(httptest.NewRecorder(), r)
+		routes := s.Trace(context.Background(), 0, 0).Routes
+		tr := slices.MaxFunc(routes, func(a, b Route) int { return cmp.Compare(a.ID, b.ID) })
+		var who []string
+		for _, w := range tr.Order {
+			who = append(who, strings.TrimSuffix(w.Who, "@example.com"))
+		}
+		if got := strings.Join(who, " "); got != want || !tr.Skydive || tr.Media {
+			t.Errorf("order %s, want %s; Skydive %v, media %v", got, want, tr.Skydive, tr.Media)
+		}
+		if len(tr.Tries) != 1 || tr.Tries[0].ID != tr.Order[0].ID {
+			t.Errorf("tries %+v, want the first of the order", tr.Tries)
+		}
+	}
+}
+
+// ChatGPT's own names for its plans, as a sign-in's token has them.
+func TestSkydivePlanNames(t *testing.T) {
+	for plan, want := range map[string]int{
+		"pro": 0, "prolite": 0, "promax": 0,
+		"team": 1, "business": 1, "self_serve_business_prolite": 1, "self_serve_business_usage_based": 1, "ent26": 1, "enterprise_cbp_usage_based": 1,
+		"free": 2, "free_workspace": 2, "go": 2, "plus": 2, "edu_pro": 2, "": 2,
+	} {
+		if got := skydivePlan(provider.Provider{Account: &provider.Account{Plan: plan}}); got != want {
+			t.Errorf("%q is %d, want %d", plan, got, want)
+		}
+	}
+	if got := skydivePlan(provider.Provider{}); got != 2 {
+		t.Errorf("no account is %d", got)
+	}
+}
+
+// Accounts on the same plan take turns, one session each, and a better
+// plan's stay ahead. The round goes on after a restart; an account that
+// rests has no turn, and gets one again once it is back.
+func TestSkydiveTakesTurns(t *testing.T) {
+	skydivePlans(t, "pro", "plus", "pro", "team", "pro")
+	seen := skydiveUp(t, nil)
+	skydiveOn(t)
+	first := strings.Fields(skydiveAsks(7, seen))
+	round := slices.Sorted(slices.Values(first[:3]))
+	if !slices.Equal(round, []string{"1", "3", "5"}) || !slices.Equal(first[:4], first[3:]) {
+		t.Fatalf("asked %v, want each of the three Pro accounts once a round", first)
+	}
+	first = first[1:4] // stopped after the first of a round: the second is next
+	sticks.Lock()
+	clear(sticks.m)
+	sticks.from = "" // a new process, which reads what the last one kept
+	sticks.Unlock()
+	if got := skydiveAsks(3, seen); got != strings.Join(first, " ") {
+		t.Errorf("after a restart %s, want %v", got, first)
+	}
+	skydiveRests(first[0] + "@example.com")
+	if got, want := skydiveAsks(4, seen), strings.Join([]string{first[1], first[2], first[1], first[2]}, " "); got != want {
+		t.Errorf("with %s resting %s, want %s", first[0], got, want)
+	}
+	restingUntil.Lock()
+	clear(restingUntil.m)
+	clear(restingUntil.note)
+	restingUntil.Unlock()
+	if got, want := skydiveAsks(3, seen), strings.Join(first, " "); got != want {
+		t.Errorf("with it back %s, want %s", got, want)
+	}
+}
+
+// An account that refuses hands the session to the next one, and isn't
+// first again until the others have had their turn. A session on an
+// account the client named is that account's turn too.
+func TestSkydiveTurnRefused(t *testing.T) {
+	skydivePlans(t, "pro", "pro", "pro")
+	bad := ""
+	seen := skydiveUp(t, func(acct string) (int, string) {
+		if acct == bad {
+			return http.StatusForbidden, `{}`
+		}
+		return http.StatusCreated, skydiveSays
+	})
+	skydiveOn(t)
+	o := strings.Fields(skydiveAsks(3, seen))
+	bad = "acct-" + o[0]
+	if got, want := skydiveAsks(4, seen), fmt.Sprintf("%[1]s,%[2]s %[3]s %[2]s %[1]s,%[3]s", o[0], o[1], o[2]); got != want {
+		t.Errorf("with %s refused: %s, want %s", o[0], got, want)
+	}
+	bad = ""
+	if got := skydiveAsks(1, seen); got != o[1] {
+		t.Errorf("then %s, want %s", got, o[1])
+	}
+	skydiveSendOn("codex/"+provider.LoginID("codex", o[2]+"@example.com"), "/realtime/sd", skydiveAsk, "")
+	if got, want := skydiveAsks(2, seen), o[0]+" "+o[1]; got != want {
+		t.Errorf("after one on %s by name: %s, want %s", o[2], got, want)
+	}
+}
+
+// Offers at the same moment go to accounts of their own.
+func TestSkydiveTurnsAtOnce(t *testing.T) {
+	skydivePlans(t, "pro", "pro", "pro", "pro")
+	all := make(chan struct{})
+	var in atomic.Int32
+	seen := skydiveUp(t, func(string) (int, string) {
+		if in.Add(1) == 4 {
+			close(all)
+		}
+		select { // none is answered before all four have been asked
+		case <-all:
+		case <-time.After(10 * time.Second):
+		}
+		return http.StatusCreated, skydiveSays
+	})
+	skydiveOn(t)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() { skydiveSend("/realtime/sd", skydiveAsk, "") })
+	}
+	wg.Wait()
+	if got := slices.Sorted(slices.Values(skydiveAccts(seen()))); !slices.Equal(got, []string{"acct-1", "acct-2", "acct-3", "acct-4"}) {
+		t.Errorf("four at once went to %v", got)
+	}
+}
+
+// What is left on the accounts counts before whose turn it is: one low
+// waits while another has room, though not under In turn, those all low go
+// on taking turns, and one used up is behind them, a workspace's too.
+func TestSkydiveTurnsByAllowance(t *testing.T) {
+	for _, c := range []struct {
+		name, routing string
+		plans         []string
+		used          map[string]float64
+		want          []string // the accounts a session went to
+	}{
+		{"one low", "", []string{"pro", "pro", "pro"}, map[string]float64{"1@example.com": 95, "2@example.com": 20, "3@example.com": 30}, []string{"2", "3"}},
+		{"one low, In turn", provider.Rotate, []string{"pro", "pro", "pro"}, map[string]float64{"1@example.com": 95, "2@example.com": 20, "3@example.com": 30}, []string{"1", "2", "3"}},
+		{"all low", "", []string{"pro", "pro"}, map[string]float64{"1@example.com": 95, "2@example.com": 92}, []string{"1", "2"}},
+		{"Pro used up", "", []string{"pro", "team", "plus"}, map[string]float64{"1@example.com": 100, "2@example.com": 95, "3@example.com": 5}, []string{"2"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			skydivePlans(t, c.plans...)
+			capUsage(t, c.used)
+			if err := provider.SetRouting("codex", c.routing); err != nil {
+				t.Fatal(err)
+			}
+			seen := skydiveUp(t, nil)
+			skydiveOn(t)
+			asked := strings.Fields(skydiveAsks(2*len(c.want), seen))
+			first, second := asked[:len(c.want)], asked[len(c.want):]
+			if !slices.Equal(slices.Sorted(slices.Values(first)), c.want) || !slices.Equal(first, second) {
+				t.Errorf("went to %v, want a round of %v twice", asked, c.want)
+			}
+		})
+	}
+}
+
+// Turns are for the routings that spread conversations; an order the user
+// set is kept.
+func TestSkydiveTurnsByRouting(t *testing.T) {
+	for routing, turns := range map[string]bool{"": true, provider.Rotate: true, provider.LeastUsed: true, provider.Pace: true, provider.Ordered: false} {
+		skydivePlans(t, "pro", "pro")
+		if err := provider.SetRouting("codex", routing); err != nil {
+			t.Fatal(err)
+		}
+		seen := skydiveUp(t, nil)
+		skydiveOn(t)
+		o := strings.Fields(skydiveAsks(4, seen))
+		if o[0] != o[2] || o[1] != o[3] || (o[0] != o[1]) != turns {
+			t.Errorf("routing %q asked %v, turns %v", routing, o, turns)
+		}
+	}
+}
+
+// skydiveAccts are the accounts asked, in order.
+func skydiveAccts(seen []skydiveSeen) (accts []string) {
+	for _, s := range seen {
 		accts = append(accts, s.acct)
 	}
-	if !slices.Equal(accts, []string{"acct-3", "acct-2", "acct-1"}) {
-		t.Errorf("asked %v, want Pro's, the workspace's, then Plus's", accts)
+	return accts
+}
+
+// skydiveRests has the ChatGPT account user sit out the next hour.
+func skydiveRests(user string) {
+	key := "codex@" + user
+	restingUntil.Lock()
+	defer restingUntil.Unlock()
+	restingUntil.m[key] = time.Now().Add(time.Hour)
+	restingUntil.note[key] = Rest{Why: failQuota, Status: http.StatusTooManyRequests, Key: key}
+}
+
+// The account an offer names is the only one asked, whatever ChatGPT says,
+// one Codex passes over too. One that can't be used now is a refusal, not
+// a session on another's allowance.
+func TestSkydiveOnTheAccountNamed(t *testing.T) {
+	codexSignedIn(t, "two@example.com", "three@example.com")
+	code := http.StatusCreated
+	seen := skydiveUp(t, func(string) (int, string) { return code, skydiveSays })
+	skydiveOn(t)
+	id := func(user string) string { return "codex/" + provider.LoginID("codex", user) }
+	if err := provider.SetLoginOn("codex", "three@example.com", false); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ named, acct string }{
+		{id("two@example.com"), "acct-2"}, {id("me@example.com"), "acct-1"}, {"two@example.com", "acct-2"}, {id("three@example.com"), "acct-3"},
+	} {
+		before := len(seen())
+		w := skydiveSendOn(c.named, "/realtime/sd", skydiveAsk, "")
+		if got := skydiveAccts(seen()[before:]); w.Code != http.StatusCreated || !slices.Equal(got, []string{c.acct}) {
+			t.Errorf("%s: %d, asked %v, want %s: %s", c.named, w.Code, got, c.acct, w.Body)
+		}
+		if strings.HasPrefix(c.named, "codex/") && w.Header().Get(AccountHeader) != c.named {
+			t.Errorf("%s: told it is on %q", c.named, w.Header().Get(AccountHeader))
+		}
+	}
+	for _, s := range seen() {
+		if s.header.Get(AccountHeader) != "" {
+			t.Error("ChatGPT was sent the name of the account")
+		}
+	}
+	for _, code = range []int{http.StatusForbidden, http.StatusTooManyRequests, http.StatusInternalServerError} {
+		before := len(seen())
+		w := skydiveSendOn(id("two@example.com"), "/realtime/sd", skydiveAsk, "")
+		if got := skydiveAccts(seen()[before:]); w.Code != code || !slices.Equal(got, []string{"acct-2"}) {
+			t.Errorf("ChatGPT said %d: %d, asked %v", code, w.Code, got)
+		}
+	}
+	code = http.StatusCreated
+	before := len(seen())
+	skydiveRests("two@example.com")
+	for named, want := range map[string]int{"codex/gone": http.StatusNotFound, id("two@example.com"): http.StatusTooManyRequests} {
+		w := skydiveSendOn(named, "/realtime/sd", skydiveAsk, "")
+		// "X-Magpie-Account:" is how Skydive's window knows this no
+		if w.Code != want || !strings.Contains(w.Body.String(), AccountHeader+": ") {
+			t.Errorf("%s: %d %s, want %d", named, w.Code, w.Body, want)
+		}
+	}
+	if got := skydiveAccts(seen()[before:]); len(got) != 0 {
+		t.Errorf("asked %v in its place", got)
+	}
+}
+
+// A key held to some accounts names one of those, and none of the others:
+// not one it may not use, nor one Codex passes over.
+func TestSkydiveKeyNamesItsOwnAccounts(t *testing.T) {
+	codexSignedIn(t, "two@example.com", "three@example.com")
+	seen := skydiveUp(t, nil)
+	skydiveOn(t)
+	id := func(user string) string { return "codex/" + provider.LoginID("codex", user) }
+	keys, secrets := newCaller(t, "Held")
+	if _, err := access.Update("accounts-key", access.Change{Key: keys[0].ID, Accounts: []string{id("two@example.com"), id("three@example.com")}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.SetLoginOn("codex", "three@example.com", false); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		named string
+		code  int
+	}{{"", http.StatusCreated}, {id("two@example.com"), http.StatusCreated}, {id("me@example.com"), 0}, {id("three@example.com"), 0}} {
+		w := skydiveSendOn(c.named, "/realtime/sd", skydiveAsk, secrets[0])
+		if c.code != 0 && w.Code != c.code || c.code == 0 && (w.Code < 400 || strings.Contains(w.Body.String(), "me@example.com")) {
+			t.Errorf("%q: %d %s", c.named, w.Code, w.Body)
+		}
+	}
+	if got := skydiveAccts(seen()); !slices.Equal(got, []string{"acct-2", "acct-2"}) {
+		t.Errorf("asked %v, want its own account twice", got)
 	}
 }
 

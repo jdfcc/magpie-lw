@@ -210,16 +210,18 @@ func artifactsMCPTools() []any {
 							"endpoints: HTTP API; server: sync; call: voice; desktop: native app; plus device perms (camera/microphone/geolocation/midi/motion/display/speech). " +
 							"Read " + artifactGuideTool + " first. Omit to keep; {} clears.",
 					},
-					"label":           map[string]any{"type": "string", "description": "Version label (<=60 chars)"},
-					"version":         map[string]any{"type": "integer", "minimum": 1, "description": "Expected latest version (optimistic lock)"},
-					"type":            map[string]any{"type": "string", "description": "Starter template: docs, slides, design, sheets, data, whiteboard, 3d"},
-					"icon":            map[string]any{"type": "string", "description": "Short icon keyword or emoji"},
-					"session_context": map[string]any{"type": "string", "description": "Cross-session memo kept on the artifact"},
-					"pin":             map[string]any{"type": "boolean", "description": "Pin or unpin the artifact"},
-					"asset":           map[string]any{"type": "boolean", "description": "Upload file_path/file_paths or copy from_id/asset_ids to /_blob/"},
-					"file_paths":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Up to 32 local files to upload when asset:true"},
-					"from_id":         map[string]any{"type": "string", "description": "Source artifact id/URL to copy asset_ids from"},
-					"asset_ids":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Asset IDs to copy from from_id"},
+					"label":            map[string]any{"type": "string", "description": "Version label (<=60 chars)"},
+					"version":          map[string]any{"type": "integer", "minimum": 1, "description": "Expected latest version (optimistic lock)"},
+					"force":            map[string]any{"type": "boolean", "description": "Bypass version lock"},
+					"overwrite_unread": map[string]any{"type": "boolean", "description": "Bypass unread-version check"},
+					"type":             map[string]any{"type": "string", "description": "Starter template: docs, slides, motion, design, sheets, data, whiteboard, 3d"},
+					"icon":             map[string]any{"type": "string", "description": "Short icon keyword or emoji"},
+					"session_context":  map[string]any{"type": "string", "description": "Cross-session memo kept on the artifact"},
+					"pin":              map[string]any{"type": "boolean", "description": "Pin or unpin the artifact"},
+					"asset":            map[string]any{"type": "boolean", "description": "Upload file_path/file_paths or copy from_id/asset_ids to /_blob/"},
+					"file_paths":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Up to 32 local files to upload when asset:true"},
+					"from_id":          map[string]any{"type": "string", "description": "Source artifact id/URL to copy asset_ids from"},
+					"asset_ids":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Asset IDs to copy from from_id"},
 				},
 			},
 			"annotations": map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false},
@@ -236,7 +238,7 @@ func artifactsMCPTools() []any {
 				"type": "object",
 				"properties": map[string]any{
 					"capabilities": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "The ones the page uses, e.g. [\"db\", \"user\", \"types\"]; left out, every one"},
-					"type":         map[string]any{"type": "string", "description": "Optional artifact type manifest to inspect: docs, slides, design, sheets, data, whiteboard, 3d, or all"},
+					"type":         map[string]any{"type": "string", "description": "Optional artifact type manifest to inspect: docs, slides, motion, design, sheets, data, whiteboard, 3d, or all"},
 				},
 			},
 			// not always loaded: only a page that uses a capability needs it,
@@ -331,7 +333,7 @@ func artifactsMCPTools() []any {
 				"type": "object",
 				"properties": map[string]any{
 					"id":              ref,
-					"action":          map[string]any{"type": "string", "enum": []string{"read", "reply", "resolve", "reopen", "delete", "status", "watch"}},
+					"action":          map[string]any{"type": "string", "enum": []string{"read", "reply", "resolve", "reopen", "delete", "status", "watch", "unwatch", "resume_replies"}},
 					"thread_id":       map[string]any{"type": "string", "description": "Comment thread id (for single-thread read, reply, resolve, reopen, delete)"},
 					"comment_id":      map[string]any{"type": "string", "description": "Optional single comment id for delete"},
 					"text":            map[string]any{"type": "string", "description": "Reply text (1 to 4096 bytes UTF-8)"},
@@ -384,6 +386,7 @@ func artifactsMCPTools() []any {
 			"annotations": map[string]any{"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false},
 		},
 		artifactEndpointsToolDef(ref),
+		artifactReplToolDef(ref),
 		map[string]any{
 			"name":  artifactShareTool,
 			"title": "Share artifact",
@@ -476,29 +479,31 @@ func (a *artifactSource) UnmarshalJSON(b []byte) error {
 }
 
 type artifactArgs struct {
-	FilePath       string                     `json:"file_path"`
-	FilePaths      []string                   `json:"file_paths"`
-	HTML           *string                    `json:"html"`
-	Title          string                     `json:"title"`
-	Description    string                     `json:"description"`
-	ID             string                     `json:"id"`
-	URL            string                     `json:"url"`
-	Root           string                     `json:"root"`
-	Files          map[string]*artifactSource `json:"files"`
-	Edits          []artifact.FileEdit        `json:"edits"`
-	Label          string                     `json:"label"`
-	Version        flexCount                  `json:"version"`
-	Path           string                     `json:"path"`
-	Paths          []string                   `json:"paths"`
-	OutDir         string                     `json:"out_dir"`
-	Query          string                     `json:"query"`
-	Scope          string                     `json:"scope"`
-	Cursor         string                     `json:"cursor"`
-	PageToken      string                     `json:"page_token"`
-	Limit          flexCount                  `json:"limit"`
-	Icon           *string                    `json:"icon"`
-	SessionContext *string                    `json:"session_context"`
-	Pin            *bool                      `json:"pin"`
+	FilePath        string                     `json:"file_path"`
+	FilePaths       []string                   `json:"file_paths"`
+	HTML            *string                    `json:"html"`
+	Title           string                     `json:"title"`
+	Description     string                     `json:"description"`
+	ID              string                     `json:"id"`
+	URL             string                     `json:"url"`
+	Root            string                     `json:"root"`
+	Files           map[string]*artifactSource `json:"files"`
+	Edits           []artifact.FileEdit        `json:"edits"`
+	Label           string                     `json:"label"`
+	Version         flexCount                  `json:"version"`
+	Force           bool                       `json:"force"`
+	OverwriteUnread bool                       `json:"overwrite_unread"`
+	Path            string                     `json:"path"`
+	Paths           []string                   `json:"paths"`
+	OutDir          string                     `json:"out_dir"`
+	Query           string                     `json:"query"`
+	Scope           string                     `json:"scope"`
+	Cursor          string                     `json:"cursor"`
+	PageToken       string                     `json:"page_token"`
+	Limit           flexCount                  `json:"limit"`
+	Icon            *string                    `json:"icon"`
+	SessionContext  *string                    `json:"session_context"`
+	Pin             *bool                      `json:"pin"`
 	// asset upload / copy / read / delete
 	Asset       bool     `json:"asset"`
 	AssetID     string   `json:"asset_id"`
@@ -786,9 +791,11 @@ func (s *Server) artifactsMCPCall(r *http.Request, m mcpMessage) (any, map[strin
 			said, err = artifactRoomToolCall(c, a)
 		case artifactEndpointsTool:
 			said, err = artifactEndpointsToolCall(r.Context(), p.Arguments)
+		case artifactReplTool:
+			said, err = artifactReplToolCall(r.Context(), c, p.Arguments)
 		default:
 			return nil, map[string]any{"code": -32602, "message": "unknown tool " + p.Name + ": this server has " +
-				strings.Join([]string{artifactPublishTool, artifactGuideTool, artifactReadTool, artifactListTool, artifactOpenTool, artifactDataTool, artifactCommentsTool, artifactCheckTool, artifactRoomTool, artifactEndpointsTool, artifactShareTool, artifactDeleteTool}, ", ")}
+				strings.Join([]string{artifactPublishTool, artifactGuideTool, artifactReadTool, artifactListTool, artifactOpenTool, artifactDataTool, artifactCommentsTool, artifactCheckTool, artifactRoomTool, artifactEndpointsTool, artifactReplTool, artifactShareTool, artifactDeleteTool}, ", ")}
 		}
 		if err != nil {
 			return toolResult(err.Error(), true), nil
@@ -1008,6 +1015,9 @@ func artifactPublish(c *artifactCaller, a artifactArgs) (string, error) {
 		SessionContext: a.SessionContext,
 		Pin:            a.Pin,
 	}
+	if a.Force || a.OverwriteUnread {
+		p.Base = 0
+	}
 	if rootDir != "" && p.Cwd == "" {
 		p.Cwd = rootDir
 	}
@@ -1112,7 +1122,32 @@ func artifactPublish(c *artifactCaller, a artifactArgs) (string, error) {
 			if err != nil {
 				return "", err
 			}
-			p.Page = b
+			ext := strings.ToLower(filepath.Ext(where))
+			if ext == ".jsx" || ext == ".tsx" {
+				var before []byte
+				if p.ID != "" {
+					page, _, err := artifact.File(p.ID, 0, "")
+					if err == nil {
+						before, err = os.ReadFile(page)
+					}
+					// one that isn't there is PublishPage's to say
+					if err != nil && !errors.Is(err, artifact.ErrNotFound) && !errors.Is(err, fs.ErrNotExist) {
+						return "", err
+					}
+				}
+				base := filepath.Base(where)
+				wrapped, werr := artifact.WrapStandaloneJSX(context.Background(), base, string(b), a.Title, before)
+				if werr != nil {
+					return "", werr
+				}
+				p.Page = wrapped
+				if p.Files == nil {
+					p.Files = map[string][]byte{}
+				}
+				p.Files[base] = b
+			} else {
+				p.Page = b
+			}
 		case p.ID == "":
 			return "", errors.New("give the page: file_path (a local .html file) or html")
 		}
@@ -1817,6 +1852,44 @@ func ServeArtifactElsewhere(w http.ResponseWriter, r *http.Request, base, ref, n
 	serveArtifact(nil, w, r, base, ref, name, true)
 }
 
+// serveCompiledScript answers with f, a .jsx, .tsx or .ts file of an
+// artifact, as the JavaScript it compiles to, or with why it doesn't. False,
+// with nothing written and f at its start, when f isn't text: a video's
+// segment is a .ts too, and is served as it is.
+func serveCompiledScript(w http.ResponseWriter, r *http.Request, name string, f io.ReadSeeker) bool {
+	src, err := io.ReadAll(io.LimitReader(f, artifact.MaxScriptSource+1))
+	if err != nil {
+		http.Error(w, "the artifact can't be read", http.StatusInternalServerError)
+		return true
+	}
+	if bytes.IndexByte(src, 0) >= 0 {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			http.Error(w, "the artifact can't be read", http.StatusInternalServerError)
+			return true
+		}
+		return false
+	}
+	if len(src) > artifact.MaxScriptSource {
+		http.Error(w, fmt.Sprintf("a script to compile is at most %d MiB: add ?raw=1 for the file itself", artifact.MaxScriptSource>>20), http.StatusRequestEntityTooLarge)
+		return true
+	}
+	compiled, err := artifact.TransformJSX(r.Context(), name, string(src))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return true
+	}
+	h := w.Header()
+	h.Set("Content-Type", "text/javascript; charset=utf-8")
+	h.Set("Content-Security-Policy", artifactPageCSP)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Referrer-Policy", "no-referrer")
+	// a module script comes from the page's opaque origin
+	h.Set("Access-Control-Allow-Origin", "*")
+	h.Set("Cache-Control", "no-store")
+	_, _ = io.WriteString(w, compiled)
+	return true
+}
+
 // serveArtifact serves the page or file name of the artifact version ref
 // names, in its folder under base; reader: to another computer's
 // browser. s is the gateway serving it, nil for magpie web's read-only
@@ -1879,6 +1952,10 @@ func serveArtifact(s *Server, w http.ResponseWriter, r *http.Request, base, ref,
 		ct = "text/html; charset=utf-8"
 	}
 	isHTML := strings.HasPrefix(ct, "text/html")
+	// Transparently compile .jsx/.tsx/.ts supporting scripts on serve (unless ?raw=1).
+	if !page && !isHTML && artifact.IsTranspilableScript(name) && r.URL.Query().Get("raw") != "1" && serveCompiledScript(w, r, name, f) {
+		return
+	}
 	// any other file is served from the disk as it is, a range at a
 	// time: a version's file may be up to artifact.MaxFile, and a video
 	// asks for many ranges

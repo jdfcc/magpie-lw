@@ -19,7 +19,8 @@ import (
 // member, whose price is named; the calls of no known price, counted and
 // in neither sum; and the latest calls one by one. It is read in the same
 // pass as the group's row (savedLocked), so its members add up to the
-// row's figure exactly.
+// row's figure exactly. The row's own Own and dearerCalls say which calls
+// saved nothing, or cost more, and why.
 type savedProof struct {
 	ID     string `json:"id"`
 	Name   string `json:"name"`
@@ -30,6 +31,12 @@ type savedProof struct {
 	MemberName     string     `json:"memberName,omitempty"`
 	MemberProvider string     `json:"memberProvider,omitempty"`
 	Price          proofPrice `json:"price"`
+	// PeakCalls are the calls made in the peak hours (catalog.Peak) of the
+	// member that answered or of the one they are weighed against (dear.at),
+	// and PeakMembers those members: at twice their list price then, so a
+	// cost can't be worked out from the prices here without it
+	PeakCalls   int          `json:"peakCalls,omitempty"`
+	PeakMembers []peakMember `json:"peakMembers,omitempty"`
 	// Members are the members that answered a call, the most of Alone
 	// first; Recent the latest calls, the newest first
 	Members []proofMember `json:"members"`
@@ -55,9 +62,17 @@ func priceOf(p catalog.Price) proofPrice {
 	return proofPrice{Input: p.Input, Output: p.Output, CacheRead: p.CacheRead, CacheWrite: p.CacheWrite, CacheWrite1h: p.OneHour()}
 }
 
+// peakMember is a member billed at its peak price in the period.
+type peakMember struct {
+	Member   string `json:"member"` // "provider/model"
+	Name     string `json:"name,omitempty"`
+	Provider string `json:"provider,omitempty"`
+}
+
 // proofMember is one member's calls in the period: Cost what they cost at
-// its price, Alone the same tokens at the priciest member's. Price is its
-// price on its latest priced call; nil when none of its calls had one.
+// its price, Alone the same tokens at the priciest member's, or at its own
+// where that was dearer (dear.weigh). Price is its price on its latest
+// priced call; nil when none of its calls had one.
 type proofMember struct {
 	Member       string      `json:"member"` // "provider/model"
 	Name         string      `json:"name,omitempty"`
@@ -93,7 +108,7 @@ type proofCall struct {
 	Alone        float64   `json:"alone"`
 }
 
-// add counts a call sumSavings gave the group: p is its price, nil for
+// add counts a call savedWeigh gave the group: p is its price, nil for
 // none. A nil proof is a new one.
 func (pr *savedProof) add(r usage.Record, p *catalog.Price, cost, alone float64) *savedProof {
 	if pr == nil {
@@ -149,6 +164,23 @@ func (pr *savedProof) add(r usage.Record, p *catalog.Price, cost, alone float64)
 	return pr
 }
 
+// atPeak notes a call of price p made in its member's peak hours, or in
+// those of the member of d it is weighed against.
+func (pr *savedProof) atPeak(r usage.Record, p catalog.Price, d dear) {
+	own := p.Peak.At(r.Time)
+	member, _, peak := d.at(r.Time)
+	if !own && !peak {
+		return
+	}
+	pr.PeakCalls++
+	if own && !slices.ContainsFunc(pr.PeakMembers, func(m peakMember) bool { return memberIs(m.Member, r.Provider, r.Model) }) {
+		pr.PeakMembers = append(pr.PeakMembers, peakMember{Member: r.Provider + "/" + r.Model})
+	}
+	if peak && !slices.ContainsFunc(pr.PeakMembers, func(m peakMember) bool { return m.Member == member }) {
+		pr.PeakMembers = append(pr.PeakMembers, peakMember{Member: member})
+	}
+}
+
 // memberIs says member is provider + "/" + model.
 func memberIs(member, provider, model string) bool {
 	return len(member) == len(provider)+1+len(model) && member[len(provider)] == '/' &&
@@ -159,8 +191,23 @@ func memberIs(member, provider, model string) bool {
 func (pr *savedProof) latest() {
 	pr.newest()
 	if len(pr.Recent) > proofRecent {
-		pr.Recent = pr.Recent[:proofRecent:proofRecent]
+		// in room of their own: what is kept of a group until its next
+		// reading held the room of four times as many
+		pr.Recent = slices.Clone(pr.Recent[:proofRecent])
 	}
+}
+
+// clone is pr apart from it, for done, which cuts and sorts it.
+func (pr *savedProof) clone() *savedProof {
+	c := *pr
+	c.Members, c.Recent, c.PeakMembers = slices.Clone(pr.Members), slices.Clone(pr.Recent), slices.Clone(pr.PeakMembers)
+	for i := range c.Members {
+		if p := c.Members[i].Price; p != nil {
+			at := *p
+			c.Members[i].Price = &at // add writes the next price in its place
+		}
+	}
+	return &c
 }
 
 // newest puts the newest calls first.
@@ -174,6 +221,7 @@ func (pr *savedProof) done(id string, p usage.Period, d dear, s groupSaving) {
 	pr.ID, pr.Name, pr.Period, pr.groupSaving = id, d.name, string(p), s
 	pr.Price = priceOf(d.price)
 	pr.latest()
+	slices.SortFunc(pr.PeakMembers, func(a, b peakMember) int { return cmp.Compare(a.Member, b.Member) })
 	slices.SortStableFunc(pr.Members, func(a, b proofMember) int {
 		return cmp.Or(cmp.Compare(b.Alone, a.Alone), cmp.Compare(b.Unpriced, a.Unpriced), cmp.Compare(a.Member, b.Member))
 	})
@@ -183,14 +231,10 @@ func (pr *savedProof) done(id string, p usage.Period, d dear, s groupSaving) {
 // page: false when the group saved nothing to show in it (no priced call).
 func savedProofOf(now time.Time, p usage.Period, id string) (savedProof, bool) {
 	routingSaved.Lock()
-	_, proofs := savedLocked(now, p)
-	pr := proofs[id]
+	pr := savedLocked(now, p).proofs[id]
 	var out savedProof
 	if pr != nil && pr.Calls > 0 {
-		// a copy: the kept one is read by the next asker too
-		out = *pr
-		out.Members = slices.Clone(pr.Members)
-		out.Recent = slices.Clone(pr.Recent)
+		out = *pr.clone() // the kept one is read by the next asker too
 	}
 	routingSaved.Unlock()
 	if out.ID == "" {
@@ -216,6 +260,9 @@ func savedProofOf(now time.Time, p usage.Period, id string) (savedProof, bool) {
 	out.MemberName, out.MemberProvider = split(out.Member)
 	for i := range out.Members {
 		out.Members[i].Name, out.Members[i].Provider = split(out.Members[i].Member)
+	}
+	for i := range out.PeakMembers {
+		out.PeakMembers[i].Name, out.PeakMembers[i].Provider = split(out.PeakMembers[i].Member)
 	}
 	agents := map[string]string{}
 	if usageapi.Clients != nil {

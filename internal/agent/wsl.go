@@ -81,6 +81,12 @@ type place struct {
 	// gen: a place made for a headless generation (gen.go), whose files
 	// go to another computer
 	gen bool
+	// held is what the change going on there does to the stash, kept until
+	// its file is written (once); nil with none
+	held *heldStash
+	// drafts are the files that change is made in, their text in memory
+	// (edit.Once) to their path
+	drafts map[string]string
 }
 
 func here(home string) place { return place{home: home} }
@@ -604,8 +610,10 @@ var wslKinds = []wslKind{
 	{id: "stepcode", name: "StepCode", dir: ".stepcode", in: stepcodeIn,
 		asleep: wslOwnAsleep("stepcode", "model")},
 	// only its settings.json: its sign-in, sessions and prompt history,
-	// read on this machine for Claude Code here, aren't read in a distro
-	{id: "claude", name: "Claude Code", dir: ".claude", bin: "claude", in: claudeIn,
+	// read on this machine for Claude Code here, aren't read in a distro.
+	// Its version says whether it still has an auto mode check of its own
+	// (claudeLocalCheckEnds)
+	{id: "claude", name: "Claude Code", dir: ".claude", bin: "claude", in: claudeIn, version: true,
 		asleep: func(key string) func(map[string]string) []Option {
 			switch key {
 			case "model":
@@ -1223,17 +1231,26 @@ func wslAgent(k wslKind, d distro) *Agent {
 	}
 	// what a set leaves is kept at once, in case the distro stops before
 	// the next look
+	kept := func(set func(string) error) func(string) error {
+		if set == nil {
+			return nil
+		}
+		return func(v string) error {
+			err := set(v)
+			for _, g := range a.Fields {
+				g.Get()
+			}
+			wslSave()
+			return err
+		}
+	}
 	for i := range a.Fields {
 		f := &a.Fields[i]
-		if set := f.Set; set != nil {
-			f.Set = func(v string) error {
-				err := set(v)
-				for _, g := range a.Fields {
-					g.Get()
-				}
-				wslSave()
-				return err
-			}
+		f.Set, f.Back = kept(f.Set), kept(f.Back)
+	}
+	if whole := a.whole; whole != nil {
+		a.whole = func(do func(in *Agent) error) error {
+			return kept(func(string) error { return whole(do) })("")
 		}
 	}
 	return a
@@ -1250,9 +1267,15 @@ func unreached(a *Agent, err error) *Agent {
 		if a.Fields[i].Set != nil {
 			a.Fields[i].Set = func(string) error { return err }
 		}
+		if a.Fields[i].Back != nil {
+			a.Fields[i].Back = func(string) error { return err }
+		}
 	}
 	if a.Sync != nil {
 		a.Sync = func() error { return err }
+	}
+	if a.whole != nil {
+		a.whole = func(func(in *Agent) error) error { return err }
 	}
 	return a
 }
@@ -1404,8 +1427,8 @@ func wslAgentsOf(ds []distro) []*Agent {
 			k := wslKindOf("omp")
 			k.id, k.name = "omp#"+name, "omp · "+name
 			k.in = func(at place) *Agent {
-				return ompAt(at, at.join(".omp", "profiles", name, "agent"),
-					func() ompProviderEntry { return ompProviderAt(at.gw(), at.version) })
+				dir := at.join(".omp", "profiles", name, "agent")
+				return ompAt(at, dir, func() ompProviderEntry { return ompProviderAt(at.gw(), at.ompVersion(dir)) })
 			}
 			out = append(out, wslAgent(k, d))
 		}
@@ -2051,6 +2074,19 @@ func wslLastSeen(name, key string) string {
 	return ""
 }
 
+// wslPiOffPath is the distro's pi when its probe found it in Pi's own bin
+// folder, where it looks last (wslFinder): a terminal there has that on its
+// PATH only when Pi's install script was let add it. "" for any other, and
+// for a distro never probed; none is asked.
+func wslPiOffPath(name string) string {
+	wsl.Lock()
+	defer wsl.Unlock()
+	if d := wsl.seen[name]; d != nil && strings.HasSuffix(d.Paths["pi"], "/.pi/agent/bin/pi") {
+		return d.Paths["pi"]
+	}
+	return ""
+}
+
 // wslReady are the distros running now that the probe found kind in, each
 // with its mirrored networking settled, ready for a read of its files.
 // Only magpie's memory of them and which run (wslRunningWithin) are
@@ -2162,6 +2198,35 @@ func wslList(args ...string) (names []string, ok bool) {
 // didn't ask leaves Net "", read as .wslconfig says, as before.)
 const wslProbeVersion = 2
 
+// wslFinder is what looks for a command in a distro, in sh: wslcmd <name>
+// prints where it is, on PATH or in the folders of wslbin (wslProbeScript
+// says which, and why).
+const wslFinder = `nv="${NVM_DIR:-$HOME/.nvm}"; nd=; [ -s "$nv/nvm.sh" ] && command -v bash >/dev/null 2>&1 && nd=$(NVM_DIR="$nv" timeout 10 bash -c '. "$NVM_DIR/nvm.sh" --no-use >/dev/null 2>&1; nvm_version default 2>/dev/null' </dev/null 2>/dev/null); ` +
+	// Windows' drives, as /proc/mounts has them (C:\ written C:\134)
+	`wm=$(awk '$1 ~ /^[A-Za-z]:/ {print $2}' /proc/mounts 2>/dev/null); ` +
+	`wslwin() { case "$1" in /mnt/[A-Za-z]/*) return 0;; esac; for m in $wm; do case "$1/" in "$m"/*) return 0;; esac; done; return 1; }; ` +
+	`inpath() { o=$IFS; IFS=:; r=; for d in $2; do case "$d" in /*) wslwin "$d" || { [ -f "$d/$1" ] && [ -x "$d/$1" ] && { r="$d/$1"; break; }; };; esac; done; IFS=$o; [ -n "$r" ] && echo "$r"; }; ` +
+	`np=$(sed -n 's/^[[:space:]]*prefix[[:space:]]*=[[:space:]]*//p' "$HOME/.npmrc" 2>/dev/null | head -n1 | tr -d "\"'\r"); case "$np" in "~/"*) np="$HOME/${np#??}";; /*) ;; *) np=;; esac; ` +
+	`fr=; for r in "$FNM_DIR" "${XDG_DATA_HOME:-$HOME/.local/share}/fnm" "$HOME/.fnm"; do case "$r" in /*) [ -d "$r/node-versions" ] && { fr=$r; break; };; esac; done; ` +
+	`vs() { ls "$1" 2>/dev/null | sed 's/^v*\(.*\)$/\1 &/' | sort -t. -k1,1nr -k2,2nr -k3,3nr | cut -d' ' -f2; }; ` +
+	`wslbin() { for d in "$HOME/.bun/bin" "$HOME/.local/bin" "$HOME/.npm-global/bin" "$HOME/.volta/bin" "$HOME/.local/share/pnpm"; do [ -x "$d/$1" ] && { echo "$d/$1"; return 0; }; done; ` +
+	`for v in $nd $(ls "$nv/versions/node" 2>/dev/null | sort -t. -k1.2,1nr -k2,2nr -k3,3nr); do d="$nv/versions/node/$v/bin"; [ -x "$d/$1" ] && { echo "$d/$1"; return 0; }; done; ` +
+	`if [ -n "$fr" ]; then for d in "$fr/aliases/default/bin" $(vs "$fr/node-versions" | sed "s|.*|$fr/node-versions/&/installation/bin|"); do [ -x "$d/$1" ] && { echo "$d/$1"; return 0; }; done; fi; ` +
+	`for d in $(vs "$HOME/.local/share/mise/installs/node" | sed "s|.*|$HOME/.local/share/mise/installs/node/&/bin|"); do [ -x "$d/$1" ] && { echo "$d/$1"; return 0; }; done; ` +
+	`for d in "$HOME/.local/share/mise/shims" "$HOME/.asdf/shims" "$HOME/.npm/bin" ${np:+"$np/bin"} "$HOME/.cargo/bin" "$HOME/.deno/bin" /home/linuxbrew/.linuxbrew/bin "$HOME/.linuxbrew/bin" "${XDG_DATA_HOME:-$HOME/.local/share}/tern/omp/bin" "$HOME/.opencode/bin" "$HOME/.mimocode/bin" "$HOME/.kimi-code/bin"; do [ -x "$d/$1" ] && { echo "$d/$1"; return 0; }; done; ` +
+	// Pi's own bin folder also holds the fd and rg it keeps for itself
+	`if [ "$1" = pi ]; then d=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}; case "$d" in "~") d=$HOME;; "~/"*) d="$HOME/${d#??}";; esac; ` +
+	`case "$d" in /*) [ -x "$d/bin/pi" ] && ! wslwin "$(readlink -f "$d/bin/pi" 2>/dev/null)" && { echo "$d/bin/pi"; return 0; };; esac; fi; return 1; }; ` +
+	`wslcmd() { p=$(command -v "$1" 2>/dev/null) && case "$p" in /*) wslwin "$p" || { echo "$p"; return 0; };; esac; inpath "$1" "$PATH" || wslbin "$1"; }; `
+
+// wslPiManaged is proc.PiManagedVersion in sh: pimv <pi> prints the version
+// of the Pi that Pi's install script put there, read from what the script
+// wrote down, and fails for any other pi.
+const wslPiManaged = `pimv() { l=$(readlink -f "$1" 2>/dev/null) || l=$1; case "$l" in */bin/pi) ;; *) return 1;; esac; g=${l%/bin/pi}/install; ` +
+	`grep -q '"kind":[[:space:]]*"pi-managed-install"' "$g/managed-install.json" 2>/dev/null || return 1; ` +
+	`m=; IFS= read -r m 2>/dev/null <"$g/current-version"; case "$m" in ""|.|..|*[!0-9A-Za-z._+-]*) return 1;; esac; ` +
+	`[ -x "$g/releases/$m/node_modules/.bin/pi" ] || return 1; echo "$m"; }; `
+
 // wslProbeScript() prints the distro's home, what of each of wslKinds it
 // has (each command with where it is), where Windows' drives are mounted,
 // its default route (the Windows host under NAT), and WSL's networking
@@ -2182,7 +2247,10 @@ const wslProbeVersion = 2
 // both (as proc.UserPath did on a Mac or Linux, 9f407cafa).
 //
 // The folders are those of proc.UserBinDirs: fnm's default and then its
-// versions, mise's installs, ~/.npmrc's prefix and Homebrew's among them
+// versions, mise's installs, ~/.npmrc's prefix, Homebrew's and the omp
+// Tern installs (TomXPRIME on #11351) among them, then those that
+// OpenCode's, MiMo Code's and Kimi Code's install scripts put their own
+// command in (proc's ownBins), on PATH from ~/.bashrc too
 // (千里不再 on Discord: a WSL Pi from fnm, not run yet so with no ~/.pi,
 // wasn't found). The shell isn't asked interactively for the PATH ~/.bashrc
 // builds: under timeout(1) an interactive bash stops itself on the
@@ -2191,22 +2259,14 @@ const wslProbeVersion = 2
 // A command on Windows' drives isn't the distro's (parseProbe), so one
 // there is looked past (wslwin): WSL puts Windows' PATH on the distro's,
 // and a Pi npm installed on Windows hid the distro's own from wslbin.
+//
+// The pi of Pi's own install script is looked for in Pi's bin folder last
+// (proc's piBin; huoxin on X): with none of the home's bin folders on PATH,
+// as in a new Ubuntu, it is there alone. Its version is what the script
+// wrote down (wslPiManaged): asked with --version, a Pi on a Node of nvm's
+// says only that there is no node.
 var wslProbeScript = sync.OnceValue(func() string {
-	s := `nv="${NVM_DIR:-$HOME/.nvm}"; nd=; [ -s "$nv/nvm.sh" ] && command -v bash >/dev/null 2>&1 && nd=$(NVM_DIR="$nv" timeout 10 bash -c '. "$NVM_DIR/nvm.sh" --no-use >/dev/null 2>&1; nvm_version default 2>/dev/null' </dev/null 2>/dev/null); ` +
-		// Windows' drives, as /proc/mounts has them (C:\ written C:\134)
-		`wm=$(awk '$1 ~ /^[A-Za-z]:/ {print $2}' /proc/mounts 2>/dev/null); ` +
-		`wslwin() { case "$1" in /mnt/[A-Za-z]/*) return 0;; esac; for m in $wm; do case "$1/" in "$m"/*) return 0;; esac; done; return 1; }; ` +
-		`inpath() { o=$IFS; IFS=:; r=; for d in $2; do case "$d" in /*) wslwin "$d" || { [ -f "$d/$1" ] && [ -x "$d/$1" ] && { r="$d/$1"; break; }; };; esac; done; IFS=$o; [ -n "$r" ] && echo "$r"; }; ` +
-		`np=$(sed -n 's/^[[:space:]]*prefix[[:space:]]*=[[:space:]]*//p' "$HOME/.npmrc" 2>/dev/null | head -n1 | tr -d "\"'\r"); case "$np" in "~/"*) np="$HOME/${np#??}";; /*) ;; *) np=;; esac; ` +
-		`fr=; for r in "$FNM_DIR" "${XDG_DATA_HOME:-$HOME/.local/share}/fnm" "$HOME/.fnm"; do case "$r" in /*) [ -d "$r/node-versions" ] && { fr=$r; break; };; esac; done; ` +
-		`vs() { ls "$1" 2>/dev/null | sed 's/^v*\(.*\)$/\1 &/' | sort -t. -k1,1nr -k2,2nr -k3,3nr | cut -d' ' -f2; }; ` +
-		`wslbin() { for d in "$HOME/.bun/bin" "$HOME/.local/bin" "$HOME/.npm-global/bin" "$HOME/.volta/bin" "$HOME/.local/share/pnpm"; do [ -x "$d/$1" ] && { echo "$d/$1"; return 0; }; done; ` +
-		`for v in $nd $(ls "$nv/versions/node" 2>/dev/null | sort -t. -k1.2,1nr -k2,2nr -k3,3nr); do d="$nv/versions/node/$v/bin"; [ -x "$d/$1" ] && { echo "$d/$1"; return 0; }; done; ` +
-		`if [ -n "$fr" ]; then for d in "$fr/aliases/default/bin" $(vs "$fr/node-versions" | sed "s|.*|$fr/node-versions/&/installation/bin|"); do [ -x "$d/$1" ] && { echo "$d/$1"; return 0; }; done; fi; ` +
-		`for d in $(vs "$HOME/.local/share/mise/installs/node" | sed "s|.*|$HOME/.local/share/mise/installs/node/&/bin|"); do [ -x "$d/$1" ] && { echo "$d/$1"; return 0; }; done; ` +
-		`for d in "$HOME/.local/share/mise/shims" "$HOME/.asdf/shims" "$HOME/.npm/bin" ${np:+"$np/bin"} "$HOME/.cargo/bin" "$HOME/.deno/bin" /home/linuxbrew/.linuxbrew/bin "$HOME/.linuxbrew/bin"; do [ -x "$d/$1" ] && { echo "$d/$1"; return 0; }; done; return 1; }; ` +
-		`wslcmd() { p=$(command -v "$1" 2>/dev/null) && case "$p" in /*) wslwin "$p" || { echo "$p"; return 0; };; esac; inpath "$1" "$PATH" || wslbin "$1"; }; `
-	s += `echo "home:$HOME"; `
+	s := wslFinder + wslPiManaged + `echo "home:$HOME"; `
 	for _, k := range wslKinds {
 		if k.dir != "" {
 			s += `[ -d "$HOME/` + k.dir + `" ] && echo dir:` + k.dir + `; `
@@ -2219,7 +2279,11 @@ var wslProbeScript = sync.OnceValue(func() string {
 			s += `p=$(` + look + `) && echo "bin:` + k.bin + ` $p"`
 			if k.version {
 				// not one on Windows' drives (WSL's /mnt/c), which isn't the distro's
-				s += ` && case "$p" in /mnt/*) ;; *) echo "ver:` + k.id + ` $(PATH="${p%/*}:$PATH" timeout 10 "$p" --version </dev/null 2>&1 | head -n1)";; esac`
+				ver := `PATH="${p%/*}:$PATH" timeout 10 "$p" --version </dev/null 2>&1 | head -n1`
+				if k.id == "pi" {
+					ver = `pimv "$p" || ` + ver
+				}
+				s += ` && case "$p" in /mnt/*) ;; *) echo "ver:` + k.id + ` $(` + ver + `)";; esac`
 			}
 			s += `; `
 		}
@@ -2660,6 +2724,9 @@ var wslViaCandidates = func() []string {
 // another process looks for new vias every 3s. A var for the tests.
 var wslViaListening = func(ip string) bool {
 	addr := net.JoinHostPort(ip, gateway.Port())
+	if netguard.Held(addr) != nil {
+		return false
+	}
 	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(250 * time.Millisecond) {
 		if c, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
 			c.Close()

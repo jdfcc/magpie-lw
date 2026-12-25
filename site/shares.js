@@ -2,10 +2,10 @@
 // agent published with Magpie Artifacts, which its user chose to share,
 // served to anyone with its link.
 //
-// The link is usemagpie.ai/a/<id>: a page of the site's own, a slim bar
+// The link is magpieusercontent.com/a/<id> (PAGES): a page of ours, a slim bar
 // with the artifact's title and a Report link over a frame. The artifact
 // itself is in the frame, served from a host of its own (CONTENT,
-// a.usemagpie.ai/<id>/<version>/<path>) under a CSP sandbox without
+// a.magpieusercontent.com/<id>/<version>/<path>) under a CSP sandbox without
 // allow-same-origin, as magpie serves it on the user's computer: someone
 // else's code, with an opaque origin that reads nothing of the site's. A
 // browser that opens the content host's page at the top (a link in a new
@@ -36,9 +36,17 @@
 
 import * as Live from "./live.js";
 import { madeOnce, callerOf } from "./groups.js";
+import { COMMENTS_CSS, COMMENTS_MARKUP, talk } from "./linkcomments.js";
 
 export const SITE = "https://usemagpie.ai";
-export const CONTENT = "a.usemagpie.ai";
+// Shared pages are strangers' pages, so they are on a domain that holds
+// nothing else: one reported as phishing can get its whole domain blocked,
+// and usemagpie.ai is the site, the downloads and the mail. The API answers
+// on both: a magpie shares through SITE, and the link's page asks its own.
+export const PAGES = "https://magpieusercontent.com";
+export const CONTENT = "a.magpieusercontent.com";
+// where the content was while links were usemagpie.ai/a/<id> (moved)
+const OLD_CONTENT = "a.usemagpie.ai";
 export const MAX_BYTES = 32 << 20; // a version's files together
 export const MAX_FILES = 256; // the page included
 export const RATE = 30; // shares and updates an address makes in an hour
@@ -97,6 +105,13 @@ const COLUMNS = [
   // whether the link takes comments: 1 or 0, and nothing on a share made
   // before there was a switch (live.js commented)
   ["comments", "INTEGER"],
+  // which version of the artifact this one is, as its magpie counts them
+  // (the link counts its own from 1); 0 when it didn't say
+  ["artifact_version", "INTEGER NOT NULL DEFAULT 0"],
+  // the site its link was given on, PAGES by now; nothing on a share made
+  // while links were on SITE, whose magpie holds that link and takes an
+  // owner's link at no other (live.js "owner")
+  ["pages", "TEXT"],
 ];
 async function migrate(db) {
   await db.batch(SCHEMA.map((s) => db.prepare(s)));
@@ -116,7 +131,7 @@ export const schema = (db) => madeOnce(made, db, () => migrate(db));
 
 const TYPES = {
   html: "text/html; charset=utf-8", htm: "text/html; charset=utf-8", css: "text/css; charset=utf-8",
-  js: "text/javascript; charset=utf-8", mjs: "text/javascript; charset=utf-8", json: "application/json; charset=utf-8",
+  js: "text/javascript; charset=utf-8", mjs: "text/javascript; charset=utf-8", jsx: "text/javascript; charset=utf-8", tsx: "text/javascript; charset=utf-8", ts: "text/javascript; charset=utf-8", json: "application/json; charset=utf-8",
   map: "application/json; charset=utf-8", txt: "text/plain; charset=utf-8", md: "text/markdown; charset=utf-8",
   csv: "text/csv; charset=utf-8", xml: "application/xml; charset=utf-8", svg: "image/svg+xml",
   png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", avif: "image/avif",
@@ -232,6 +247,8 @@ async function version(req) {
   // the owner's word on comments; none leaves a share's as it is
   if (meta.comments != null && typeof meta.comments !== "boolean") return { error: "comments is true or false", status: 400 };
   const comments = meta.comments ?? null;
+  const made = meta.artifactVersion ?? 0;
+  if (!Number.isInteger(made) || made < 0 || made > 1e9) return { error: "artifactVersion is the artifact's version, a whole number", status: 400 };
   // the page's data, for a share that keeps it here: [{path, data,
   // version?, updated?}], as magpie's store dumps it
   let data = null;
@@ -247,7 +264,7 @@ async function version(req) {
     }
     if (!Array.isArray(data)) return { error: "the data part is a list of documents", status: 400 };
   }
-  return { title, description, files, bytes, caps, owner, comments, data };
+  return { title, description, files, bytes, caps, owner, comments, made, data };
 }
 
 async function putVersion(bucket, id, n, files) {
@@ -266,7 +283,24 @@ async function dropPrefix(bucket, prefix) {
   }
 }
 
-const shareURL = (id) => `${SITE}/a/${id}`;
+const shareURL = (id) => `${PAGES}/a/${id}`;
+
+// moved sends an address shared pages had on usemagpie.ai to the one they
+// have now, and plain http there to https; null for any other. A browser
+// carries the link's #owner= or #invite= along.
+export function moved(req) {
+  const url = new URL(req.url);
+  let to;
+  if (url.hostname === OLD_CONTENT) to = `https://${CONTENT}`;
+  else if (url.hostname === new URL(SITE).hostname && url.pathname.startsWith("/a/")) to = PAGES;
+  else if (url.protocol === "http:" && [CONTENT, new URL(PAGES).hostname].includes(url.hostname)) to = `https://${url.hostname}`;
+  if (!to) return null;
+  return new Response(null, {
+    status: 301,
+    // a page open since before asks for its files across the two hosts
+    headers: { Location: to + url.pathname + url.search, "Cache-Control": "public, max-age=3600", "Access-Control-Allow-Origin": "*" },
+  });
+}
 
 // capsOf is a share's row's capabilities, {} when there are none
 export function capsOf(row) {
@@ -301,7 +335,7 @@ export async function api(req, env, ctx, now = Date.now()) {
   if (!one) {
     // what the site does beyond sharing a page, for a magpie to ask before
     // it offers it: a site from before this answers 405
-    if (req.method === "GET") return json({ comments: !!(env.LIVE && env.LIVE_KEY) });
+    if (req.method === "GET") return json({ comments: !!(env.LIVE && env.LIVE_KEY), pins: !!(env.LIVE && env.LIVE_KEY) });
     if (req.method !== "POST") return refuse(405, "POST shares a page");
     if (await held(db, req, now)) return refuse(429, `at most ${RATE} shares or updates an hour; try again later`);
     const v = await version(req);
@@ -313,8 +347,8 @@ export async function api(req, env, ctx, now = Date.now()) {
       // be opened
       if (v.data && v.caps.db) await Live.seed(env, id, v.caps, v.data);
       await db
-        .prepare("INSERT INTO shares (id, token, title, description, version, files, bytes, created, updated, caps, owner_id, comments) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?7, ?8, ?9, ?10)")
-        .bind(id, await sha256(token), v.title, v.description, JSON.stringify(v.files.map((f) => f.path)), v.bytes, now, JSON.stringify(v.caps), v.owner, v.comments ? 1 : 0)
+        .prepare("INSERT INTO shares (id, token, title, description, version, files, bytes, created, updated, caps, owner_id, comments, artifact_version, pages) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?7, ?8, ?9, ?10, ?11, ?12)")
+        .bind(id, await sha256(token), v.title, v.description, JSON.stringify(v.files.map((f) => f.path)), v.bytes, now, JSON.stringify(v.caps), v.owner, v.comments ? 1 : 0, v.made, PAGES)
         .run();
     } catch (e) {
       ctx.waitUntil(dropPrefix(bucket, `${id}/`));
@@ -330,6 +364,10 @@ export async function api(req, env, ctx, now = Date.now()) {
   if (!row) return refuse(404, "no such shared page: it was taken down");
   if (!(await authorized(req, env, row))) return refuse(403, "that isn't this page's token");
   if (req.method === "DELETE") {
+    // ?comments=<seq>: only while that is still the last of its comments,
+    // which go with it
+    const seq = new URL(req.url).searchParams.get("comments");
+    if (seq != null && !(await Live.sealed(env, id, /^\d{1,15}$/.test(seq) ? +seq : -1))) return refuse(409, "a comment was written since; read them again");
     await db.batch([db.prepare("DELETE FROM shares WHERE id = ?1").bind(id), db.prepare("DELETE FROM blobs WHERE share = ?1").bind(id)]);
     ctx.waitUntil(dropPrefix(bucket, `${id}/`));
     ctx.waitUntil(Live.drop(env, id));
@@ -355,8 +393,8 @@ export async function api(req, env, ctx, now = Date.now()) {
   // whether a share from before the switch takes comments is told by the
   // capabilities this version replaces, so it is written down with it
   const done = await db
-    .prepare("UPDATE shares SET version = ?1, title = ?2, description = ?3, files = ?4, bytes = ?5, updated = ?6, caps = ?9, comments = COALESCE(?10, comments, ?11) WHERE id = ?7 AND version = ?8 RETURNING comments")
-    .bind(n, v.title, v.description, JSON.stringify(v.files.map((f) => f.path)), v.bytes, now, id, row.version, JSON.stringify(v.caps), v.comments == null ? null : +v.comments, +Live.commented(row))
+    .prepare("UPDATE shares SET version = ?1, title = ?2, description = ?3, files = ?4, bytes = ?5, updated = ?6, caps = ?9, comments = COALESCE(?10, comments, ?11), artifact_version = ?12 WHERE id = ?7 AND version = ?8 RETURNING comments")
+    .bind(n, v.title, v.description, JSON.stringify(v.files.map((f) => f.path)), v.bytes, now, id, row.version, JSON.stringify(v.caps), v.comments == null ? null : +v.comments, +Live.commented(row), v.made)
     .first();
   if (!done) {
     // taken down, or another update won, while this one went up
@@ -384,10 +422,11 @@ async function bundleAPI(req, env, now, id) {
   if (await held(db, req, now, "bundles", BUNDLE_RATE)) return refuse(429, `at most ${BUNDLE_RATE} downloads an hour; try again later`);
   if ((row.access || "anyone") === "invited") {
     const okTok = await authorized(req, env, row);
+    const okOwn = !okTok && (await Live.isOwner(db, id, req.headers.get("X-Owner-Key") || ""));
     // the query is where magpies released before the header put it
     const inv = req.headers.get("X-Magpie-Invite") || new URL(req.url).searchParams.get("invite") || "";
-    const okInv = !okTok && inv && (await Live.redeem(db, id, inv, now));
-    if (!okTok && !okInv) return refuse(403, "access_required");
+    const okInv = !okTok && !okOwn && inv && (await Live.redeem(db, id, inv, now));
+    if (!okTok && !okOwn && !okInv) return refuse(403, "access_required");
   }
   let fileList = [];
   try { fileList = JSON.parse(row.files || "[]"); } catch {}
@@ -531,7 +570,46 @@ function ogCard(row) {
 // a session: that there is a page, not its name or what it is about
 const HIDDEN = { title: "Shared page", description: "", caps: "{}" };
 
-// page answers usemagpie.ai/a/<id>[/<path>]: the bar and the frame, or
+// oembed answers GET /api/oembed?url=... for public link-accessible shares
+// (returning standard oEmbed 1.0 JSON pointing to ?embed=1; invited shares
+// are never disclosed).
+export async function oembed(req, env) {
+  if (req.method !== "GET" && req.method !== "HEAD") return refuse(405, "GET /api/oembed");
+  const url = new URL(req.url);
+  const target = url.searchParams.get("url") || "";
+  const m = target.match(/\/a\/([a-z2-7]{16})(?:\/|$|\?|#)/);
+  if (!m) return json({ error: "missing or invalid shared artifact url" }, 400);
+  if (!env.SHARES_DB) return json({ error: "not found" }, 404);
+  await schema(env.SHARES_DB);
+  const row = await env.SHARES_DB.prepare("SELECT title, description, access FROM shares WHERE id = ?1").bind(m[1]).first();
+  if (!row || row.access === "invited") return json({ error: "not found" }, 404);
+  const mw = Math.min(1920, Math.max(240, Number(url.searchParams.get("maxwidth")) || 800));
+  const mh = Math.min(1200, Math.max(180, Number(url.searchParams.get("maxheight")) || 600));
+  const embedSrc = `${shareURL(m[1])}?embed=1`;
+  const payload = {
+    type: "rich",
+    version: "1.0",
+    title: row.title || "Magpie Artifact",
+    provider_name: "Magpie",
+    provider_url: SITE,
+    width: mw,
+    height: mh,
+    thumbnail_url: `${shareURL(m[1])}/og.svg`,
+    thumbnail_width: 1200,
+    thumbnail_height: 630,
+    html: `<iframe src="${esc(embedSrc)}" width="${mw}" height="${mh}" style="border:0;border-radius:10px" loading="lazy" allowfullscreen></iframe>`,
+  };
+  return new Response(req.method === "HEAD" ? null : JSON.stringify(payload), {
+    status: 200,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Access-Control-Allow-Origin": "*",
+      "Cache-Control": "public, max-age=300",
+    },
+  });
+}
+
+// page answers magpieusercontent.com/a/<id>[/<path>]: the bar and the frame, or
 // null for another path. An invited share's is the bar alone: its title
 // and the address of its content come with the session, which only those
 // invited are given.
@@ -553,6 +631,7 @@ export async function page(req, env) {
   const row = await env.SHARES_DB.prepare("SELECT title, description, version, caps, access, comments FROM shares WHERE id = ?1").bind(m[1]).first();
   if (!row) return gone();
   const invited = row.access === "invited";
+  const embed = !invited && url.searchParams.get("embed") === "1";
   // who may see an invited share is settled by its session, so where none
   // can be opened nothing is shown
   if (invited && !(env.LIVE && env.LIVE_KEY)) return gone();
@@ -571,6 +650,8 @@ export async function page(req, env) {
   const rest = sub.split("/").map(encodeURIComponent).join("/") + url.search;
   const src = `https://${CONTENT}/${m[1]}/${row.version}/${rest}`;
   const cfg = invited ? { id: m[1], key, path: rest } : { id: m[1], key };
+  // the comments' places are on the page itself, not on a file of its
+  if (!sub) cfg.main = true;
   const report = `mailto:${REPORT_TO}?subject=${encodeURIComponent("Report a shared page: " + m[1])}&body=${encodeURIComponent(shareURL(m[1]) + "\n\nWhat's wrong with it:\n")}`;
   const said = invited ? HIDDEN : row;
   const title = esc(said.title), desc = esc(said.description || "");
@@ -588,30 +669,37 @@ ${desc ? `<meta name="description" content="${desc}">\n<meta property="og:descri
 <meta name="twitter:title" content="${title}">
 <meta name="robots" content="noindex">
 <meta name="referrer" content="no-referrer">
-<link rel="icon" href="/favicon.png">
+${!invited ? `<link rel="alternate" type="application/json+oembed" href="${esc(SITE + "/api/oembed?url=" + encodeURIComponent(shareURL(m[1])))}">\n` : ""}<link rel="icon" href="${SITE}/favicon.png">
 <style>
 :root{color-scheme:light dark;--bg:#fff;--fg:#1d1d1f;--mute:#6e6e73;--line:rgba(0,0,0,.1)}
 @media (prefers-color-scheme:dark){:root{--bg:#1c1c1e;--fg:#f5f5f7;--mute:#98989d;--line:rgba(255,255,255,.12)}}
+html[data-theme="dark"]{color-scheme:dark;--bg:#1c1c1e;--fg:#f5f5f7;--mute:#98989d;--line:rgba(255,255,255,.12)}
+html[data-theme="light"]{color-scheme:light;--bg:#fff;--fg:#1d1d1f;--mute:#6e6e73;--line:rgba(0,0,0,.1)}
 html,body{margin:0;height:100%;background:var(--bg);color:var(--fg)}
 body{display:flex;flex-direction:column;font:13px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif}
-header{flex:none;display:flex;align-items:center;gap:16px;height:40px;padding:0 16px;border-bottom:1px solid var(--line)}
+header{flex:none;display:flex;align-items:center;gap:12px;height:40px;padding:0 16px;border-bottom:1px solid var(--line)}
 h1{flex:1;min-width:0;margin:0;font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 a,.me{color:var(--mute);text-decoration:none;white-space:nowrap;transition:color .15s ease}
 a:hover,.me:hover{color:var(--fg)}
 .brand{display:flex;align-items:center;gap:6px;color:var(--fg);font-weight:600}
 .brand img{width:16px;height:16px}
 @media (prefers-color-scheme:dark){.brand img{filter:invert(1)}}
-iframe{flex:1;width:100%;border:0}
-${live ? LIVE_CSS : ""}</style>
+html[data-theme="dark"] .brand img{filter:invert(1)}
+html[data-theme="light"] .brand img{filter:none}
+iframe{flex:1;width:100%;border:0;margin:0 auto;display:block}
+${live ? LIVE_CSS : ""}${comments ? COMMENTS_CSS : ""}</style>
 </head>
 <body>
-<header><h1 title="${title}">${title}</h1>${live ? `<span class="peers" hidden></span><button class="follow-tag" type="button" hidden></button>${comments ? `<button class="cmt-btn" type="button" hidden>Comments</button>` : ""}${own ? `<button class="remix-btn" type="button" hidden>Remix</button><button class="qr-btn" type="button" hidden>QR</button>` : ""}<button class="me" type="button" hidden></button>` : ""}<a class="brand" href="${SITE}/" target="_blank" rel="noopener"><img src="${SITE}/img/magpie-small.svg" alt="">magpie</a><a href="${esc(report)}">Report</a></header>
-<iframe${invited ? "" : ` src="${esc(live ? src + "#magpie-share=" + key : src)}"`} title="${title}" sandbox="${SANDBOX}" allow="clipboard-write; fullscreen" referrerpolicy="no-referrer"></iframe>
-${comments ? `<aside class="cmt-drawer" hidden><div class="cmt-head"><strong>Comments</strong><button class="cmt-close" type="button">×</button></div><div class="cmt-list"></div><form class="cmt-form"><input class="cmt-in" maxlength="2000" placeholder="Add a comment"><button type="submit">Post</button></form></aside>
-` : ""}${live ? `<div class="gate" hidden><div class="gate-card"><h2>Access required</h2><p class="gate-msg">This shared artifact is invite-only.</p><form class="gate-form"><input class="gate-note" maxlength="300" placeholder="Note for the owner (optional)"><button type="submit">Request access</button></form></div></div>
+${embed ? "" : `<header><h1 title="${title}">${title}</h1>${live ? `<span class="peers" hidden></span><button class="follow-tag" type="button" hidden></button>${comments ? `<button class="cmt-btn" type="button" hidden></button>` : ""}${own ? `<button class="remix-btn" type="button" hidden>Remix</button><button class="qr-btn" type="button" hidden>QR</button>` : ""}<button class="more-btn" type="button" hidden aria-label="More">⋯</button><button class="me" type="button" hidden></button>` : ""}<a class="brand" href="${SITE}/" target="_blank" rel="noopener"><img src="${SITE}/img/magpie-small.svg" alt="">magpie</a><a class="report" href="${esc(report)}">Report</a></header>\n`}${comments && !embed ? `<div class="stage"><div class="view">` : ""}<iframe${invited ? "" : ` src="${esc(live ? src + "#magpie-share=" + key : src)}"`} title="${title}" sandbox="${SANDBOX}" allow="clipboard-write; fullscreen" referrerpolicy="no-referrer"></iframe>
+${comments && !embed ? `<div class="pins"></div></div>${COMMENTS_MARKUP}</div>
+` : ""}${live ? `<div class="more-menu" hidden><button class="theme-btn" type="button">Theme: Auto</button><button class="width-btn" type="button">Width: Full</button><button class="src-btn" type="button">View source</button><button class="access-btn" type="button" hidden>Manage access</button></div>
+<div class="gate" hidden><div class="gate-card"><h2>Access required</h2><p class="gate-msg">This shared artifact is invite-only.</p><form class="gate-form"><input class="gate-note" maxlength="300" placeholder="Note for the owner (optional)"><button type="submit">Request access</button></form></div></div>
 <div class="qr-modal" hidden><div class="qr-card"><div class="qr-svg"></div><div class="qr-url"></div><button class="qr-close" type="button">Close</button></div></div>
+<div class="src-modal" hidden><div class="src-card"><div class="src-head"><strong class="src-title">Source</strong><div class="src-tabs"></div><button class="src-dl" type="button">Download HTML</button><button class="src-print" type="button">Print</button><button class="src-close" type="button">Close</button></div><pre class="src-code"></pre></div></div>
+<div class="remix-modal" hidden><div class="remix-card"><h3>Remix in Magpie</h3><p class="remix-hint">Open directly in your local Magpie or copy the CLI command.</p><code class="remix-cmd"></code><div class="remix-acts"><a class="remix-open" href="#">Open in Magpie</a><button class="remix-copy" type="button">Copy CLI</button><button class="remix-dl" type="button">Download HTML</button><button class="remix-close" type="button">Close</button></div></div></div>
+<div class="access-modal" hidden><div class="access-card"><div class="access-head"><strong>Share Access</strong><button class="access-close" type="button">Close</button></div><div class="access-body"></div></div></div>
 <form class="sheet" hidden><input class="nm" maxlength="40" autocomplete="nickname" placeholder="Name others see" required><input class="em" type="email" maxlength="254" autocomplete="email" placeholder="Email, to sign in on any device" hidden><input class="cd" maxlength="6" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" placeholder="Code from the email" hidden><button type="submit">Join</button><button class="out" type="button" hidden>Sign out</button></form>
-<script nonce="${nonce}">var __name = (f) => f, qrMatrix = ${qrMatrix.toString()};(${shell.toString()})(${JSON.stringify(cfg).replace(/</g, "\\u003c")})</script>
+<script nonce="${nonce}">var __name = (f) => f, qrMatrix = ${qrMatrix.toString()}${comments ? `, talk = ${talk.toString()}` : ""};(${shell.toString()})(${JSON.stringify(cfg).replace(/</g, "\\u003c")})</script>
 ` : ""}</body>
 </html>
 `;
@@ -623,32 +711,39 @@ ${comments ? `<aside class="cmt-drawer" hidden><div class="cmt-head"><strong>Com
       // page is served as its author wrote it, with nothing of the site run
       // in it
       "Cache-Control": "no-cache, no-transform",
-      "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; img-src ${SITE}; frame-src https://${CONTENT}; connect-src 'self' ${SITE.replace(/^https:/, "wss:")}; base-uri 'none'; form-action 'none'`,
+      "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; img-src ${SITE}; frame-src https://${CONTENT}; connect-src 'self' ${PAGES.replace(/^https:/, "wss:")}; base-uri 'none'; form-action 'none'${invited ? "; frame-ancestors 'none'" : ""}`,
       "X-Content-Type-Options": "nosniff",
       "Referrer-Policy": "no-referrer",
     },
   });
 }
 
-const LIVE_CSS = `.me,.cmt-btn,.remix-btn,.qr-btn,.follow-tag{flex:none;font:inherit;background:none;border:0;padding:0;color:var(--mute);cursor:pointer}
-.me:hover,.cmt-btn:hover,.remix-btn:hover,.qr-btn:hover,.follow-tag:hover{color:var(--fg)}
+const LIVE_CSS = `.me,.cmt-btn,.remix-btn,.qr-btn,.follow-tag,.more-btn{flex:none;font:inherit;background:none;border:0;padding:0;color:var(--mute);cursor:pointer;white-space:nowrap}
+.me:hover,.cmt-btn:hover,.remix-btn:hover,.qr-btn:hover,.follow-tag:hover,.more-btn:hover{color:var(--fg)}
+.more-menu{position:fixed;top:44px;right:12px;z-index:4;display:flex;flex-direction:column;gap:2px;min-width:168px;padding:6px;border-radius:10px;background:var(--bg);border:1px solid var(--line);box-shadow:0 8px 28px rgba(0,0,0,.16)}
+.more-menu[hidden]{display:none}
+.more-menu button{font:inherit;text-align:left;padding:6px 10px;border:0;border-radius:6px;background:transparent;color:var(--fg);cursor:pointer}
+.more-menu button:hover{background:var(--line)}
+.more-menu button[hidden]{display:none}
 .follow-tag{padding:2px 8px;border-radius:999px;border:1px solid var(--line);color:var(--fg);font-size:12px}
 .peers{display:flex;align-items:center}
 .peers button{display:grid;place-items:center;width:22px;height:22px;margin-left:-6px;border-radius:50%;border:2px solid var(--bg);background:var(--line);color:var(--fg);font-size:10px;font-weight:600;padding:0;cursor:pointer}
 .peers button.on{outline:2px solid #0a84ff;outline-offset:1px}
-.cmt-drawer{position:fixed;top:40px;right:0;bottom:0;width:300px;z-index:2;display:flex;flex-direction:column;background:var(--bg);border-left:1px solid var(--line);box-shadow:-6px 0 24px rgba(0,0,0,.14)}
-.cmt-drawer[hidden]{display:none}
-.cmt-head{display:flex;justify-content:space-between;align-items:center;padding:10px 12px;border-bottom:1px solid var(--line)}
-.cmt-list{flex:1;overflow:auto;padding:10px 12px;display:flex;flex-direction:column;gap:10px}
-.cmt-item{padding:8px 10px;border:1px solid var(--line);border-radius:8px;font-size:12px}
-.cmt-item b{display:block;margin-bottom:2px}
-.cmt-form{display:flex;gap:6px;padding:10px;border-top:1px solid var(--line)}
-.cmt-form input{flex:1;font:inherit;padding:6px 8px;border:1px solid var(--line);border-radius:6px;background:transparent;color:var(--fg)}
-.cmt-form button,.gate button,.qr-modal button,.cmt-close{font:inherit;padding:5px 10px;border-radius:6px;border:1px solid var(--line);background:transparent;color:var(--fg);cursor:pointer}
-.gate,.qr-modal{position:fixed;inset:40px 0 0 0;z-index:3;display:grid;place-items:center;background:rgba(0,0,0,.45)}
-.gate[hidden],.qr-modal[hidden]{display:none}
-.gate-card,.qr-card{width:min(360px,90vw);padding:20px;border-radius:12px;background:var(--bg);border:1px solid var(--line);display:flex;flex-direction:column;gap:10px}
-.gate-card h2{margin:0;font-size:16px}
+.gate button,.qr-modal button,.src-modal button,.remix-modal button,.remix-open,.access-modal button{font:inherit;padding:5px 10px;border-radius:6px;border:1px solid var(--line);background:transparent;color:var(--fg);cursor:pointer;text-decoration:none}
+.gate,.qr-modal,.src-modal,.remix-modal,.access-modal{position:fixed;inset:40px 0 0 0;z-index:3;display:grid;place-items:center;background:rgba(0,0,0,.45)}
+.gate[hidden],.qr-modal[hidden],.src-modal[hidden],.remix-modal[hidden],.access-modal[hidden]{display:none}
+.gate-card,.qr-card,.remix-card,.access-card{width:min(440px,92vw);max-height:84vh;overflow:auto;padding:20px;border-radius:12px;background:var(--bg);border:1px solid var(--line);display:flex;flex-direction:column;gap:10px}
+.src-card{width:min(860px,94vw);height:min(78vh,680px);padding:14px;border-radius:12px;background:var(--bg);border:1px solid var(--line);display:flex;flex-direction:column;gap:10px}
+.src-head,.access-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.src-tabs{display:flex;gap:6px;margin-right:auto;overflow:auto}
+.src-tabs button.on{background:var(--fg);color:var(--bg);border-color:var(--fg)}
+.src-code{flex:1;margin:0;padding:12px;overflow:auto;border:1px solid var(--line);border-radius:8px;font:12px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;word-break:break-word}
+.remix-cmd{padding:8px 10px;border-radius:6px;border:1px solid var(--line);font:12px ui-monospace,monospace;word-break:break-all}
+.remix-acts{display:flex;gap:8px;flex-wrap:wrap}
+.remix-open{background:var(--fg);color:var(--bg);border-color:var(--fg)}
+.access-row{display:flex;align-items:center;gap:8px;justify-content:space-between;padding:6px 0;border-top:1px solid var(--line);font-size:12px}
+.access-card input,.access-card select{font:inherit;padding:5px 8px;border-radius:6px;border:1px solid var(--line);background:transparent;color:var(--fg)}
+.gate-card h2,.remix-card h3{margin:0;font-size:16px}
 .gate-card input{font:inherit;padding:6px 8px;border-radius:6px;border:1px solid var(--line);background:transparent;color:var(--fg)}
 .qr-card{align-items:center;text-align:center}.qr-url{font-size:11px;color:var(--mute);word-break:break-all}
 .sheet{position:fixed;top:44px;right:12px;z-index:4;display:flex;flex-wrap:wrap;gap:8px;width:240px;padding:12px;border-radius:10px;background:var(--bg);border:1px solid var(--line);box-shadow:0 8px 28px rgba(0,0,0,.16);transform-origin:top right;transition:opacity .18s cubic-bezier(.23,1,.32,1),transform .18s cubic-bezier(.23,1,.32,1)}
@@ -772,13 +867,21 @@ export function qrMatrix(text) {
 // by name, or by a code emailed to them when the site sends mail (the
 // session's mail), opens a session (live.js), shows who else has the page open,
 // and holds the one socket, which it relays to the frame:
-//   frame → here  {magpie: "artifact-share", type: "hello", key} + a port
+//   frame → here  {magpie: "artifact-share", type: "hello", key, picks} + a port
 //   on the port:
 //   frame → here  {magpie: "artifact-share", type: "live", msg} a room message
 //                 {magpie: "artifact-share", type: "bye"} as it goes
 //   here → frame  {magpie: "artifact-share", type: "session", api, token, viewer, caps}
 //                 {magpie: "artifact-share", type: "live", msg} from the socket,
 //                 and {t: "open"} or {t: "closed"} as it comes and goes
+// The session goes to a page that has a use for it (its caps). Comments on
+// the link are on the same port, with a runtime that says picks, and say
+// nothing of what is written or by whom:
+//   here → frame  {type: "mode", on} to pick a place, {type: "pins", list} of
+//                 {id, path, x, y}, {type: "reveal", path} to scroll to one
+//   frame → here  {type: "compose", anchor, label, quote} the place picked,
+//                 {type: "placed", map} where the pins are, {type: "hover"} and
+//                 {type: "drag-box"} with a rect or null, {type: "escape"}
 // The frame's origin is opaque, and a link in the frame opens another page
 // in that same window, at the same opaque origin, so neither the origin
 // nor the window tells the page's document from another. The frame is
@@ -787,6 +890,8 @@ export function qrMatrix(text) {
 // only that document holds. One that says hello without the key (the page
 // reloaded itself, or another page) gets the frame opened again, at a new
 // key.
+// cfg is {id, key}, path for an invited share, and main when the frame is
+// the share's index.html, the one file whose places a comment can name.
 // The link's page runs shell's source alone, without the bundle's
 // helpers: wrangler keeps names, so esbuild may name each inner function
 // with __name, which the page's script defines as nothing.
@@ -815,36 +920,89 @@ export function shell(cfg) {
   mail.placeholder = MAIL;
   digits.placeholder = CODE;
   sheet.querySelector(".out").textContent = OUT;
+  document.querySelector(".report").textContent = { en: "Report", zh: "举报", "zh-tw": "檢舉", ja: "報告", de: "Melden" }[lang];
   let pending = null; // an emailed code's challenge, and the name typed
+  // tab keeps what the browser won't (its cookies are blocked, or it has
+  // no room) in this history entry: a page loaded again still has it, and
+  // nothing but this site can read it
+  const tab = {
+    get: (k) => (history.state && history.state.magpie && history.state.magpie[k]) || null,
+    set(k, v) {
+      if (v == null && !tab.get(k)) return;
+      const all = Object.assign({}, history.state && history.state.magpie);
+      if (v == null) delete all[k];
+      else all[k] = v;
+      try {
+        history.replaceState({ magpie: all }, "");
+      } catch {}
+    },
+  };
   const store = {
     get(k) {
       try {
-        return JSON.parse(localStorage.getItem(k) || "null");
+        return tab.get(k) || JSON.parse(localStorage.getItem(k) || "null");
       } catch {
         return null;
       }
     },
     set(k, v) {
+      let kept = v == null;
       try {
-        v == null ? localStorage.removeItem(k) : localStorage.setItem(k, JSON.stringify(v));
+        if (v == null) localStorage.removeItem(k);
+        else localStorage.setItem(k, JSON.stringify(v));
+        kept = true;
       } catch {}
+      tab.set(k, kept ? null : v);
     },
+  };
+  // again loads the page again, with the words typed in the comments
+  const again = () => {
+    if (comments) comments.stay();
+    location.reload();
   };
   const OWNER = "magpie.owner." + ID, VISITOR = "magpie.visitor";
   let code = (location.hash.match(/(?:^#|&)owner=([A-Za-z0-9_-]+)/) || [])[1] || "";
   let invite = (location.hash.match(/(?:^#|&)invite=([A-Za-z0-9_-]+)/) || [])[1] || "";
-  if (code || invite) history.replaceState(null, "", location.pathname + location.search);
-  const cmtBtn = document.querySelector(".cmt-btn"), cmtDrawer = document.querySelector(".cmt-drawer");
-  const cmtList = cmtDrawer && cmtDrawer.querySelector(".cmt-list"), cmtForm = cmtDrawer && cmtDrawer.querySelector(".cmt-form");
+  if (code || invite) history.replaceState(history.state, "", location.pathname + location.search);
   const remixBtn = document.querySelector(".remix-btn"), qrBtn = document.querySelector(".qr-btn"), followTag = document.querySelector(".follow-tag");
-  const gate = document.querySelector(".gate"), qrModal = document.querySelector(".qr-modal");
-  let session = null, port = null, ws = null, wait = 1000, timer = 0, renewal = 0, followingPeer = "";
+  const moreBtn = document.querySelector(".more-btn"), moreMenu = document.querySelector(".more-menu");
+  const themeBtn = document.querySelector(".theme-btn"), widthBtn = document.querySelector(".width-btn"), srcBtn = document.querySelector(".src-btn"), accessBtn = document.querySelector(".access-btn");
+  const gate = document.querySelector(".gate"), qrModal = document.querySelector(".qr-modal"), srcModal = document.querySelector(".src-modal"), remixModal = document.querySelector(".remix-modal"), accessModal = document.querySelector(".access-modal");
+  let session = null, port = null, ws = null, wait = 1000, timer = 0, renewal = 0, followingPeer = "", cachedBundle = null;
+  let curTheme = store.get("magpie.share.theme") || "system";
+  const WIDTHS = [0, 1280, 700, 400];
+  let widthIdx = 0;
   const toFrame = (m) => port && port.postMessage(Object.assign({ magpie: TAG }, m));
-  const give = () => session && toFrame({ type: "session", api: session.api, token: session.token, viewer: session.viewer, caps: session.caps });
+  const applyTheme = () => {
+    if (curTheme === "dark" || curTheme === "light") document.documentElement.dataset.theme = curTheme;
+    else delete document.documentElement.dataset.theme;
+    if (themeBtn) themeBtn.textContent = "Theme: " + (curTheme === "dark" ? "Dark" : curTheme === "light" ? "Light" : "Auto");
+    toFrame({ type: "theme", theme: curTheme });
+  };
+  const applyWidth = () => {
+    const px = WIDTHS[widthIdx] || 0;
+    frame.style.maxWidth = px ? px + "px" : "";
+    if (widthBtn) widthBtn.textContent = "Width: " + (px ? px + "px" : "Full");
+  };
+  if (moreBtn && moreMenu) {
+    moreBtn.addEventListener("click", (e) => { e.stopPropagation(); moreMenu.hidden = !moreMenu.hidden; });
+    addEventListener("pointerdown", (e) => !moreMenu.hidden && !moreMenu.contains(e.target) && e.target !== moreBtn && (moreMenu.hidden = true));
+    addEventListener("keydown", (e) => { if (e.key === "Escape" && !moreMenu.hidden) moreMenu.hidden = true; });
+  }
+  applyTheme();
+  // a page with no use for a session isn't told who is looking at it
+  const give = () => {
+    if (session && Object.keys(session.caps || {}).length) toFrame({ type: "session", api: session.api, token: session.token, viewer: session.viewer, caps: session.caps, sampleEnabled: !!session.sampleEnabled });
+    toFrame({ type: "theme", theme: curTheme });
+  };
   const drop = () => {
     if (port) port.close();
     port = null;
+    if (comments) comments.bye();
   };
+  // the comments, on a link that takes them (linkcomments.js, whose talk
+  // the page has beside this)
+  const comments = document.querySelector(".cmt-btn") && window.talk({ id: ID, lang, toFrame, tab, signIn: () => show(true) });
 
   // the page's address as a QR code; null when it is too long for one
   function drawQR(text) {
@@ -860,42 +1018,130 @@ export function shell(cfg) {
     return pic;
   }
 
-  async function loadComments() {
-    if (!session || !cmtList) return;
-    const r = await fetch("/api/shares/" + ID + "/rt/comments", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ t: session.token, op: "list" }) }).catch(() => null);
-    if (!r || !r.ok) return;
-    const j = await r.json();
-    cmtList.replaceChildren();
-    for (const th of j.threads || []) {
-      const box = document.createElement("div");
-      box.className = "cmt-item";
-      const first = (th.comments && th.comments[0]) || {};
-      const b = document.createElement("b");
-      b.textContent = (first.authorName || "Viewer") + (th.resolved ? " (Resolved)" : "");
-      const p = document.createElement("div");
-      p.textContent = first.text || "";
-      box.append(b, p);
-      cmtList.append(box);
-    }
+  async function fetchBundle() {
+    if (cachedBundle) return cachedBundle;
+    const ok = store.get(OWNER);
+    const r = await fetch("/api/shares/" + ID + "/bundle", ok ? { headers: { "X-Owner-Key": ok } } : undefined).catch(() => null);
+    if (!r || !r.ok) return null;
+    cachedBundle = await r.json().catch(() => null);
+    return cachedBundle;
   }
-  if (cmtBtn && cmtDrawer) {
-    cmtBtn.addEventListener("click", () => { cmtDrawer.hidden = !cmtDrawer.hidden; if (!cmtDrawer.hidden) loadComments(); });
-    cmtDrawer.querySelector(".cmt-close").addEventListener("click", () => { cmtDrawer.hidden = true; });
-    cmtForm.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const inp = cmtForm.querySelector(".cmt-in"), text = inp.value.trim();
-      if (!text || !session) return;
-      const r = await fetch("/api/shares/" + ID + "/rt/comments", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ t: session.token, op: "create", text }) }).catch(() => null);
-      if (r && r.ok) { inp.value = ""; loadComments(); }
+  function b64Text(b64) {
+    try { return new TextDecoder().decode(Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))); } catch { return ""; }
+  }
+  async function downloadHTML() {
+    const b = await fetchBundle();
+    const idx = b && Array.isArray(b.files) ? b.files.find((f) => f.path === "index.html") : null;
+    if (!idx) return;
+    const blob = new Blob([b64Text(idx.contentBase64)], { type: "text/html;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = (document.title || ID).replace(/[^A-Za-z0-9_.-]+/g, "-") + ".html";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+  }
+  if (themeBtn) {
+    themeBtn.addEventListener("click", () => {
+      curTheme = curTheme === "system" ? "dark" : curTheme === "dark" ? "light" : "system";
+      store.set("magpie.share.theme", curTheme);
+      applyTheme();
     });
   }
-  if (remixBtn) {
-    remixBtn.addEventListener("click", async () => {
-      const cmd = "magpie artifacts import " + location.origin + "/a/" + ID;
+  if (widthBtn) {
+    widthBtn.addEventListener("click", () => { widthIdx = (widthIdx + 1) % WIDTHS.length; applyWidth(); });
+  }
+  if (srcBtn && srcModal) {
+    srcBtn.addEventListener("click", async () => {
+      if (moreMenu) moreMenu.hidden = true;
+      srcModal.hidden = false;
+      const codeEl = srcModal.querySelector(".src-code"), tabsEl = srcModal.querySelector(".src-tabs");
+      codeEl.textContent = "Loading…"; tabsEl.replaceChildren();
+      const b = await fetchBundle();
+      if (!b || !Array.isArray(b.files)) { codeEl.textContent = "Source unavailable for this share."; return; }
+      const showFile = (f, btn) => {
+        for (const x of tabsEl.querySelectorAll("button")) x.classList.toggle("on", x === btn);
+        codeEl.textContent = b64Text(f.contentBase64);
+      };
+      b.files.forEach((f, i) => {
+        const tb = document.createElement("button"); tb.type = "button"; tb.textContent = f.path;
+        tb.addEventListener("click", () => showFile(f, tb));
+        tabsEl.append(tb);
+        if (i === 0) showFile(f, tb);
+      });
+    });
+    srcModal.querySelector(".src-dl").addEventListener("click", downloadHTML);
+    srcModal.querySelector(".src-print").addEventListener("click", () => { try { frame.contentWindow.print(); } catch { window.print(); } });
+    srcModal.querySelector(".src-close").addEventListener("click", () => { srcModal.hidden = true; });
+  }
+  if (remixBtn && remixModal) {
+    remixBtn.addEventListener("click", () => {
+      const pageUrl = location.origin + "/a/" + ID;
+      const cmd = "magpie artifacts import " + pageUrl;
+      remixModal.querySelector(".remix-cmd").textContent = cmd;
+      remixModal.querySelector(".remix-open").href = "magpie://artifacts/import?url=" + encodeURIComponent(pageUrl);
+      remixModal.hidden = false;
+    });
+    remixModal.querySelector(".remix-copy").addEventListener("click", async (e) => {
+      const cmd = remixModal.querySelector(".remix-cmd").textContent;
       try { if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(cmd); } catch {}
-      remixBtn.textContent = "Copied CLI";
-      setTimeout(() => { remixBtn.textContent = "Remix"; }, 1600);
+      e.target.textContent = "Copied";
+      setTimeout(() => { e.target.textContent = "Copy CLI"; }, 1400);
     });
+    remixModal.querySelector(".remix-dl").addEventListener("click", downloadHTML);
+    remixModal.querySelector(".remix-close").addEventListener("click", () => { remixModal.hidden = true; });
+  }
+  if (accessBtn && accessModal) {
+    const loadAccess = async () => {
+      const body = accessModal.querySelector(".access-body");
+      body.textContent = "Loading…";
+      const ok = store.get(OWNER);
+      if (!ok) { body.textContent = "Owner session required."; return; }
+      const r = await fetch("/api/shares/" + ID + "/access", { headers: { "X-Owner-Key": ok } }).catch(() => null);
+      if (!r || !r.ok) { body.textContent = "Could not load access settings."; return; }
+      const st = await r.json();
+      body.replaceChildren();
+      const mkBtn = (label, fn) => { const b = document.createElement("button"); b.type = "button"; b.textContent = label; b.addEventListener("click", fn); return b; };
+      const modeRow = document.createElement("div"); modeRow.className = "access-row";
+      modeRow.append(document.createTextNode("Visibility: " + st.access), mkBtn(st.access === "invited" ? "Switch to Anyone" : "Switch to Invite-only", async () => {
+        await send("/api/shares/" + ID + "/access", { owner: ok, access: st.access === "invited" ? "anyone" : "invited" }, "PATCH");
+        loadAccess();
+      }));
+      body.append(modeRow);
+      const linkRow = document.createElement("div"); linkRow.className = "access-row";
+      linkRow.append(document.createTextNode("Invite links (" + (st.links || []).length + ")"), mkBtn("New 1-time link", async () => {
+        const lr = await send("/api/shares/" + ID + "/links", { owner: ok, role: st.defaultRole || "interact", maxUses: 1 }, "POST");
+        if (lr && lr.ok) {
+          const lj = await lr.json();
+          // as it is sent to someone: the page's title in front of the
+          // address, on one line
+          const name = document.title.replace(/\s+/g, " ").trim();
+          try { if (navigator.clipboard) await navigator.clipboard.writeText(name && name !== "Untitled" ? name + " " + lj.url : lj.url); } catch {}
+        }
+        loadAccess();
+      }));
+      body.append(linkRow);
+      for (const rq of (st.requests || []).filter((x) => x.status === "pending")) {
+        const rr = document.createElement("div"); rr.className = "access-row";
+        rr.append(document.createTextNode((rq.name || rq.visitor) + (rq.note ? ": " + rq.note : "")), mkBtn("Approve", async () => {
+          await send("/api/shares/" + ID + "/requests/" + encodeURIComponent(rq.id), { owner: ok, decision: "approve", role: st.defaultRole || "interact" }, "POST");
+          loadAccess();
+        }), mkBtn("Deny", async () => {
+          await send("/api/shares/" + ID + "/requests/" + encodeURIComponent(rq.id), { owner: ok, decision: "deny" }, "POST");
+          loadAccess();
+        }));
+        body.append(rr);
+      }
+      for (const ac of st.acl || []) {
+        const ar = document.createElement("div"); ar.className = "access-row";
+        ar.append(document.createTextNode((ac.label || ac.subject) + " (" + ac.role + ")"), mkBtn("Remove", async () => {
+          await send("/api/shares/" + ID + "/access", { owner: ok, remove: ac.subject }, "PATCH");
+          loadAccess();
+        }));
+        body.append(ar);
+      }
+    };
+    accessBtn.addEventListener("click", () => { if (moreMenu) moreMenu.hidden = true; accessModal.hidden = false; loadAccess(); });
+    accessModal.querySelector(".access-close").addEventListener("click", () => { accessModal.hidden = true; });
   }
   if (qrBtn && qrModal) {
     qrBtn.addEventListener("click", () => {
@@ -934,10 +1180,10 @@ export function shell(cfg) {
     }
     code = "";
     invite = "";
-    if (r.status === 404) return location.reload();
+    if (r.status === 404) return again();
     if (r.status === 403) {
       // shown before, and not to be seen any more
-      if (base) return location.reload();
+      if (base) return again();
       if (gate) gate.hidden = false;
       me.textContent = (v && v.name) || IN;
       me.hidden = false;
@@ -948,7 +1194,7 @@ export function shell(cfg) {
     // access changed since this page was made: it is made again. An
     // invited share's content is at the address its session says, others'
     // at the one the page came with.
-    if (base ? !!got.content && !base.startsWith(got.content) : !got.content) return location.reload();
+    if (base ? !!got.content && !base.startsWith(got.content) : !got.content) return again();
     if (gate) gate.hidden = true;
     session = got;
     if (!base) {
@@ -957,7 +1203,8 @@ export function shell(cfg) {
       base = got.content + cfg.path;
       frame.src = base + "#magpie-share=" + key;
     }
-    if (cmtBtn) cmtBtn.hidden = !session.comments;
+    if (moreBtn) moreBtn.hidden = false;
+    if (accessBtn) accessBtn.hidden = !session.viewer.owner;
     if (remixBtn) remixBtn.hidden = false;
     if (qrBtn) qrBtn.hidden = false;
     if (session.ownerKey) store.set(OWNER, session.ownerKey);
@@ -965,6 +1212,8 @@ export function shell(cfg) {
     else if (v && !v.signed && !session.viewer.owner && !session.viewer.guest) store.set(VISITOR, Object.assign({}, v, { signed: true }));
     bar();
     give();
+    if (comments && !session.comments) comments.off();
+    else if (comments) comments.session(session);
     // the token ends at exp: a new one ten minutes before, and a socket
     // that carries it (the old one's claims end with it)
     clearTimeout(renewal);
@@ -988,9 +1237,9 @@ export function shell(cfg) {
   }
 
   function connect() {
-    if (session.socket === false) return;
+    if (session.socket === false) return comments && comments.down();
     let up = false;
-    const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/api/shares/" + ID + "/rt/live?t=" + encodeURIComponent(session.token);
+    const url = (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/api/shares/" + ID + "/rt/live?t=" + encodeURIComponent(session.commentToken || session.token);
     try {
       ws = new WebSocket(url);
     } catch {
@@ -1001,6 +1250,7 @@ export function shell(cfg) {
       wait = 1000;
       if (session.viewer.id) ws.send(JSON.stringify({ t: "join", room: BAR }));
       toFrame({ type: "live", msg: { t: "open" } });
+      if (comments) comments.up();
     };
     ws.onmessage = (e) => {
       let m;
@@ -1009,15 +1259,12 @@ export function shell(cfg) {
       } catch {
         return;
       }
-      if (m.t === "version") return location.reload();
+      if (m.t === "version") return again();
       if (m.t === "comments") {
-        // the owner stopped comments, or asked for them on a page that
-        // was opened without
-        if (m.on === false && cmtBtn) {
-          cmtBtn.hidden = cmtDrawer.hidden = true;
-          cmtList.replaceChildren();
-        } else if (m.on && (!cmtBtn || cmtBtn.hidden)) location.reload();
-        else if (cmtDrawer && !cmtDrawer.hidden) loadComments();
+        // the owner asked for comments on a page opened without, or
+        // stopped them
+        if (m.on && !(comments && session.comments)) return again();
+        if (comments) typeof m.on === "boolean" ? m.on || comments.off() : comments.heard(m);
         return;
       }
       if (m.room === BAR) return heard(m);
@@ -1028,8 +1275,9 @@ export function shell(cfg) {
       seen.clear();
       showPeers();
       toFrame({ type: "live", msg: { t: "closed" } });
-      if (e.code === 4000) return location.reload();
-      if (e.code === 4001) return location.reload();
+      if (comments) comments.down();
+      if (e.code === 4000) return again();
+      if (e.code === 4001) return again();
       // refused at once: the session may have been ended, so another is
       // asked for
       if (e.code === 4002 || lapsed() || !up) return later(open);
@@ -1058,13 +1306,14 @@ export function shell(cfg) {
       const d = p.data;
       if (!d || d.magpie !== TAG || p.target !== port) return;
       if (d.type === "bye") return drop();
-      if (d.type !== "live") return;
+      if (d.type !== "live") return comments && comments.framed(d);
       const m = d.msg;
       if (!m || typeof m !== "object" || m.room === BAR || !ws || ws.readyState !== 1) return;
       ws.send(JSON.stringify(m));
     };
     give();
     if (ws && ws.readyState === 1) toFrame({ type: "live", msg: { t: "open" } });
+    if (comments) comments.hello(!!e.data.picks && !!cfg.main);
   });
 
   // who else has the page open, by the names they signed in with
@@ -1144,7 +1393,11 @@ export function shell(cfg) {
     requestAnimationFrame(() => requestAnimationFrame(() => sheet.classList.remove("in")));
   }
   me.addEventListener("click", () => show(sheet.hidden));
-  addEventListener("keydown", (e) => e.key === "Escape" && show(false));
+  addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || e.isComposing) return;
+    if (!sheet.hidden) show(false);
+    else if (comments) comments.esc();
+  });
   addEventListener("pointerdown", (e) => !sheet.hidden && !sheet.contains(e.target) && e.target !== me && show(false));
   const say = (input, words) => {
     input.setCustomValidity(words);
@@ -1173,7 +1426,7 @@ export function shell(cfg) {
       }
       const got = await r.json();
       store.set(VISITOR, { key: got.key, name: got.name, signed: true });
-      return location.reload();
+      return again();
     }
     const name = field.value.trim();
     if (!name) return;
@@ -1188,7 +1441,8 @@ export function shell(cfg) {
     if (!r || !r.ok) return say(field, FAIL);
     const got = await r.json();
     store.set(VISITOR, { key: v ? v.key : got.key, name: got.name, signed: !!(v && v.signed) });
-    location.reload();
+    if (comments && session && session.comments) comments.named();
+    again();
   });
   sheet.querySelector(".out").addEventListener("click", async () => {
     const v = store.get(VISITOR);
@@ -1196,7 +1450,7 @@ export function shell(cfg) {
     if (v && v.signed) await fetch("/api/visitors/me", { method: "DELETE", headers: { Authorization: "Bearer " + v.key } }).catch(() => null);
     store.set(VISITOR, null);
     store.set(OWNER, null);
-    location.reload();
+    again();
   });
 
   open();

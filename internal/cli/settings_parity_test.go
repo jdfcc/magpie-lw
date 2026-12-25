@@ -176,8 +176,8 @@ func TestPagesSourceIsMagpiesOwn(t *testing.T) {
 	if !strings.Contains(pages, "window.vendorRows = function rows(") {
 		t.Error("vendorrows.js, a page script of magpie's own, isn't read")
 	}
-	if strings.Contains(pages, "__esbuild_esm_mermaid_nm") {
-		t.Error("vendor/mermaid/mermaid.min.js, a library shipped as published, is read as a page")
+	if strings.Contains(pages, "var temml=function(){") {
+		t.Error("vendor/temml/temml.min.js, a library shipped as published, is read as a page")
 	}
 }
 
@@ -251,6 +251,7 @@ var cliForRoute = map[string]string{
 	"GET /api/davsync":                     "magpie webdav",
 	"POST /api/backup/export":              "magpie backup",
 	"POST /api/backup/import":              "magpie restore",
+	"POST /api/backup/look":                "magpie restore",
 	"GET /api/datafolder":                  "magpie data",
 	"POST /api/datafolder/{action}":        "magpie data move",
 	"POST /api/davsync/{action}":           "magpie webdav",
@@ -334,6 +335,9 @@ var notYet = map[string]string{
 	"GET /api/appearance/css":                    W,  // appearance.go: the stylesheet of the accent and the picture behind the pages; the accent is `magpie settings set accent`
 	"GET /api/appearance/wallpaper":              W,  // appearance.go
 	"POST /api/appearance/wallpaper":             W,  // appearance.go: the picture comes from the window's file picker
+	"GET /api/appearance/folder":                 W,  // wallpaperdir.go: the pictures of the background image folder
+	"POST /api/appearance/folder":                W,  // wallpaperdir.go
+	"GET /api/appearance/folder/thumb":           W,  // wallpaperdir.go
 	"GET /api/quit":                              W,  // api.go: the window's Quit question
 	"POST /api/quit/disconnect":                  W,  // api.go: the Quit question's Disconnect and quit, which quits the app
 	"POST /api/restart":                          W,  // restart.go: the app starting itself again, as the tray's Restart magpie does
@@ -448,7 +452,7 @@ var notYet = map[string]string{
 	"POST /api/settings/update-skip":             S2, // api.go
 	"POST /api/settings/workbuddy-checkin":       S2, // api.go
 	"POST /api/served/stats":                     P,  // servedcheck.go: which model answered each account, the marks on its row
-	"POST /api/served/check":                     P,  // servedcheck.go: a small count check on every account that is on, from a model's menu
+	"POST /api/served/check":                     P,  // servedcheck.go: a small count check on the accounts picked of those that are on, at a level picked, from a model's menu
 	"POST /api/usage/arrange":                    W,  // api.go
 	"POST /api/warm-all":                         A,  // api.go: All accounts warms every account in use (5bd41301b)
 	"POST /api/warm-now":                         A,  // api.go
@@ -548,6 +552,7 @@ var notYet = map[string]string{
 	"GET /api/library/check/subagents":           L,  // library.go: the prompt check's findings (gandli on X); no command yet
 	"GET /api/library/check/commands":            L,  // library.go: the prompt check's findings (gandli on X); no command yet
 	"GET /api/library/check/found-skills":        L,  // library.go: the skill check of the skills outside the library (Hexguu on X); `skill take-over` says its warnings
+	"GET /api/library/check/found-servers":       L,  // library.go: the MCP server check of the ones only an agent has; no command yet
 	"POST /api/library/check/market-server":      L,  // library.go: a market MCP server's check before it is added
 	"POST /api/library/market/translate":         L,  // library.go: Discover's descriptions in the GUI's language
 	"POST /api/library/mcp-account":              L,  // library.go
@@ -606,9 +611,13 @@ var notYet = map[string]string{
 	"POST /api/omarchy/widget":                   W,  // omarchy.go
 	"GET /api/plugin-pages":                      W,  // pluginpage.go
 	"GET /api/skydive":                           W,  // skydive.go: the use of this Mac's screen, answered to the app's own windows alone
+	"GET /api/skydive/models":                    W,  // skydive.go: what the window's model menu lists
+	"GET /api/skydive/typed":                     W,  // skydive.go: what was typed before, which ↑ in its window brings back
 	"POST /api/skydive/on":                       W,  // skydive.go
 	"POST /api/skydive/prefs":                    W,  // skydive.go
 	"POST /api/skydive/do":                       W,  // skydive.go
+	"POST /api/skydive/forget":                   W,  // skydive.go: all that is remembered of earlier sessions
+	"POST /api/skydive/diagnostics":              W,  // skydive_report.go: the app's own record of its sessions, which no other process has
 	"GET /api/plugin-panels":                     W,  // pluginpage.go
 	"POST /api/plugin-pages/image":               W,  // pageimage.go
 	"POST /api/image":                            W,  // pageimage.go: the window's own pictures (Routing's savings card)
@@ -690,6 +699,7 @@ var notYet = map[string]string{
 	"POST /api/sessions/recording":               U,  // sessions_manage.go
 	"POST /api/sessions/relocate-claude":         U,  // sessions_manage.go
 	"POST /api/sessions/restore":                 U,  // sessions_manage.go
+	"GET /api/sessions/work":                     U,  // sessions_manage.go
 	"GET /api/sessions/markdown":                 U,  // sessions.go
 	"GET /api/sessions/one":                      U,  // sessions.go
 	"GET /api/sessions/overview":                 U,  // sessions.go

@@ -762,7 +762,16 @@ func codexFetchSaved(ctx context.Context) {
 		codexSavedAsked.m[strings.ToLower(d.user)] = now
 	}
 	codexSavedAsked.Unlock()
-	for _, d := range ask {
+	for i, d := range ask {
+		if !spaceAsk(ctx, len(ask)) {
+			// out of time: those not asked are at the next fetch
+			codexSavedAsked.Lock()
+			for _, d := range ask[i:] {
+				delete(codexSavedAsked.m, strings.ToLower(d.user))
+			}
+			codexSavedAsked.Unlock()
+			return
+		}
 		user := d.user
 		sign := codexSign(func(ctx context.Context) (string, string, error) { return savedLoginToken(ctx, "codex", user) })
 		// through the account's own proxy, if it has one
@@ -841,11 +850,13 @@ func CodexCatalog(shown []Entry) []catalog.Model {
 // CodexNativeHidden is the ChatGPT account's own model slugs the user took
 // out of Codex's list (HiddenModels), or didn't pick for it when it is
 // shown only the models picked (PickedModels), or turned off for every
-// agent (AgentsOff): the backend lists them, and the gateway drops them
+// agent (AgentsOff), or every one of them when the account is kept to other
+// agents (OnlyAgents): the backend lists them, and the gateway drops them
 // from its /models answer as it does the ones not picked.
 func CodexNativeHidden() map[string]bool {
 	_, only := PickedModels("codex")
-	if !only && len(HiddenModels("codex")) == 0 && len(AgentsOff()) == 0 {
+	bars := KeptFrom("codex")
+	if !only && len(HiddenModels("codex")) == 0 && len(AgentsOff()) == 0 && bars == nil {
 		return nil
 	}
 	off := ModelOff("codex")
@@ -855,7 +866,7 @@ func CodexNativeHidden() map[string]bool {
 	// the whole catalog was 9 MB of what 16 GUI polls allocated in a
 	// sandbox, and on every Codex request for its models
 	for _, e := range providerEntries() {
-		if CodexOwn(e) && off(e.ID) {
+		if CodexOwn(e) && (off(e.ID) || bars != nil && bars(e)) {
 			out[e.Model] = true
 		}
 	}
@@ -1207,6 +1218,7 @@ func codexListedIf(shown []Entry, find func(id string) (Group, []Member, bool), 
 	// named among all shown: the account's own, which the backend lists,
 	// are in Codex's picker beside these
 	labels := LabelsFor("codex", shown)
+	vendors := VendorLabels("codex", shown, labels)
 	seen := described()
 	s := settings.Load().ForAgent("codex")
 	if find == nil {
@@ -1226,7 +1238,10 @@ func codexListedIf(shown []Entry, find func(id string) (Group, []Member, bool), 
 		// with the kinds its source lists, audio among them, which
 		// codexcat says to a Codex that knows the word (codexcat.inputKinds)
 		inputs, _ := e.Modalities()
-		m := catalog.Model{ID: e.ID, Name: labels[i], Efforts: CodexEfforts(e), Images: e.Images || seen, InputModalities: inputs, Context: e.Context, AgentsV1: e.AgentsV1, AgentsV2: e.AgentsV2, Codex: e.Codex, Apart: apart[i], Note: e.Note, LevelsNamed: e.LevelsNamed}
+		m := catalog.Model{ID: e.ID, Name: vendors[i], Efforts: CodexEfforts(e), Images: e.Images || seen, InputModalities: inputs, Context: e.Context, AgentsV1: e.AgentsV1, AgentsV2: e.AgentsV2, Codex: e.Codex, Apart: apart[i], Note: e.Note, LevelsNamed: e.LevelsNamed}
+		if labels[i] != vendors[i] {
+			m.Shown = labels[i]
+		}
 		if e.Group != "" {
 			// the group's members, as the ids they are served under here:
 			// codexcat gives the group its members' instructions when they

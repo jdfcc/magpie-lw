@@ -160,24 +160,26 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 				agents[a.Agent] = cmp.Or(names[a.Agent], a.Agent)
 			}
 		}
+		repos := sessionRepos(st, gen)
+		others := otherSessions(st, n, repos)
 		// the page has this very answer: told so without encoding and
 		// hashing a long history's ~6 MB of it again on every poll (#2278)
 		statsTags.Lock()
 		t, ok := statsTags.m[n]
 		statsTags.Unlock()
-		if ok && t.gen == gen && maps.Equal(t.agents, agents) && r.Header.Get("X-Magpie-Had") == t.tag {
+		if ok && t.gen == gen && maps.Equal(t.agents, agents) && maps.Equal(t.repos, repos) && t.others == others.stamp && r.Header.Get("X-Magpie-Had") == t.tag {
 			rw.Header().Set("X-Magpie-Tag", t.tag)
 			rw.Header().Set("X-Magpie-Same", "1")
 			rw.WriteHeader(http.StatusOK)
 			return
 		}
-		tag := writeSame(rw, r, func(w io.Writer) error { return statsAnswer(w, st, agents) })
+		tag := writeSame(rw, r, func(w io.Writer) error { return statsAnswer(w, st, agents, repos, others.use) })
 		if tag != "" {
 			statsTags.Lock()
 			if statsTags.m == nil || len(statsTags.m) >= statsMemoMost {
 				statsTags.m = map[int]statsTag{}
 			}
-			statsTags.m[n] = statsTag{gen, agents, tag}
+			statsTags.m[n] = statsTag{gen, agents, repos, others.stamp, tag}
 			statsTags.Unlock()
 		}
 	}))
@@ -188,7 +190,7 @@ func sessionRoutes(mux *http.ServeMux, w Windows) {
 		defer sessions.ShareListing()()
 		q := r.URL.Query()
 		n, _ := strconv.Atoi(q.Get("days"))
-		writeOverview(rw, max(0, n), q.Get("agent"), q.Get("model"), q.Get("cwd"))
+		writeOverview(rw, max(0, n), q.Get("agent"), q.Get("model"), q.Get("cwd"), q.Get("repo"))
 	}))
 	// progress is how far the reading of the session files has got, for
 	// the page to show while its first read takes a while.
@@ -633,6 +635,8 @@ var statsTags struct {
 type statsTag struct {
 	gen    uint64
 	agents map[string]string
+	repos  map[string]string
+	others string // othersUse's stamp
 	tag    string
 }
 
@@ -678,6 +682,7 @@ type overviewKey struct {
 	days              int
 	gen               uint64
 	agent, model, cwd string
+	in                string // the folders of the repository asked for
 }
 
 // overviews are the last few overviews sent, encoded. The Sessions page
@@ -703,14 +708,22 @@ var overviewsMade atomic.Int64
 
 const overviewsKept = 8
 
-func writeOverview(rw http.ResponseWriter, days int, agentID, model, cwd string) {
+func writeOverview(rw http.ResponseWriter, days int, agentID, model, cwd, repo string) {
 	if model != "" {
 		if alias := provider.UsageAlias(); alias != nil {
 			model = alias(model)
 		}
 	}
 	st, gen := statsForGen(days)
-	key := overviewKey{days, gen, agentID, model, cwd}
+	key := overviewKey{days: days, gen: gen, agent: agentID, model: model, cwd: cwd}
+	var in func(string) bool
+	if repo != "" {
+		dirs := foldersIn(st, gen, repo)
+		key.cwd, key.in = "", repo+"\x00"+strings.Join(dirs, "\x00")
+		in = func(d string) bool { _, ok := slices.BinarySearch(dirs, d); return ok }
+	} else if cwd != "" {
+		in = func(d string) bool { return d == cwd }
+	}
 	overviews.Lock()
 	k := overviews.m[key]
 	overviews.Unlock()
@@ -718,7 +731,7 @@ func writeOverview(rw http.ResponseWriter, days int, agentID, model, cwd string)
 		overviewsMade.Add(1)
 		// Keep both token rankings in one response: the cache switch
 		// changes the top eight without requesting another overview.
-		k = &overviewKept{out: st.Overview(agentID, model, cwd, 8)}
+		k = &overviewKept{out: st.OverviewIn(agentID, model, in, 8)}
 		for _, top := range k.out.Top {
 			for i := range top {
 				k.codex = k.codex || top[i].Agent == "codex"
@@ -960,6 +973,7 @@ func letGoStats() bool {
 	statsTags.Lock()
 	statsTags.m = nil
 	statsTags.Unlock()
+	letGoRepos()
 	sessions.ForgetKeptRanges()
 	// what every range's gateway sessions are read out of, built for them
 	usage.ForgetGatewaySessions()
@@ -1216,10 +1230,15 @@ var tightGC struct {
 	was    int  // GOGC before the first
 	hooked bool // a retightenGC is waiting for the next collection
 	steady bool // steadyGCStart has run: retightenGC sets steadyPercent between reads
-	procs  bool // the first read narrowed GOMAXPROCS (narrowProcs); the last widens it
 }
 
 // tightenGC begins a read under a tight GC; undo ends it.
+//
+// It leaves GOMAXPROCS alone: that is the whole process's, the gateway's
+// too. Four of them for as long as a page read, /api/usage/quotas waiting
+// on vendors among them, are as many as the local masking model fills
+// (guard.Cores), and each file a request looked at then waited its turn
+// behind the model (#11204).
 func tightenGC() (undo func()) {
 	tightGC.Lock()
 	defer tightGC.Unlock()
@@ -1229,7 +1248,6 @@ func tightenGC() (undo func()) {
 			debug.SetGCPercent(was)
 		}
 		tightGC.was = was
-		tightGC.procs = narrowProcs()
 		if tightGCRoom > 0 && !tightGC.hooked {
 			tightGC.hooked = true
 			afterNextGC(retightenGC)
@@ -1241,32 +1259,8 @@ func tightenGC() (undo func()) {
 		defer tightGC.Unlock()
 		if tightGC.n--; tightGC.n == 0 {
 			debug.SetGCPercent(tightGC.was)
-			if tightGC.procs {
-				tightGC.procs = false
-				runtime.SetDefaultGOMAXPROCS()
-			}
 		}
 	})
-}
-
-// tightProcs is the GOMAXPROCS a read under a tight GC runs with. A
-// collection every few MB wakes a thread on each idle P to mark (Go's idle
-// mark workers) and, with the reads' own workers, keeps them spinning
-// between: on an 18-core Mac a rebuild of the request index (a new catalog
-// price) spent ~2 s in pthread_cond_signal, ~1 s in usleep and ~0.5 s in
-// pthread_kill of its ~16 s. The reads use four workers each
-// (prefetchEach) or up to eight (decodeCache), and gain nothing from more.
-const tightProcs = 4
-
-// narrowProcs sets GOMAXPROCS to tightProcs, when it is more and the user
-// set none (GOMAXPROCS in the environment is theirs), and reports whether
-// it did: the last read under a tight GC then puts back Go's default.
-func narrowProcs() bool {
-	if os.Getenv("GOMAXPROCS") != "" || runtime.GOMAXPROCS(0) <= tightProcs {
-		return false
-	}
-	runtime.GOMAXPROCS(tightProcs)
-	return true
 }
 
 // tightGCPercent is a tenth. Under a quarter, a first start's footprint
@@ -1517,11 +1511,11 @@ func viaOf(x usage.ViaIndex, s sessions.Session) []usage.Via {
 }
 
 // statsAnswer writes the stats answer to w as an Encoder of
-// struct{ sessions.Stats; Agents } does, a part at a time: encoded whole,
+// struct{ sessions.Stats; Agents; Repos; Others } does, a part at a time: encoded whole,
 // the Encoder's own buffer grew to the ~6 MB answer from nothing after
 // each collection, ~200 MB of 90 s of polls while an agent worked, and a
 // buffer kept for the next held it between polls (#2278).
-func statsAnswer(w io.Writer, st sessions.Stats, agents map[string]string) error {
+func statsAnswer(w io.Writer, st sessions.Stats, agents, repos map[string]string, others []usage.RepoUse) error {
 	var part bytes.Buffer
 	enc := json.NewEncoder(&part)
 	// v as Marshal writes it: Encode ends it with a newline
@@ -1585,6 +1579,22 @@ func statsAnswer(w io.Writer, st sessions.Stats, agents map[string]string) error
 	}
 	if err := put(agents); err != nil {
 		return err
+	}
+	if len(repos) > 0 {
+		if err := text(`,"repos":`); err != nil {
+			return err
+		}
+		if err := put(repos); err != nil {
+			return err
+		}
+	}
+	if len(others) > 0 {
+		if err := text(`,"others":`); err != nil {
+			return err
+		}
+		if err := put(others); err != nil {
+			return err
+		}
 	}
 	return text("}\n")
 }

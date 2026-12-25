@@ -314,10 +314,12 @@ func CommentsCustomAnchors(c Capabilities) bool {
 
 // SampleConfig is the sample capability's declaration: {images: true}
 // lets the page send images with its calls; {webSearch: true} or
-// {webSearch: {maxSearches: N}} lets the page ask the model to search the web.
+// {webSearch: {maxSearches: N}} lets the page ask the model to search the web;
+// {shared: true} opts into cloud AI sampling when shared on usemagpie.ai.
 type SampleConfig struct {
 	Images      bool            `json:"images,omitempty"`
 	WebSearch   json.RawMessage `json:"webSearch,omitempty"`
+	Shared      bool            `json:"shared,omitempty"`
 	maxSearches int             // parsed from WebSearch (0 when disabled)
 }
 
@@ -419,16 +421,25 @@ func (c Capabilities) SampleWebSearch() (bool, int) {
 
 // MCPConfig is the mcp capability's declaration: the manifest of the
 // servers, and each one's tools, the page may call. A server is a
-// Library MCP server's name, or host:<name> for one on this computer,
-// which in magpie is every Library server too.
+// Library MCP server's name, host:<name> for one on this computer, or an
+// artifact-backed server (kind: "artifact" or listed in artifactServers)
+// exposing another artifact's OpenAPI endpoints as MCP tools.
 type MCPConfig struct {
-	Servers []MCPServerDecl `json:"servers"`
+	Servers         []MCPServerDecl `json:"servers"`
+	ArtifactServers []MCPServerDecl `json:"artifactServers,omitempty"`
 }
 
 // MCPServerDecl is one server of the mcp manifest.
 type MCPServerDecl struct {
-	Server string   `json:"server"`
-	Tools  []string `json:"tools"`
+	Server   string   `json:"server"`
+	Kind     string   `json:"kind,omitempty"`     // "" | "connector" | "artifact"
+	Artifact string   `json:"artifact,omitempty"` // target artifact id when Kind == "artifact"
+	Tools    []string `json:"tools"`
+	// Resources and Prompts: the page reads all of the server's resources,
+	// or gets all of its prompts. A manifest doesn't pick among them, so
+	// it says that it reads them, and the viewer is asked in those words.
+	Resources bool `json:"resources,omitempty"`
+	Prompts   bool `json:"prompts,omitempty"`
 }
 
 const (
@@ -451,45 +462,105 @@ func mcpToolName(t string) bool {
 // ParseMCPConfig reads the mcp capability's declaration.
 func ParseMCPConfig(raw json.RawMessage) (*MCPConfig, error) {
 	c := &MCPConfig{}
-	shape := errors.New(`it is {"servers": [{"server": "<name>", "tools": ["<tool>", ...]}]}`)
+	shape := errors.New(`it is {"servers": [{"server": "<name>", "tools": ["<tool>", ...], "resources": <true to read its resources>, "prompts": <true to get its prompts>}]}`)
 	if len(raw) == 0 || json.Unmarshal(raw, c) != nil {
 		return nil, shape
 	}
-	if len(c.Servers) == 0 || len(c.Servers) > mcpMostServers {
+	total := len(c.Servers) + len(c.ArtifactServers)
+	if total == 0 || total > mcpMostServers {
 		return nil, fmt.Errorf("servers lists 1 to %d servers: %w", mcpMostServers, shape)
 	}
 	seen := map[string]bool{}
-	for _, s := range c.Servers {
-		if s.Server == "" || len(s.Server) > 200 || strings.ContainsFunc(s.Server, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
-			return nil, fmt.Errorf("server %q isn't a server's name", s.Server)
-		}
-		if seen[s.Server] {
-			return nil, fmt.Errorf("server %q is listed twice", s.Server)
-		}
-		seen[s.Server] = true
-		if len(s.Tools) == 0 || len(s.Tools) > mcpMostTools {
-			return nil, fmt.Errorf("server %q lists 1 to %d tools", s.Server, mcpMostTools)
-		}
-		tools := map[string]bool{}
-		for _, t := range s.Tools {
-			if !mcpToolName(t) {
-				return nil, fmt.Errorf("server %q: %q isn't a tool's name", s.Server, t)
+	checkList := func(list []MCPServerDecl, defaultKind string) error {
+		for i := range list {
+			s := &list[i]
+			if s.Kind == "" {
+				s.Kind = defaultKind
 			}
-			if tools[t] {
-				return nil, fmt.Errorf("server %q lists tool %q twice", s.Server, t)
+			if s.Kind != "" && s.Kind != "connector" && s.Kind != "artifact" {
+				return fmt.Errorf("server %q: kind must be connector or artifact", s.Server)
 			}
-			tools[t] = true
+			if s.Server == "" || len(s.Server) > 200 || strings.ContainsFunc(s.Server, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+				return fmt.Errorf("server %q isn't a server's name", s.Server)
+			}
+			if s.Kind == "artifact" {
+				target := s.Artifact
+				if target == "" {
+					target = s.Server
+				}
+				if !ValidID(target) {
+					return fmt.Errorf("artifact server %q must specify a valid target artifact id", s.Server)
+				}
+				s.Artifact = target
+				if s.Resources || s.Prompts {
+					return fmt.Errorf("artifact server %q has tools only, no resources or prompts", s.Server)
+				}
+			}
+			if seen[s.Server] {
+				return fmt.Errorf("server %q is listed twice", s.Server)
+			}
+			seen[s.Server] = true
+			if len(s.Tools) == 0 && !s.Resources && !s.Prompts || len(s.Tools) > mcpMostTools {
+				return fmt.Errorf("server %q lists 1 to %d tools", s.Server, mcpMostTools)
+			}
+			if s.Tools == nil {
+				s.Tools = []string{}
+			}
+			tools := map[string]bool{}
+			for _, t := range s.Tools {
+				if !mcpToolName(t) {
+					return fmt.Errorf("server %q: %q isn't a tool's name", s.Server, t)
+				}
+				if tools[t] {
+					return fmt.Errorf("server %q lists tool %q twice", s.Server, t)
+				}
+				tools[t] = true
+			}
 		}
+		return nil
+	}
+	if err := checkList(c.Servers, ""); err != nil {
+		return nil, err
+	}
+	if err := checkList(c.ArtifactServers, "artifact"); err != nil {
+		return nil, err
 	}
 	return c, nil
 }
 
+// AllServers returns connector servers followed by artifact-backed servers.
+func (c *MCPConfig) AllServers() []MCPServerDecl {
+	if c == nil {
+		return nil
+	}
+	out := make([]MCPServerDecl, 0, len(c.Servers)+len(c.ArtifactServers))
+	out = append(out, c.Servers...)
+	out = append(out, c.ArtifactServers...)
+	return out
+}
+
+// ServerDecl returns the manifest declaration for server, or nil.
+func (c *MCPConfig) ServerDecl(server string) *MCPServerDecl {
+	if c == nil {
+		return nil
+	}
+	for i := range c.Servers {
+		if c.Servers[i].Server == server {
+			return &c.Servers[i]
+		}
+	}
+	for i := range c.ArtifactServers {
+		if c.ArtifactServers[i].Server == server {
+			return &c.ArtifactServers[i]
+		}
+	}
+	return nil
+}
+
 // Tools is the manifest's tools of server, nil if it isn't listed.
 func (c *MCPConfig) Tools(server string) []string {
-	for _, s := range c.Servers {
-		if s.Server == server {
-			return s.Tools
-		}
+	if d := c.ServerDecl(server); d != nil {
+		return d.Tools
 	}
 	return nil
 }
@@ -1074,14 +1145,25 @@ func (rs *ruleSet) can(v Viewer, segs []string, write bool) bool {
 }
 
 // EndpointsConfig is the endpoints capability's OpenAPI 3.1 + handler declaration.
-type EndpointsConfig struct {
-	OpenAPI string                                `json:"openapi,omitempty"`
-	Info    map[string]string                     `json:"info,omitempty"`
-	Paths   map[string]map[string]json.RawMessage `json:"paths,omitempty"`
-	Entry   string                                `json:"entry,omitempty"`
+type EndpointSchedule struct {
+	Name         string `json:"name"`
+	EverySeconds int    `json:"everySeconds"`
+	Method       string `json:"method,omitempty"`
+	Path         string `json:"path"`
 }
 
-var endpointMethods = map[string]bool{"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true}
+type EndpointsConfig struct {
+	OpenAPI   string                                `json:"openapi,omitempty"`
+	Info      map[string]string                     `json:"info,omitempty"`
+	Paths     map[string]map[string]json.RawMessage `json:"paths,omitempty"`
+	Entry     string                                `json:"entry,omitempty"`
+	Schedules []EndpointSchedule                    `json:"schedules,omitempty"`
+}
+
+var (
+	endpointMethods      = map[string]bool{"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true}
+	endpointScheduleName = lazyre.New(`^[A-Za-z0-9_.-]{1,64}$`)
+)
 
 // ParseEndpointsConfig validates the endpoints capability declaration.
 func ParseEndpointsConfig(raw json.RawMessage) (*EndpointsConfig, error) {
@@ -1113,6 +1195,38 @@ func ParseEndpointsConfig(raw json.RawMessage) (*EndpointsConfig, error) {
 			return nil, fmt.Errorf("entry: %w", err)
 		}
 		c.Entry = clean
+	}
+	if len(c.Schedules) > 8 {
+		return nil, errors.New("endpoints declares at most 8 schedules")
+	}
+	seenSched := map[string]bool{}
+	for i := range c.Schedules {
+		sc := &c.Schedules[i]
+		if !endpointScheduleName.MatchString(sc.Name) {
+			return nil, fmt.Errorf("schedule %q: name must match ^[A-Za-z0-9_.-]{1,64}$", sc.Name)
+		}
+		if seenSched[sc.Name] {
+			return nil, fmt.Errorf("schedule %q declared twice", sc.Name)
+		}
+		seenSched[sc.Name] = true
+		if sc.EverySeconds < 60 || sc.EverySeconds > 86400 {
+			return nil, fmt.Errorf("schedule %s: everySeconds must be 60 to 86400", sc.Name)
+		}
+		if sc.Method == "" {
+			sc.Method = "POST"
+		}
+		sc.Method = strings.ToUpper(strings.TrimSpace(sc.Method))
+		if !endpointMethods[sc.Method] {
+			return nil, fmt.Errorf("schedule %s: invalid method %q", sc.Name, sc.Method)
+		}
+		if !strings.HasPrefix(sc.Path, "/") || len(sc.Path) > 200 {
+			return nil, fmt.Errorf("schedule %s: path must start with '/'", sc.Name)
+		}
+		if len(c.Paths) > 0 {
+			if _, ok := MatchEndpointPath(c.Paths, sc.Method, sc.Path); !ok {
+				return nil, fmt.Errorf("schedule %s: %s %s does not match any declared endpoint", sc.Name, sc.Method, sc.Path)
+			}
+		}
 	}
 	return c, nil
 }

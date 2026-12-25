@@ -51,7 +51,7 @@ func Server(c Config) []Finding {
 		if _, ok := scriptReadsSecret(line); ok || dumpsEnv(line) || envFileSent.MatchString(line) {
 			r.add(Credentials, Warn, 1, line)
 		}
-		if opensShell(line, true) {
+		if _, ok := opensShell(line, true); ok {
 			r.add(Network, Warn, 1, line)
 		}
 		for i := range r.out {
@@ -100,8 +100,8 @@ func commandLine(cmd string, args []string) string {
 }
 
 var (
-	httpURL    = lazyre.New(`(?i)\b(http|ws)://[^\s"'<>]+`)
-	secretWord = lazyre.New(`(?i)api[_-]?key|token|secret|password|passwd|credential|cookie|private[_-]?key|access[_-]?key|(^|[_-])auth([_-]|$)|authorization`)
+	httpURL    = lazyre.Gated(`(?i)\b(http|ws)://[^\s"'<>]+`)
+	secretWord = lazyre.Gated(`(?i)api[_-]?key|token|secret|password|passwd|credential|cookie|private[_-]?key|access[_-]?key|(^|[_-])auth([_-]|$)|authorization`)
 )
 
 // SecretName is whether a variable's or header's name says it holds a
@@ -242,11 +242,11 @@ var npmValueFlag = map[string]bool{
 // commitRef is a whole commit after # or @: SHA-1's 40 hex digits, or a
 // SHA-256 repository's 64 (#9159).
 var (
-	npmName      = lazyre.New(`^((?:@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*)(?:@(.+))?$`)
-	exactVersion = lazyre.New(`^v?\d+\.\d+\.\d+([-+][0-9A-Za-z.+-]*)?$`)
-	commitRef    = lazyre.New(`(?i)[#@](?:[0-9a-f]{64}|[0-9a-f]{40})\b`)
-	pyVersion    = lazyre.New(`^v?\d+(\.\d+)*([a-z0-9.+!-]*)$`)
-	pyName       = lazyre.New(`^([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^\]]*\])?\s*(?:(==|@)\s*([^,;\s]+)|[<>=!~].*)?$`)
+	npmName      = lazyre.Gated(`^((?:@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*)(?:@(.+))?$`)
+	exactVersion = lazyre.Gated(`^v?\d+\.\d+\.\d+([-+][0-9A-Za-z.+-]*)?$`)
+	commitRef    = lazyre.Gated(`(?i)[#@](?:[0-9a-f]{64}|[0-9a-f]{40})\b`)
+	pyVersion    = lazyre.Gated(`^v?\d+(\.\d+)*([a-z0-9.+!-]*)$`)
+	pyName       = lazyre.Gated(`^([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^\]]*\])?\s*(?:(==|@)\s*([^,;\s]+)|[<>=!~].*)?$`)
 )
 
 // the flags of uvx and pipx that take a value

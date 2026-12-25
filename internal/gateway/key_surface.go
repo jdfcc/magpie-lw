@@ -30,11 +30,11 @@ var keyModelRoutes = map[string]bool{
 	"GET /api/hello": true, "GET /api/version": true, "GET /api/tags": true,
 	"POST /api/show": true, "POST /api/chat": true, "POST /api/generate": true,
 	"GET /v1/magpie/quotas": true, "GET /v1/magpie/quotas/history": true, "GET " + AccountsPath: true,
-	mgmtAuthFilesPattern: true, mgmtAPICallPattern: true, mgmtPattern: true,
+	mgmtAuthFilesPattern: true, mgmtAPICallPattern: true, mgmtPattern: true, "POST " + ClaudeCheckPath: true,
 	"GET " + provider.RemoteCardsPath: true, "POST " + provider.RemoteRefreshPath: true,
 	"POST " + provider.RemoteCodexResetPath: true, "GET " + provider.RemoteAgentModelsPath: true, "POST " + AgentConfigPath: true,
 	"GET /v1/magpie/route": true, "GET " + provider.RemotePlanPath: true, "GET " + StatuslinePath: true, "POST " + StatuslinePath: true,
-	"GET /v1/magpie/trace": true, "GET " + routeSnapshotPath: true, "GET " + routeEventsPath: true,
+	"GET /v1/magpie/trace": true, "GET " + DoctorPath: true, "GET " + routeSnapshotPath: true, "GET " + routeEventsPath: true,
 	"GET " + ChatPagePath + "/models":                     true,
 	"POST " + ChatPagePath + "/anthropic/v1/messages":     true,
 	"POST " + ChatPagePath + "/anthropic/v1/files":        true,
@@ -50,6 +50,7 @@ var keyModelRoutes = map[string]bool{
 	"POST " + ArtifactPagePath + "{ref}/_api/sample":    true,
 	"POST " + ArtifactPagePath + "{ref}/_api/session":   true,
 	"POST " + ArtifactPagePath + "{ref}/_api/call":      true,
+	"GET " + ArtifactPagePath + "{ref}/_api/call/ws":    true,
 
 	"POST /v1/chat/completions": true, "POST /chat/completions": true,
 	"POST /v1/responses": true, "POST /responses": true, "GET /v1/responses": true, "GET /responses": true,
@@ -76,9 +77,11 @@ var keyModelRoutes = map[string]bool{
 
 // keyMCPRoutes are the routes that reach an MCP server: the hub, the
 // Library's servers relayed or run, magpie's own servers and the files
-// they made, and the list of magpie's own.
+// they made, the list of magpie's own, and their web search in Firecrawl's
+// shape.
 var keyMCPRoutes = map[string]bool{
 	"/mcp/{name}": true, "/mcp/run/{name}": true,
+	"POST " + FirecrawlSearchPath: true, FirecrawlPath + "/": true,
 	SearchMCPPath: true, VisionMCPPath: true, ImageMCPPath: true, ImageMCPFiles + "{name}": true,
 	BrowserMCPPath: true, MemoryMCPPath: true, SessionsMCPPath: true, SettingsMCPPath: true, MailboxMCPPath: true, ArtifactsMCPPath: true,
 	ToolsMCPPath: true, ToolsMCPOne + "{plugin}": true,

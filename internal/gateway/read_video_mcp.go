@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -61,7 +62,7 @@ func readVideoSpec() map[string]any {
 		"name":  readVideoTool,
 		"title": "Read video",
 		"description": fmt.Sprintf("Shows you a video file on this computer: still frames, each labelled with its number and its time in the video, then the sound as WAV audio, as content blocks in that order (a script that calls it passes on each text, image and audio block as it is, not as text). Use it when you are asked about a video and have its path, e.g. one dropped into the chat. "+
-			"One call returns at most %d frames and %.0f seconds of sound, and says what it covered: look at the whole video first, then call again with start, end and a higher fps for the part that matters.", videoread.MaxFrames, videoread.MaxSound),
+			"One call looks at no more than %d times of the video and %.0f seconds of its sound, and says what it covered: look at the whole video first, then call again with start, end and a higher fps for the part that matters. A frame that shows the same as the one before it isn't given again; that one's label says until when.", videoread.MaxFrames, videoread.MaxSound),
 		"inputSchema": readVideoSchema,
 		"annotations": map[string]any{"readOnlyHint": true, "openWorldHint": false},
 	}
@@ -176,6 +177,9 @@ func videoPath(path string) (string, error) {
 			path = filepath.Join(home, path[2:])
 		}
 	}
+	if foreignPath(runtime.GOOS, path) {
+		return "", searchMCPError("read_video reads files only of the computer magpie runs on, and " + path + " is a path of another system than that computer's")
+	}
 	if !filepath.IsAbs(path) {
 		return "", searchMCPError("read_video takes an absolute path (magpie doesn't know your working folder): " + path + " isn't one")
 	}
@@ -183,6 +187,17 @@ func videoPath(path string) (string, error) {
 		return "", searchMCPError("read_video " + why)
 	}
 	return path, nil
+}
+
+// foreignPath is whether path is a whole one, but on another system than
+// goos: an agent in WSL or in a container, or one whose requests come
+// through a tunnel, has files of its own.
+func foreignPath(goos, path string) bool {
+	if goos == "windows" {
+		return strings.HasPrefix(path, "/")
+	}
+	drive := len(path) > 2 && path[1] == ':' && (path[2] == '\\' || path[2] == '/')
+	return drive || strings.HasPrefix(path, `\\`)
 }
 
 // videoContent is c as a tool result's blocks: what was read, each frame
@@ -193,7 +208,11 @@ func videoContent(c *videoread.Clip) []any {
 	text := func(s string) any { return map[string]any{"type": "text", "text": s} }
 	out := []any{text(videoSays(c))}
 	for i, f := range c.Frames {
-		out = append(out, text(fmt.Sprintf("Frame %d: %s", i+1, videoTime(f.At))),
+		label := fmt.Sprintf("Frame %d: %s", i+1, videoTime(f.At))
+		if f.Still > 0 {
+			label += ", still the same at " + videoTime(f.Still)
+		}
+		out = append(out, text(label),
 			map[string]any{"type": "image", "mimeType": "image/jpeg", "data": base64.StdEncoding.EncodeToString(f.JPEG)})
 	}
 	if len(c.WAV) > 0 {
@@ -227,15 +246,22 @@ func videoSays(c *videoread.Clip) string {
 	}
 	switch rest += " fps=" + videoArg(c.Asked.FPS); c.Cut {
 	case videoread.CutFrames:
-		say("\nThis is not all that was asked for (%s to %s): one call returns at most %d frames. For the rest, %s, or ask a lower fps.", videoTime(c.Asked.From), videoTime(c.Asked.To), videoread.MaxFrames, rest)
+		say("\nThis is not all that was asked for (%s to %s): one call looks at no more than %d times of the video. For the rest, %s, or ask a lower fps.", videoTime(c.Asked.From), videoTime(c.Asked.To), videoread.MaxFrames, rest)
 	case videoread.CutBytes:
 		say("\nThis is not all that was asked for (%s to %s): one call returns at most %d MB. For the rest, %s.", videoTime(c.Asked.From), videoTime(c.Asked.To), videoread.MaxBytes>>20, rest)
 	}
 	if c.Repeated > 0 {
-		say("\n%d of the times read show the same picture as the one before, which isn't repeated.", c.Repeated)
+		say("\n%d of the times read show the same as the frame before them, which isn't given again: its label says until when.", c.Repeated)
+	}
+	// beside what macOS left out, as the refusal of a WebM says it
+	ffmpeg := func(what string) {
+		if c.NoFFmpeg {
+			say(" With ffmpeg and ffprobe installed on this Mac, read_video could probably read %s: tell the user so.", what)
+		}
 	}
 	if c.Missing > 0 {
 		say("\n%d of the pictures couldn't be decoded and are left out.", c.Missing)
+		ffmpeg("them")
 	}
 	if c.Washed {
 		say("\nThe video is HDR and its colours couldn't be converted: they look paler here than they are.")
@@ -244,6 +270,7 @@ func videoSays(c *videoread.Clip) string {
 	case !c.HasSound:
 	case c.SoundLost != "":
 		say("\nThe video has sound, but it couldn't be decoded (%s): say so, and don't describe it.", c.SoundLost)
+		ffmpeg("it")
 	case len(c.WAV) == 0:
 		say("\nThe video has a sound track, but no sound in this range.")
 	default:

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -40,6 +41,14 @@ const (
 	artifactCallFrames = 2
 )
 
+// callMaxDuration and callClosingLead bound a voice call's lifetime and how
+// far ahead of expiry the host warns the page via onClosing. Vars so tests
+// can exercise the warning and expiry paths in milliseconds.
+var (
+	callMaxDuration = 30 * time.Minute
+	callClosingLead = 60 * time.Second
+)
+
 type callToolDef struct {
 	Name        string         `json:"name"`
 	Description string         `json:"description"`
@@ -59,18 +68,41 @@ type callToolResult struct {
 }
 
 type callSession struct {
-	mu       sync.Mutex
-	id       string
-	artID    string
-	prompt   string
-	voice    string
-	language string
-	speed    float64
-	model    string
-	replies  string
-	tools    []callToolDef
-	history  []map[string]any
-	lastAt   time.Time // under callSessMu, as callSess is
+	mu             sync.Mutex
+	id             string
+	artID          string
+	prompt         string
+	voice          string
+	language       string
+	speed          float64
+	model          string
+	replies        string
+	tools          []callToolDef
+	history        []map[string]any
+	version        int                 // the page's, that started it
+	held           bool                // page held auto-turn detection via holdTurn(true)
+	realtimeTarget *realtimeCallTarget // set before the call is kept, and never after
+	hangUp         context.CancelFunc  // ends the call's voice socket; nil with none open
+	createdAt      time.Time
+	closingSent    bool
+	lastAt         time.Time // under callSessMu, as callSess is
+}
+
+func (cs *callSession) closingCheck(now time.Time) (warn bool, expired bool, remainingMs int64) {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	if cs.createdAt.IsZero() || callMaxDuration <= 0 {
+		return false, false, 0
+	}
+	rem := callMaxDuration - now.Sub(cs.createdAt)
+	if rem <= 0 {
+		return false, true, 0
+	}
+	if callClosingLead > 0 && rem <= callClosingLead && !cs.closingSent {
+		cs.closingSent = true
+		return true, false, rem.Milliseconds()
+	}
+	return false, false, rem.Milliseconds()
 }
 
 var (
@@ -316,17 +348,19 @@ func (s *Server) artifactCall(w http.ResponseWriter, r *http.Request) {
 		}
 		now := time.Now().UTC()
 		cs := &callSession{
-			id:       newCallID(),
-			artID:    a.ID,
-			prompt:   c.Prompt,
-			voice:    voice,
-			language: lang,
-			speed:    speed,
-			model:    model,
-			replies:  c.Replies,
-			tools:    c.Tools,
-			history:  []map[string]any{},
-			lastAt:   now,
+			id:        newCallID(),
+			artID:     a.ID,
+			version:   ver,
+			prompt:    c.Prompt,
+			voice:     voice,
+			language:  lang,
+			speed:     speed,
+			model:     model,
+			replies:   c.Replies,
+			tools:     c.Tools,
+			history:   []map[string]any{},
+			createdAt: now,
+			lastAt:    now,
 		}
 		for _, hmsg := range c.History {
 			role, _ := hmsg["role"].(string)
@@ -342,14 +376,29 @@ func (s *Server) artifactCall(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		cs.history, _ = callTrimmed(cs.history)
+		if cs.replies != "text" {
+			cs.realtimeTarget = callRealtimeTarget(r, cs.model)
+		}
 		keepCallSession(cs)
 
+		mode := "pipeline"
+		if cs.realtimeTarget != nil {
+			mode = "realtime"
+		}
 		resp := map[string]any{
-			"callId":   cs.id,
-			"mode":     "pipeline",
-			"canShare": cfg == nil || cfg.CanShare || v.Capabilities.Has("camera") || v.Capabilities.Has("screenshare"),
-			"hasSTT":   AudioModel(catalog.ServesTranscription) != "",
-			"hasTTS":   AudioModel(catalog.ServesSpeech) != "",
+			"callId":        cs.id,
+			"mode":          mode,
+			"canShare":      cfg == nil || cfg.CanShare || v.Capabilities.Has("camera") || v.Capabilities.Has("screenshare"),
+			"hasSTT":        AudioModel(catalog.ServesTranscription) != "",
+			"hasTTS":        AudioModel(catalog.ServesSpeech) != "",
+			"maxDurationMs": callMaxDuration.Milliseconds(),
+			"closingLeadMs": callClosingLead.Milliseconds(),
+		}
+		if cs.realtimeTarget != nil {
+			resp["protocol"] = cs.realtimeTarget.Protocol
+			resp["realtimeModel"] = cs.realtimeTarget.Display
+			resp["micRate"] = cs.realtimeTarget.micRate()
+			resp["wsPath"] = ArtifactPath(a.ID, 0) + artifactAPIDir + "call/ws"
 		}
 		if strings.TrimSpace(c.Opening) != "" {
 			turn, done, e := callTurn(r, a.ID)
@@ -358,16 +407,16 @@ func (s *Server) artifactCall(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			defer done()
-			reply, toolCalls, audioB64, audioMime, rerr := s.runCallModelTurn(turn, cs, c.Opening, "", "", nil)
+			reply, toolCalls, said, rerr := s.runCallModelTurn(turn, cs, c.Opening, "", "", nil)
 			if rerr == nil {
 				resp["replyText"] = reply
 				if len(toolCalls) > 0 {
 					resp["toolCalls"] = toolCalls
 				}
-				if audioB64 != "" {
-					resp["audioBase64"] = audioB64
-					resp["audioMime"] = audioMime
-				}
+				said.into(resp)
+			} else {
+				// the call is on, without its opening
+				resp["replyError"] = map[string]any{"code": rerr.code, "message": rerr.msg}
 			}
 		}
 		writeJSON(w, http.StatusOK, resp)
@@ -376,6 +425,12 @@ func (s *Server) artifactCall(w http.ResponseWriter, r *http.Request) {
 		cs := lookupCallSession(c.CallID, a.ID)
 		if cs == nil {
 			artifactAPIError(w, http.StatusNotFound, "ended", "call session not found")
+			return
+		}
+		warnClosing, expired, remMs := cs.closingCheck(time.Now().UTC())
+		if expired {
+			endCallSession(cs.id, a.ID)
+			artifactAPIError(w, http.StatusNotFound, "ended", "call reached its time limit")
 			return
 		}
 		userText := strings.TrimSpace(c.Text)
@@ -432,7 +487,7 @@ func (s *Server) artifactCall(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		reply, toolCalls, audioB64, audioMime, rerr := s.runCallModelTurn(turn, cs, userText, c.FrameBase64, c.FrameMime, nil)
+		reply, toolCalls, said, rerr := s.runCallModelTurn(turn, cs, userText, c.FrameBase64, c.FrameMime, nil)
 		if rerr != nil {
 			refuse(rerr)
 			return
@@ -441,16 +496,22 @@ func (s *Server) artifactCall(w http.ResponseWriter, r *http.Request) {
 		if len(toolCalls) > 0 {
 			out["toolCalls"] = toolCalls
 		}
-		if audioB64 != "" {
-			out["audioBase64"] = audioB64
-			out["audioMime"] = audioMime
+		if warnClosing {
+			out["closing"] = map[string]any{"reason": "time_limit", "remainingMs": remMs}
 		}
+		said.into(out)
 		writeJSON(w, http.StatusOK, out)
 
 	case "toolResult":
 		cs := lookupCallSession(c.CallID, a.ID)
 		if cs == nil {
 			artifactAPIError(w, http.StatusNotFound, "ended", "call session not found")
+			return
+		}
+		warnClosing, expired, remMs := cs.closingCheck(time.Now().UTC())
+		if expired {
+			endCallSession(cs.id, a.ID)
+			artifactAPIError(w, http.StatusNotFound, "ended", "call reached its time limit")
 			return
 		}
 		if len(c.Results) == 0 || len(c.Results) > artifactSampleTools {
@@ -476,7 +537,7 @@ func (s *Server) artifactCall(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer done()
-		reply, toolCalls, audioB64, audioMime, rerr := s.runCallModelTurn(turn, cs, "", "", "", blocks)
+		reply, toolCalls, said, rerr := s.runCallModelTurn(turn, cs, "", "", "", blocks)
 		if rerr != nil {
 			refuse(rerr)
 			return
@@ -485,16 +546,21 @@ func (s *Server) artifactCall(w http.ResponseWriter, r *http.Request) {
 		if len(toolCalls) > 0 {
 			out["toolCalls"] = toolCalls
 		}
-		if audioB64 != "" {
-			out["audioBase64"] = audioB64
-			out["audioMime"] = audioMime
+		if warnClosing {
+			out["closing"] = map[string]any{"reason": "time_limit", "remainingMs": remMs}
 		}
+		said.into(out)
 		writeJSON(w, http.StatusOK, out)
 
 	case "config":
 		cs := lookupCallSession(c.CallID, a.ID)
 		if cs == nil {
 			artifactAPIError(w, http.StatusNotFound, "ended", "call session not found")
+			return
+		}
+		if _, expired, _ := cs.closingCheck(time.Now().UTC()); expired {
+			endCallSession(cs.id, a.ID)
+			artifactAPIError(w, http.StatusNotFound, "ended", "call reached its time limit")
 			return
 		}
 		cs.mu.Lock()
@@ -511,15 +577,25 @@ func (s *Server) artifactCall(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 
 	case "end":
-		callSessMu.Lock()
-		if cs := callSess[c.CallID]; cs != nil && cs.artID == a.ID {
-			delete(callSess, c.CallID)
-		}
-		callSessMu.Unlock()
+		endCallSession(c.CallID, a.ID)
 		writeJSON(w, http.StatusOK, map[string]any{"ended": true})
 
 	default:
 		artifactAPIError(w, http.StatusBadRequest, "invalid_argument", fmt.Sprintf("unknown call op %q", c.Op))
+	}
+}
+
+func endCallSession(callID, artID string) {
+	callSessMu.Lock()
+	cs := callSess[callID]
+	if cs != nil && cs.artID == artID {
+		delete(callSess, callID)
+	} else {
+		cs = nil
+	}
+	callSessMu.Unlock()
+	if cs != nil {
+		cs.endSocket()
 	}
 }
 
@@ -535,9 +611,8 @@ func lookupCallSession(callID, artID string) *callSession {
 }
 
 func (s *Server) transcribeCallAudio(r *http.Request, audio []byte, mimeType, lang string) (string, error) {
-	model := AudioModel(catalog.ServesTranscription)
-	if model == "" {
-		return "", fmt.Errorf("no speech-to-text model configured in magpie")
+	if AudioModel(catalog.ServesTranscription) == "" {
+		return "", errors.New(audioUnset(catalog.ServesTranscription, "a call hears with a speech-to-text model: add a provider that serves one in magpie"))
 	}
 	ctype, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(mimeType)), ";")
 	fname := artifactAudioTypes[ctype]
@@ -546,7 +621,6 @@ func (s *Server) transcribeCallAudio(r *http.Request, audio []byte, mimeType, la
 	}
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
-	_ = mw.WriteField("model", model)
 	if lang != "" {
 		_ = mw.WriteField("language", lang)
 	}
@@ -568,7 +642,7 @@ func (s *Server) transcribeCallAudio(r *http.Request, audio []byte, mimeType, la
 	rec := httptest.NewRecorder()
 	s.transcribe("/audio/transcriptions", "transcriptions")(rec, in)
 	if rec.Code != http.StatusOK {
-		return "", fmt.Errorf("transcription returned %d", rec.Code)
+		return "", errors.New(provider.APIError(rec.Body.Bytes(), http.StatusText(rec.Code)))
 	}
 	var out struct {
 		Text string `json:"text"`
@@ -579,17 +653,38 @@ func (s *Server) transcribeCallAudio(r *http.Request, audio []byte, mimeType, la
 	return out.Text, nil
 }
 
-func (s *Server) synthesizeCallTTS(r *http.Request, text, voice, lang string) (string, string) {
+// callVoice is a reply said aloud (audio in base64), or why it isn't. Both
+// are empty for a reply no one asked to hear.
+type callVoice struct {
+	audio, mime string
+	why         *sampleError
+}
+
+// into puts the voice into the answer the shell reads: audioBase64 and
+// audioMime, or speechError.
+func (v callVoice) into(resp map[string]any) {
+	if v.audio != "" {
+		resp["audioBase64"], resp["audioMime"] = v.audio, v.mime
+	}
+	if v.why != nil {
+		resp["speechError"] = map[string]any{"code": v.why.code, "message": v.why.msg}
+	}
+}
+
+func (s *Server) synthesizeCallTTS(r *http.Request, text, voice, lang string) callVoice {
+	if strings.TrimSpace(text) == "" {
+		return callVoice{}
+	}
 	model := AudioModel(catalog.ServesSpeech)
-	if model == "" || strings.TrimSpace(text) == "" {
-		return "", ""
+	if model == "" {
+		return callVoice{why: sampleRefuse(http.StatusServiceUnavailable, "unavailable", audioUnset(catalog.ServesSpeech, "a call speaks with a text-to-speech model: add a provider that serves one in magpie"))}
 	}
 	v := artifactVoices[voice]
 	if v == "" {
 		v = artifactVoices["buttery"]
 	}
-	reqBody := map[string]any{"model": model, "input": plainOfMarkdown(text), "voice": v, "response_format": "mp3"}
-	if lang != "" && strings.Contains(strings.ToLower(model), "4o") {
+	reqBody := map[string]any{"input": plainOfMarkdown(text), "voice": v, "response_format": "mp3"}
+	if lang != "" && takesInstructions(model) {
 		reqBody["instructions"] = "Speak in " + lang
 	}
 	b, _ := json.Marshal(reqBody)
@@ -599,16 +694,20 @@ func (s *Server) synthesizeCallTTS(r *http.Request, text, voice, lang string) (s
 	in.Header.Del("anthropic-version")
 	rec := httptest.NewRecorder()
 	s.speak(rec, in)
-	if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
-		return "", ""
+	if rec.Code != http.StatusOK {
+		msg := provider.APIError(rec.Body.Bytes(), http.StatusText(rec.Code))
+		return callVoice{why: sampleRefuse(http.StatusBadGateway, sampleCode(rec.Code, "", msg), msg)}
 	}
-	return base64.StdEncoding.EncodeToString(rec.Body.Bytes()), "audio/mpeg"
+	if rec.Body.Len() == 0 {
+		return callVoice{why: sampleRefuse(http.StatusBadGateway, "upstream_error", "the text-to-speech model answered with no sound")}
+	}
+	return callVoice{audio: base64.StdEncoding.EncodeToString(rec.Body.Bytes()), mime: "audio/mpeg"}
 }
 
 // runCallModelTurn is one turn of the model: what the viewer said, with the
 // frame they show, or the results of the tools it called. r is the turn's
 // request (callTurn).
-func (s *Server) runCallModelTurn(r *http.Request, cs *callSession, userText, frameB64, frameMime string, results []map[string]any) (reply string, toolCalls []callToolCall, audioB64 string, audioMime string, e *sampleError) {
+func (s *Server) runCallModelTurn(r *http.Request, cs *callSession, userText, frameB64, frameMime string, results []map[string]any) (reply string, toolCalls []callToolCall, voice callVoice, e *sampleError) {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 
@@ -638,19 +737,19 @@ func (s *Server) runCallModelTurn(r *http.Request, cs *callSession, userText, fr
 		// tools' results on their own are over it: the call goes on with
 		// what is said next
 		before, cs.history = nil, nil
-		return "", nil, "", "", callTooLong("a call's turn")
+		return "", nil, callVoice{}, callTooLong("a call's turn")
 	}
 	cs.history = trimmed
 
 	images := slices.ContainsFunc(cs.history, func(m map[string]any) bool {
 		return slices.ContainsFunc(callBlocks(m), func(b map[string]any) bool { return b["type"] == "image" })
 	})
-	model, _, _ := sampleModel(catalogFor(sampleInner(r, nil)), &sampleCall{Tier: "default", Model: cs.model}, images, time.Now(), map[string]bool{})
+	model, _, _ := sampleModel(sampleShown(r), &sampleCall{Tier: "default", Model: cs.model}, images, time.Now(), map[string]bool{})
 	if model == "" {
 		if images {
-			return "", nil, "", "", sampleRefuse(http.StatusServiceUnavailable, "images_unavailable", "none of the models enabled in magpie takes images")
+			return "", nil, callVoice{}, sampleRefuse(http.StatusServiceUnavailable, "images_unavailable", "none of the models enabled in magpie takes images")
 		}
-		return "", nil, "", "", sampleRefuse(http.StatusServiceUnavailable, "sampling_disabled", "magpie has no model to answer with: add a provider in magpie first")
+		return "", nil, callVoice{}, sampleRefuse(http.StatusServiceUnavailable, "sampling_disabled", "magpie has no model to answer with: add a provider in magpie first")
 	}
 
 	payload := map[string]any{
@@ -743,10 +842,14 @@ func (s *Server) runCallModelTurn(r *http.Request, cs *callSession, userText, fr
 
 	keepsSignIn(s.handle(provider.Anthropic))(tap, in)
 	if errMsg != "" {
-		return "", nil, "", "", sampleRefuse(http.StatusBadGateway, sampleCode(tap.status, errType, errMsg), errMsg)
+		return "", nil, callVoice{}, sampleRefuse(http.StatusBadGateway, sampleCode(tap.status, errType, errMsg), errMsg)
 	}
 	if tap.status >= 400 && textBuf.Len() == 0 && len(toolCalls) == 0 {
-		return "", nil, "", "", sampleRefuse(http.StatusBadGateway, sampleCode(tap.status, "", ""), fmt.Sprintf("upstream status %d", tap.status))
+		typ, msg := tap.refusal()
+		if msg == "" {
+			msg = fmt.Sprintf("upstream status %d", tap.status)
+		}
+		return "", nil, callVoice{}, sampleRefuse(http.StatusBadGateway, sampleCode(tap.status, typ, msg), msg)
 	}
 
 	reply = strings.TrimSpace(textBuf.String())
@@ -757,9 +860,9 @@ func (s *Server) runCallModelTurn(r *http.Request, cs *callSession, userText, fr
 		cs.history = append(cs.history, map[string]any{"role": "assistant", "content": asstBlocks})
 	}
 	if reply != "" && cs.replies != "text" {
-		audioB64, audioMime = s.synthesizeCallTTS(r, reply, cs.voice, cs.language)
+		voice = s.synthesizeCallTTS(r, reply, cs.voice, cs.language)
 	}
-	return reply, toolCalls, audioB64, audioMime, nil
+	return reply, toolCalls, voice, nil
 }
 
 func numOf(v any) float64 {

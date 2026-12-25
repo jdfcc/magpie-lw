@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -46,14 +47,13 @@ var shellTokenRe = regexp.MustCompile(`"token":"([^"]*)"`)
 // noAgents fakes every agent's command away, so no test starts one.
 func noAgents(t *testing.T) {
 	t.Helper()
-	look, ses, run := sendLook, sendSessions, sendRun
+	keepSends(t)
 	sendLook = func(string) string { return "" }
 	sendSessions = func() []sessions.Session { return nil }
 	sendRun = func(context.Context, string, string, []string, string, ...string) ([]byte, []byte, error) {
 		t.Error("an agent was started")
 		return nil, nil, nil
 	}
-	t.Cleanup(func() { sendLook, sendSessions, sendRun = look, ses, run })
 }
 
 func publishFor(t *testing.T, h http.Handler, caps map[string]any) string {
@@ -294,8 +294,7 @@ func TestArtifactCommentSend(t *testing.T) {
 	transcript := filepath.Join(t.TempDir(), "s1.jsonl")
 	os.WriteFile(transcript, []byte(`{"tool":"publish","id":"`+id+`"}`+"\n"), 0o600)
 
-	look, ses, run := sendLook, sendSessions, sendRun
-	t.Cleanup(func() { sendLook, sendSessions, sendRun = look, ses, run })
+	keepSends(t)
 	sendLook = func(ag string) string {
 		if ag == "claude" {
 			return "/fake/claude"
@@ -412,6 +411,68 @@ func TestArtifactCommentSend(t *testing.T) {
 	close(hold)
 }
 
+// keepSends puts back how a thread is sent, which the test is about to
+// replace, once the test's runs are over: a run says it is done in the
+// thread's file, and its queue goes on a moment after that, reading what the
+// test's cleanup changes. Registered after artifacts' cleanup, it is through
+// before the folder goes. A run still at work is stopped.
+func keepSends(t *testing.T) {
+	t.Helper()
+	look, ses, run := sendLook, sendSessions, sendRun
+	t.Cleanup(func() {
+		endPageWork(t)
+		sendLook, sendSessions, sendRun = look, ses, run
+	})
+}
+
+// sendsIdle waits for the send queues to be done with their last runs.
+func sendsIdle(t *testing.T) {
+	t.Helper()
+	for end := time.Now().Add(30 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		sends.Lock()
+		n := len(sends.busy)
+		sends.Unlock()
+		if n == 0 {
+			return
+		}
+	}
+	t.Error("a send queue is still at work")
+}
+
+// A thread that is gone by the time its run is to be noted (deleted in
+// another window) isn't sent, and holds up no other of the page's.
+func TestArtifactSendOfAThreadThatIsGone(t *testing.T) {
+	h := artifacts(t)
+	id := publishFor(t, h, nil)
+	keepSends(t)
+	sendLook = func(ag string) string { return "/fake/" + ag }
+	sendSessions = func() []sessions.Session { return nil }
+	var ran atomic.Int32
+	sendRun = func(context.Context, string, string, []string, string, ...string) ([]byte, []byte, error) {
+		ran.Add(1)
+		return []byte(`{"type":"result","result":"Done.","is_error":false}`), nil, nil
+	}
+	a, err := artifact.Get(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := New()
+	if err := s.sendThread(a, "gone", "claude"); err == nil {
+		t.Fatal("a thread that is gone was sent")
+	}
+	th, err := artifact.StartThread(id, artifact.NewThread{Text: "here", Author: "u", Sent: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.sendThread(a, th.ID, "claude"); err != nil {
+		t.Fatal(err)
+	}
+	sendsIdle(t)
+	if th, _ = artifact.GetThread(id, th.ID); th.Run == nil || th.Run.State != "done" || ran.Load() != 1 {
+		t.Fatalf("the next one, after %d runs: %+v", ran.Load(), th.Run)
+	}
+}
+
 // The viewer's list says which threads are on the version shown, and which
 // version each other one opens on: a comment stays on its version, one the
 // agent took up goes on to what it published, from the publish on, through
@@ -425,8 +486,7 @@ func TestArtifactCommentsByVersion(t *testing.T) {
 		t.Fatalf("publish: %s", said)
 	}
 	id := publishedID(t, said)
-	look, ses, run := sendLook, sendSessions, sendRun
-	t.Cleanup(func() { sendLook, sendSessions, sendRun = look, ses, run })
+	keepSends(t)
 	sendLook = func(ag string) string {
 		if ag == "claude" {
 			return "/fake/claude"

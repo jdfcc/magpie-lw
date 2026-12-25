@@ -282,6 +282,13 @@ func (p Provider) Sign(ctx context.Context, req *http.Request, proto Protocol, b
 			req.Header.Set("Authorization", "Bearer "+tok)
 		}
 	}
+	if p.IsCloudflareAI() {
+		// Workers AI is asked under an account, which its preset's address
+		// leaves to be found (cloudflare_ai.go)
+		if err := p.cloudflareAt(ctx, req); err != nil {
+			return err
+		}
+	}
 	for k, v := range AuthHeaders(p, proto) {
 		req.Header.Set(k, v)
 	}
@@ -1183,7 +1190,7 @@ func askClaudeStatus() (user, plan string, signedOut, ok bool) {
 	// names the account from ~/.claude.json instead (#177).
 	cmd := proc.ProbeContext(ctx, path, "auth", "status", "--json")
 	cmd.Env = withoutClaudeWiring(os.Environ())
-	out, _ := cmd.Output()
+	out, _ := proc.OutputOf(cmd)
 	var status struct {
 		LoggedIn         *bool  `json:"loggedIn"`
 		Email            string `json:"email"`
@@ -1544,6 +1551,16 @@ func CodexSignInAsKept() (tok, accountID string, err error) {
 // refreshed meanwhile by Codex or another request, which is returned
 // instead: its refresh token is the one spent already.
 func codexTokenRenewing(ctx context.Context, dir, stale string) (tok, accountID string, err error) {
+	if stale == "" {
+		// nearly every ask: a token with time left is taken as it is, with
+		// no lock, which another request may hold through a refresh and
+		// which is a file of its own (#11204). The sign-in is only ever
+		// replaced whole (writePrivate)
+		var a codexAuth
+		if b, _, err := readCodexLogin(dir, false); err == nil && json.Unmarshal(b, &a) == nil && codexTokenGood(a.Tokens.AccessToken) {
+			return a.Tokens.AccessToken, codexAccountID(a), nil
+		}
+	}
 	codexMu.Lock()
 	defer codexMu.Unlock()
 	// a refresh asked for: the store's own, not a kept read
@@ -1554,7 +1571,7 @@ func codexTokenRenewing(ctx context.Context, dir, stale string) (tok, accountID 
 			if a.Tokens.AccessToken != stale {
 				return a.Tokens.AccessToken, codexAccountID(a), nil
 			}
-		} else if exp, _ := jwtClaims(a.Tokens.AccessToken)["exp"].(float64); exp == 0 || time.Until(time.Unix(int64(exp), 0)) > 5*time.Minute {
+		} else if codexTokenGood(a.Tokens.AccessToken) {
 			return a.Tokens.AccessToken, codexAccountID(a), nil
 		} else if st.keychain {
 			// about to be refreshed: the store's own, not a kept read,
@@ -1562,7 +1579,7 @@ func codexTokenRenewing(ctx context.Context, dir, stale string) (tok, accountID 
 			b, st, err = readCodexLogin(dir, true)
 			a = codexAuth{}
 			if err == nil && json.Unmarshal(b, &a) == nil && a.Tokens.AccessToken != "" {
-				if exp, _ := jwtClaims(a.Tokens.AccessToken)["exp"].(float64); exp == 0 || time.Until(time.Unix(int64(exp), 0)) > 5*time.Minute {
+				if codexTokenGood(a.Tokens.AccessToken) {
 					return a.Tokens.AccessToken, codexAccountID(a), nil
 				}
 			}
@@ -1620,6 +1637,16 @@ func codexTokenRenewing(ctx context.Context, dir, stale string) (tok, accountID 
 		}
 	}
 	return tok, accountID, nil
+}
+
+// codexTokenGood says an access token has more than five minutes left, or
+// doesn't say when it runs out: sent as it is, not refreshed first.
+func codexTokenGood(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	exp, _ := jwtClaims(tok)["exp"].(float64)
+	return exp == 0 || time.Until(time.Unix(int64(exp), 0)) > 5*time.Minute
 }
 
 // codexAccountID is the ChatGPT account a sign-in's requests name.
@@ -2528,13 +2555,14 @@ func (tp copilotTokenPrices) apply(m *catalog.Model) {
 	m.Price = p
 }
 
-// copilotListPrice is what Copilot's own /models listed the model at for
-// this account (billing.token_prices), with its long-context tier.
-func (p Provider) copilotListPrice(model string) (catalog.Price, bool) {
+// copilotListPrice is what Copilot's own /models listed its model of the
+// id own at for this account (billing.token_prices), with its long-context
+// tier.
+func (p Provider) copilotListPrice(own string) (catalog.Price, bool) {
 	if p.ID != "copilot" {
 		return catalog.Price{}, false
 	}
-	for _, m := range p.liveByID(model) {
+	for _, m := range p.liveByOwnID(own) {
 		if m.Price != nil {
 			return *m.Price, true
 		}

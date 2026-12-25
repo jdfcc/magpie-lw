@@ -2,7 +2,6 @@ package cli
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,6 +9,8 @@ import (
 
 	"github.com/yetone/magpie/internal/library"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/termsafe"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 const libraryPluginUsage = `magpie library plugin [list] [--json]   the plugins in the library, and the agents each is given to
@@ -99,12 +100,26 @@ func libraryPluginCmd(rest []string) error {
 	}
 	for _, n := range res.Installed {
 		to := muted.Render(", given to no agent yet")
+		var without, own []string
 		for _, b := range v.Plugins {
+			if b.Name == n {
+				own = claudeOnlyLines(b.ClaudeOnly)
+			}
 			if b.Name == n && len(b.Agents) > 0 {
-				to = " → " + strings.Join(b.Agents, ", ")
+				var takes []string
+				takes, without = pluginReach(v.PluginTakes(b))
+				if len(takes) > 0 {
+					to = " → " + strings.Join(takes, ", ")
+				}
 			}
 		}
 		fmt.Println(green.Render("✓"), n, "is in the library"+to)
+		for _, s := range without {
+			fmt.Println(amber.Render("!"), s)
+		}
+		for _, s := range own {
+			fmt.Println(" ", s)
+		}
 	}
 	for _, p := range res.Skipped {
 		fmt.Println(amber.Render("!"), p.Agent, muted.Render(p.What+":"), p.Error)
@@ -133,11 +148,15 @@ func libraryPluginChange(cmd string, args []string) error {
 	if err != nil {
 		return err
 	}
-	if !slices.ContainsFunc(v.Plugins, func(b library.PluginView) bool { return b.Name == name }) {
+	at := slices.IndexFunc(v.Plugins, func(b library.PluginView) bool { return b.Name == name })
+	if at < 0 {
 		return fmt.Errorf("no plugin called %s in the library (magpie library plugin list)", name)
 	}
+	had := v.Plugins[at].ClaudeOnly
+	var own []library.ClaudePart // what an update brought
 	var res *library.Result
 	var done string
+	reach := cmd == "on" // say who it doesn't reach
 	switch cmd {
 	case "update":
 		res, err = library.UpdatePlugin(name)
@@ -155,6 +174,7 @@ func libraryPluginChange(cmd string, args []string) error {
 		if len(agents) > 0 {
 			done = "given to " + strings.Join(agents, ", ")
 		}
+		reach = true
 	default:
 		res, err = library.RemovePlugin(name)
 		done = "taken out of the library"
@@ -168,13 +188,32 @@ func libraryPluginChange(cmd string, args []string) error {
 	} else if cmd == "update" {
 		if v, err = library.Read(res.Problems); err == nil {
 			for _, b := range v.Plugins {
-				if b.Name == name && b.Version != "" {
+				if b.Name != name {
+					continue
+				}
+				if b.Version != "" {
 					done += " to " + b.Version
 				}
+				own = slices.DeleteFunc(slices.Clone(b.ClaudeOnly), func(p library.ClaudePart) bool { return slices.Contains(had, p) })
 			}
 		}
 	}
 	fmt.Println(green.Render("✓"), name, done)
+	for _, s := range claudeOnlyLines(own) {
+		fmt.Println(" ", s)
+	}
+	if reach {
+		if v, err = library.Read(res.Problems); err == nil {
+			for _, b := range v.Plugins {
+				if b.Name == name {
+					_, without := pluginReach(v.PluginTakes(b))
+					for _, s := range without {
+						fmt.Println(amber.Render("!"), s)
+					}
+				}
+			}
+		}
+	}
 	for _, p := range res.Skipped {
 		fmt.Println(amber.Render("!"), p.Agent, muted.Render(p.What+":"), p.Error)
 	}
@@ -235,6 +274,47 @@ func libraryPluginAgents(v *library.View, s string) ([]string, error) {
 	return out, nil
 }
 
+// pluginReach is a plugin's agents in words: those that take a part of it,
+// and a line for each reason others, or they, are left without some.
+func pluginReach(ts []library.PluginTake) (takes, without []string) {
+	var whys []string
+	who := map[string][]string{}
+	for _, t := range ts {
+		if t.Any {
+			takes = append(takes, t.Agent)
+		}
+		for _, g := range t.Gaps {
+			what := g.Kind + "s"
+			if !t.Any {
+				what = "anything"
+			}
+			why := "not given " + what + ": " + g.Why
+			if !slices.Contains(whys, why) {
+				whys = append(whys, why)
+			}
+			who[why] = append(who[why], t.Agent)
+		}
+	}
+	for _, w := range whys {
+		without = append(without, strings.Join(who[w], ", ")+" "+w)
+	}
+	return takes, without
+}
+
+// claudeOnlyLines are the parts of a plugin only Claude Code runs, each with
+// its command. A command of several lines stays under its own.
+func claudeOnlyLines(ps []library.ClaudePart) []string {
+	var out []string
+	for _, p := range ps {
+		s := p.Kind + " " + p.Name
+		if p.Runs != "" {
+			s += ": " + p.Runs
+		}
+		out = append(out, muted.Render("only in Claude Code:")+" "+strings.ReplaceAll(termsafe.Text(s), "\n", "\n        "))
+	}
+	return out
+}
+
 func listLibraryPlugins(asJSON bool) error {
 	v, err := library.Read(nil)
 	if err != nil {
@@ -251,6 +331,10 @@ func listLibraryPlugins(asJSON bool) error {
 		Hooks      []string `json:"hooks,omitempty"`
 		Subagents  []string `json:"subagents,omitempty"`
 		Extensions []string `json:"extensions,omitempty"`
+		// Takes is what each of Agents takes of it
+		Takes []library.PluginTake `json:"takes,omitempty"`
+		// ClaudeOnly is what Claude Code alone runs of it
+		ClaudeOnly []library.ClaudePart `json:"claudeOnly,omitempty"`
 	}
 	items := []item{}
 	for _, b := range v.Plugins {
@@ -258,7 +342,7 @@ func listLibraryPlugins(asJSON bool) error {
 		if ag == nil {
 			ag = []string{}
 		}
-		items = append(items, item{b.Name, b.Version, b.Source, !b.Off, ag, b.Skills, b.MCP, b.Hooks, b.Subagents, b.Extensions})
+		items = append(items, item{b.Name, b.Version, b.Source, !b.Off, ag, b.Skills, b.MCP, b.Hooks, b.Subagents, b.Extensions, v.PluginTakes(b), b.ClaudeOnly})
 	}
 	slices.SortFunc(items, func(a, b item) int { return strings.Compare(a.Name, b.Name) })
 	if asJSON {
@@ -270,11 +354,12 @@ func listLibraryPlugins(asJSON bool) error {
 	}
 	for _, it := range items {
 		who := muted.Render("no agent")
+		takes, without := pluginReach(it.Takes)
 		switch {
 		case !it.On:
 			who = muted.Render("off")
-		case len(it.Agents) > 0:
-			who = strings.Join(it.Agents, ", ")
+		case len(takes) > 0:
+			who = strings.Join(takes, ", ")
 		}
 		var parts []string
 		for _, p := range []struct {
@@ -290,6 +375,12 @@ func listLibraryPlugins(asJSON bool) error {
 		fmt.Printf("  %s %s → %s\n", bold.Render(it.Name), muted.Render(strings.Join(parts, ", ")), who)
 		if it.Source != "" {
 			fmt.Println("   ", muted.Render(it.Source))
+		}
+		for _, s := range without {
+			fmt.Println("   ", muted.Render(s))
+		}
+		for _, s := range claudeOnlyLines(it.ClaudeOnly) {
+			fmt.Println("   ", s)
 		}
 	}
 	return nil

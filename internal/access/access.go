@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filelock"
 	"github.com/yetone/magpie/internal/provider"
@@ -239,11 +240,24 @@ type Key struct {
 	// SessionIdle. A request that would open one more is refused; one of
 	// an active conversation goes on. 0 for no limit.
 	MaxSessions int `json:"maxSessions,omitempty"`
+	// SkydiveMinutes is how long the key's Skydive sessions may go on in a
+	// day, together, of the days a "day" limit counts; one going on is
+	// ended when it is used up. 0 for no limit, but a key with a limit of
+	// another kind then gets no session, since ChatGPT doesn't say what
+	// one spends.
+	SkydiveMinutes int `json:"skydiveMinutes,omitempty"`
 	// ServiceTier is the service tier the key's OpenAI-API requests (Chat
 	// and Responses) are sent at whatever the client asked (JackyFill on
 	// X): settings.CodexTierStandard for none, "priority" (Codex's Fast)
 	// or "ultrafast"; "" follows the request.
 	ServiceTier string `json:"serviceTier,omitempty"`
+	// EffortMin and EffortMax are the lowest and the highest thinking
+	// level the key's requests may use (Yi_timeL on X), levels of
+	// catalog.EffortRank, "" for no such end: a request asking above goes
+	// at the highest and one asking below, or thinking off, at the lowest
+	// (catalog.EffortRange); none is refused for it.
+	EffortMin string `json:"effortMin,omitempty"`
+	EffortMax string `json:"effortMax,omitempty"`
 	// Redact is whether Settings › Privacy & Security's masking applies to the key's
 	// requests (y0ngb1n on X): "" follows the setting, RedactOn masks them
 	// even where the setting masks nothing, RedactOff sends them as they
@@ -338,6 +352,9 @@ const MaxKeyConcurrency = 1000
 // MaxKeySessions is the most MaxSessions a key may have.
 const MaxKeySessions = 1000
 
+// MaxSkydiveMinutes is the most SkydiveMinutes a key may have: a day.
+const MaxSkydiveMinutes = 24 * 60
+
 // SessionIdle is how long a conversation counts as active after its last
 // request, for a MaxSessions (a key's, a provider's accounts').
 const SessionIdle = 30 * time.Minute
@@ -397,8 +414,14 @@ type Identity struct {
 	// (Key.MaxSessions), 0 for none; an issued key is held to its
 	// issuer's too.
 	MaxSessions int
+	// SkydiveMinutes is the key's own (Key.SkydiveMinutes), 0 for none
+	// set; an issued key's sessions use its issuer's up too.
+	SkydiveMinutes int
 	// ServiceTier is Key.ServiceTier.
 	ServiceTier string
+	// Efforts are the thinking levels its requests may use (Key.EffortMin
+	// and EffortMax), inside its issuer's.
+	Efforts catalog.EffortRange
 	// Redact is Key.Redact; an issued key is held on by its issuer's on.
 	Redact string
 	// Routing is Key.Routing; an issued key that sets none follows its
@@ -427,6 +450,10 @@ type Identity struct {
 	// (BeforeAgent).
 	keyAccounts []string
 	agentSet    bool
+	// judged is Judged's.
+	judged bool
+	// elsewhere is Elsewhere's.
+	elsewhere bool
 	// Spent are the key's limits of some models (Limit.Models) with
 	// nothing left, as the gateway found them for this request: their
 	// models are left out of its candidates, a routing group's members
@@ -443,13 +470,13 @@ type SpentScope struct {
 	Why string
 }
 
-// SpentOn is the spent limit that counts model ("<provider>/<model>"),
-// the one that resets last when several do.
-func (who Identity) SpentOn(model string) (SpentScope, bool) {
+// SpentOn is the spent limit that counts a model, by any id it goes by
+// (provider.CountedAs), the one that resets last when several do.
+func (who Identity) SpentOn(model provider.CountedNames) (SpentScope, bool) {
 	var out SpentScope
 	found := false
 	for _, s := range who.Spent {
-		if ModelAllowed(s.Models, model) && (!found || s.Reset.After(out.Reset)) {
+		if Counts(s.Models, model) && (!found || s.Reset.After(out.Reset)) {
 			out, found = s, true
 		}
 	}
@@ -643,9 +670,16 @@ type Change struct {
 	// MaxSessions is what "sessions-key" sets: how many conversations
 	// the key may have active at once, 0 for no limit.
 	MaxSessions int `json:"maxSessions,omitempty"`
+	// SkydiveMinutes is what "skydive-key" sets: how many minutes a day
+	// the key's Skydive sessions may go on, 0 for no limit.
+	SkydiveMinutes int `json:"skydiveMinutes,omitempty"`
 	// ServiceTier is what "tier-key" sets (Key.ServiceTier), "" to follow
 	// the request.
 	ServiceTier string `json:"serviceTier,omitempty"`
+	// EffortMin and EffortMax are what "efforts-key" sets together
+	// (Key.EffortMin): "" or any for no such end.
+	EffortMin string `json:"effortMin,omitempty"`
+	EffortMax string `json:"effortMax,omitempty"`
 	// Redact is what "redact-key" sets (Key.Redact): "", "on" or "off".
 	Redact string `json:"redact,omitempty"`
 	// Routing is what "routing-key" sets (Key.Routing), "" to follow the
@@ -867,12 +901,23 @@ func Update(action string, in Change) (string, error) {
 				return "", fmt.Errorf("Sessions at once: a whole number from 0 to %d", MaxKeySessions)
 			}
 			keys[i].MaxSessions = in.MaxSessions
+		case "skydive-key":
+			if in.SkydiveMinutes < 0 || in.SkydiveMinutes > MaxSkydiveMinutes {
+				return "", fmt.Errorf("Skydive a day: a whole number of minutes from 0 to %d", MaxSkydiveMinutes)
+			}
+			keys[i].SkydiveMinutes = in.SkydiveMinutes
 		case "tier-key":
 			tier, err := CleanTier(in.ServiceTier)
 			if err != nil {
 				return "", err
 			}
 			keys[i].ServiceTier = tier
+		case "efforts-key":
+			r, err := catalog.CleanEffortRange(in.EffortMin, in.EffortMax)
+			if err != nil {
+				return "", err
+			}
+			keys[i].EffortMin, keys[i].EffortMax = r.Min, r.Max
 		case "routing-key":
 			routing, err := CleanRouting(in.Routing)
 			if err != nil {
@@ -1009,7 +1054,7 @@ func Update(action string, in Change) (string, error) {
 		if groupShared[action] {
 			shareGroup(keys, i, Now().Round(0))
 		}
-		if defaultKey && action != "group-key" && action != "remove-key" && action != "rename-key" && action != "limit-key" && action != "reset-limit-key" && action != "models-key" && action != "aliases-key" && action != "accounts-key" && action != "mcp-key" && action != "quotas-key" && action != "kinds-key" && action != "concurrency-key" && action != "sessions-key" && action != "tier-key" && action != "routing-key" && action != "redact-key" && action != "access-key" && action != "issuer-key" && action != "admin-key" && action != "memory-key" && action != "library-key" && action != "move-key" {
+		if defaultKey && action != "group-key" && action != "remove-key" && action != "rename-key" && action != "limit-key" && action != "reset-limit-key" && action != "models-key" && action != "aliases-key" && action != "accounts-key" && action != "mcp-key" && action != "quotas-key" && action != "kinds-key" && action != "concurrency-key" && action != "sessions-key" && action != "skydive-key" && action != "tier-key" && action != "efforts-key" && action != "routing-key" && action != "redact-key" && action != "access-key" && action != "issuer-key" && action != "admin-key" && action != "memory-key" && action != "library-key" && action != "move-key" {
 			mirror = &keys[i]
 		}
 	}

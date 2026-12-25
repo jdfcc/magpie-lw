@@ -805,7 +805,7 @@ func pageRead(read string, params map[string]any) (any, error) {
 				}
 				icons[p.Icon] = ic
 			}
-			out = append(out, prov{ID: p.ID, Name: p.Name, Icon: ic})
+			out = append(out, prov{ID: p.ID, Name: p.Shown(), Icon: ic})
 		}
 		return out, nil
 	case "usage:day":
@@ -820,6 +820,9 @@ func pageRead(read string, params map[string]any) (any, error) {
 			return nil, fmt.Errorf("no period %q: today, 7d or 30d", period)
 		}
 		s := usage.Summarize(period)
+		if usage.NotCounted(s.Calls) != nil {
+			return nil, errPageUnread
+		}
 		type model struct {
 			Model  string  `json:"model"`
 			Calls  int     `json:"calls"`

@@ -182,6 +182,11 @@ type Source struct {
 	// its place (skill_moved.go); the library goes back to it once it
 	// leads to the skill again
 	Via string `json:"via,omitempty"`
+	// Anonymous is a repository's skill installed through the management
+	// API: it is fetched again as it was then, without the user's sign-ins
+	// (Anonymous in anonymous.go), whoever asks for the update. The user
+	// installing it too makes it theirs (installFrom).
+	Anonymous bool `json:"anonymous,omitempty"`
 }
 
 func (s *Source) String() string {
@@ -1449,7 +1454,7 @@ var wholeTimeout = 2 * time.Minute
 
 func fetchWhole(ctx context.Context, src Source, name string) (string, error) {
 	c := &http.Client{Timeout: wholeTimeout}
-	anon := anonymous(ctx)
+	anon := anonymous(ctx) || src.Anonymous
 	get := func(u string) (*http.Response, bool, error) {
 		req, _ := http.NewRequestWithContext(ctx, "GET", u, nil)
 		req.Header.Set("User-Agent", "magpie")
@@ -1460,7 +1465,7 @@ func fetchWhole(ctx context.Context, src Source, name string) (string, error) {
 		return doGitHub(req, func(r *http.Request) (*http.Response, error) { return source.DoOfficial(c, r) })
 	}
 	// fetchSkillFiles lists and fetches with the user's token: an
-	// anonymous install first has codeload hand the repository out
+	// anonymous fetch first has codeload hand the repository out
 	// without one, which it does for a public one only
 	if tooBig.has(src) && !anon {
 		return fetchSkillFiles(ctx, src, name)
@@ -1484,14 +1489,10 @@ func fetchWhole(ctx context.Context, src Source, name string) (string, error) {
 	}
 	defer resp.Body.Close()
 	switch {
+	case resp.StatusCode == 404 && anon:
+		return "", notPublic(src)
 	case resp.StatusCode == 404 || resp.StatusCode == 401 && token:
-		what := "repository " + src.Repo
-		if src.Ref != "" {
-			what = src.Repo + " at " + src.Ref
-		}
-		if anon {
-			return "", fmt.Errorf("GitHub has no public %s: the management API installs only what anyone can download", what)
-		}
+		what := repoSaid(src)
 		if !token {
 			return "", fmt.Errorf("GitHub has no %s (a private repository installs with a GitHub token that can read it, set in Settings › Network and sharing)", what)
 		}
@@ -1798,6 +1799,18 @@ func ProbeSkills(input string) (*Probe, error) {
 	return ProbeSkillsCtx(context.Background(), input)
 }
 
+// as is p with its skills to be installed as the user's, or, for anon, as
+// the management API's (Source.Anonymous): what one of them fetched is
+// the other's to install too.
+func (p *Probe) as(anon bool) *Probe {
+	if !p.src.remote() || p.src.Anonymous == anon {
+		return p
+	}
+	q := *p
+	q.src.Anonymous = anon
+	return &q
+}
+
 // ProbeSkillsCtx is ProbeSkills whose download ctx stops, and whose
 // job (WithDownload) is told how far it has come.
 func ProbeSkillsCtx(ctx context.Context, input string) (*Probe, error) {
@@ -1834,6 +1847,7 @@ func probeSkills(ctx context.Context, input, name string) (*Probe, error) {
 		if !ok {
 			src, _, _ = gitSource(input)
 		}
+		src.Anonymous = anonymous(ctx)
 		tmp, part, err := fetchPart(ctx, src, name)
 		if err != nil {
 			if errors.Is(err, ErrCancelled) {
@@ -1910,7 +1924,7 @@ func cachedProbeFor(ctx context.Context, input, name string) (*Probe, error) {
 		// repository: an anonymous install fetches it again as anyone
 		if e != nil && !anonymous(ctx) {
 			if _, err := os.Stat(e.tmp); err == nil {
-				return e.p, nil
+				return e.p.as(false), nil
 			}
 		}
 	}
@@ -2091,6 +2105,14 @@ func installFrom(l *Library, p *Probe, paths, agents []string, shown bool, in *i
 				moved := *s.Source
 				moved.Path = c.Path
 				s.Source, s.Gone = &moved, ""
+				forgetCheck(s.Name)
+			}
+			// installed through the management API before, and by the user
+			// now: theirs from here on
+			if !src.Anonymous && s.Source != nil && s.Source.Anonymous && sameRepo(s.Source, src) {
+				own := *s.Source
+				own.Anonymous = false
+				s.Source = &own
 				forgetCheck(s.Name)
 			}
 			// one added before calls were kept takes them now, from its
@@ -2291,8 +2313,23 @@ func createSkill(name, description string, agents []string, body string, files m
 // UpdateSkill fetches a skill from GitHub again, in place: the agents'
 // links go on pointing at it. One changed here since it was fetched is
 // an *EditedError unless replace is set, and then the changed version is
-// kept with the backups (#1449).
+// kept with the backups (#1449). One whose update has new warnings is a
+// *WarnedError (skill_update_check.go).
 func UpdateSkill(name string, replace bool) (*Result, error) {
+	return UpdateSkillSeen(name, replace, "")
+}
+
+// UpdateSkillSeen is UpdateSkill asked for with the new warnings seen:
+// seen is the Seen of the *WarnedError, or HeldUpdate, that showed them,
+// and the update is made as long as it brings those and no others.
+func UpdateSkillSeen(name string, replace bool, seen string) (*Result, error) {
+	return UpdateSkillSeenCtx(context.Background(), name, replace, seen)
+}
+
+// UpdateSkillSeenCtx is UpdateSkillSeen, fetched as anyone could for an
+// Anonymous ctx. The skill stays whose it was: one the user installed is
+// fetched with their sign-ins again by their own next update.
+func UpdateSkillSeenCtx(ctx context.Context, name string, replace bool, seen string) (*Result, error) {
 	mu.Lock()
 	l, err := load()
 	mu.Unlock()
@@ -2303,7 +2340,7 @@ func UpdateSkill(name string, replace bool) (*Result, error) {
 	if s == nil {
 		return nil, fmt.Errorf("no skill called %s", name)
 	}
-	f := &fetcher{}
+	f := &fetcher{anon: anonymous(ctx)}
 	defer f.clean()
 	if edited, _ := l.editState(s, Targets()); edited && !replace {
 		return nil, editedError(s)
@@ -2318,6 +2355,10 @@ func UpdateSkill(name string, replace bool) (*Result, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+	if up.check(s); up.held != nil && up.held.Seen != seen {
+		holdUpdate(up.held)
+		return nil, &WarnedError{*up.held}
 	}
 	same := false
 	res, err := change(func(l *Library) error {
@@ -2346,10 +2387,18 @@ func UpdateSkill(name string, replace bool) (*Result, error) {
 // UpdateSkills fetches again every skill that came from GitHub, each
 // repository once, and writes the agents once. A skill that couldn't be
 // fetched is said in Unupdated, as is one changed here since it was
-// fetched, which is left as it is; the others are updated all the same.
+// fetched, which is left as it is; one whose update has new warnings is
+// left too, said in Warned; the others are updated all the same.
 // A skill added since to a folder the user took whole is taken in
 // (takesAll), said in Installed.
-func UpdateSkills() (*Result, error) { return updateSkills(nil, lookInWhole) }
+func UpdateSkills() (*Result, error) { return UpdateSkillsCtx(context.Background()) }
+
+// UpdateSkillsCtx is UpdateSkills, each fetched as anyone could for an
+// Anonymous ctx: what only the user's sign-ins can read is said in
+// Unupdated.
+func UpdateSkillsCtx(ctx context.Context) (*Result, error) {
+	return updateSkills(ctx, nil, lookInWhole)
+}
 
 // UpdateSomeSkills is UpdateSkills for the skills named only: those a
 // check found GitHub to have changed. It adds nothing: a folder's new
@@ -2372,21 +2421,22 @@ func UpdateSomeSkillsAdding(names, newIDs []string) (*Result, error) {
 			return slices.DeleteFunc(newSkills(l), func(n NewSkill) bool { return !n.Auto || !slices.Contains(newIDs, n.ID) })
 		}
 	}
-	return updateSkills(names, take)
+	return updateSkills(context.Background(), names, take)
 }
 
 // updateSkills fetches again the skills named (every one, for nil) and
 // takes in, in the same change, the new skills take gives: lookInWhole
 // for an update of every skill, nothing (nil) for one of the skills
 // named only, as a sync's fetch of the skills it brought is (#9244).
-func updateSkills(names []string, take func(*Library, *fetcher) []NewSkill) (*Result, error) {
+// ctx says only whether they are fetched as anyone (Anonymous).
+func updateSkills(ctx context.Context, names []string, take func(*Library, *fetcher) []NewSkill) (*Result, error) {
 	mu.Lock()
 	l, err := load()
 	mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
-	f := &fetcher{}
+	f := &fetcher{anon: anonymous(ctx)}
 	defer f.clean()
 	var (
 		ups    []*skillUpdate
@@ -2406,6 +2456,9 @@ func updateSkills(names []string, take func(*Library, *fetcher) []NewSkill) (*Re
 			sem <- struct{}{}
 			defer func() { <-sem }()
 			up, err := f.prepare(s)
+			if err == nil {
+				up.check(s)
+			}
 			pmu.Lock()
 			defer pmu.Unlock()
 			var g *GoneError
@@ -2426,17 +2479,23 @@ func updateSkills(names []string, take func(*Library, *fetcher) []NewSkill) (*Re
 	var (
 		adds  *newAdds
 		taken []NewSkill
+		held  []HeldUpdate
 	)
 	if take != nil {
 		taken = take(l, f)
 	}
 	if len(taken) > 0 {
-		var err error
-		if adds, err = prepareNew(taken); err != nil {
-			for _, n := range taken {
+		// a place that can't be fetched is said, and the others' are added
+		var bad map[string]error
+		adds, bad = prepareNew(taken, f.anon)
+		taken = slices.DeleteFunc(taken, func(n NewSkill) bool {
+			err := bad[n.From]
+			if err != nil {
 				failed = append(failed, Problem{What: "skill:" + n.Name, Error: err.Error()})
 			}
-		}
+			return err != nil
+		})
+		held = adds.holdWarned(taken)
 	}
 	sort.Slice(failed, func(i, j int) bool { return failed[i].What < failed[j].What })
 	in := &installed{}
@@ -2451,11 +2510,20 @@ func updateSkills(names []string, take func(*Library, *fetcher) []NewSkill) (*Re
 		l.setGone(names, nil)
 		targets := Targets()
 		for _, up := range ups {
-			if s := l.skill(up.name); s != nil {
+			s := l.skill(up.name)
+			waits := up.waits(s)
+			if waits {
+				holdUpdate(up.held)
+			}
+			if s != nil {
 				if edited, _ := l.editState(s, targets); edited {
 					failed = append(failed, Problem{What: "skill:" + up.name, Error: editedError(s).Error()})
 					continue
 				}
+			}
+			if waits {
+				held = append(held, *up.held)
+				continue
 			}
 			if err := up.apply(l, targets); err != nil {
 				failed = append(failed, Problem{What: "skill:" + up.name, Error: err.Error()})
@@ -2465,7 +2533,7 @@ func updateSkills(names []string, take func(*Library, *fetcher) []NewSkill) (*Re
 		if adds != nil {
 			if err := adds.install(l, in); err != nil {
 				for _, n := range taken {
-					if !slices.Contains(in.added, n.Name) {
+					if !slices.Contains(in.added, n.Name) && !slices.ContainsFunc(held, func(h HeldUpdate) bool { return h.ID == n.ID }) {
 						failed = append(failed, Problem{What: "skill:" + n.Name, Error: err.Error()})
 					}
 				}
@@ -2479,12 +2547,15 @@ func updateSkills(names []string, take func(*Library, *fetcher) []NewSkill) (*Re
 	res.Installed, res.Skipped = in.added, in.skipped
 	res.Updated = []string{}
 	for _, up := range ups {
-		if !slices.ContainsFunc(failed, func(p Problem) bool { return p.What == "skill:"+up.name }) {
+		if !slices.ContainsFunc(failed, func(p Problem) bool { return p.What == "skill:"+up.name }) &&
+			!slices.ContainsFunc(held, func(h HeldUpdate) bool { return h.Name == up.name && h.ID == "" }) {
 			res.Updated = append(res.Updated, up.name)
 		}
 	}
 	sort.Strings(res.Updated)
 	res.Unupdated = failed
+	sort.Slice(held, func(i, j int) bool { return held[i].Name < held[j].Name })
+	res.Warned = held
 	for _, g := range gone {
 		res.Gone = append(res.Gone, g.Name)
 	}
@@ -2515,6 +2586,10 @@ type fetcher struct {
 	mu   sync.Mutex
 	got  map[string]*fetched
 	dirs []string
+	// anon fetches every one as anyone could (Anonymous), not only those
+	// installed so (Source.Anonymous)
+	anon bool
+	open map[string]func() error // public's answers, by repository and ref
 }
 
 type fetched struct {
@@ -2527,12 +2602,60 @@ type fetched struct {
 
 func (f *fetcher) fetch(src Source) (string, error) {
 	key := src.Repo + "@" + src.Ref
+	if src.Anonymous = src.Anonymous || f.anon; src.Anonymous {
+		key = "anyone " + key
+	}
 	do := func(src Source) (string, bool, error) { return fetchPart(context.Background(), src, "") }
 	g := f.get(key, src, do)
 	if g.part && !inRepoDir(src.Path, g.under) {
 		g = f.get(key+"@"+src.Path, src, do)
 	}
 	return g.dir, g.err
+}
+
+// public is an error for a GitHub repository to be fetched as anyone could
+// that GitHub hands nobody without a sign-in: its API, which a check asks
+// with the user's token, isn't asked about it then. nil for any other.
+func (f *fetcher) public(src Source) error {
+	if src.Kind != "github" || !src.Anonymous && !f.anon {
+		return nil
+	}
+	f.mu.Lock()
+	key := src.Repo + "@" + src.Ref
+	ask := f.open[key]
+	if ask == nil {
+		ask = sync.OnceValue(func() error { return askPublic(src) })
+		if f.open == nil {
+			f.open = map[string]func() error{}
+		}
+		f.open[key] = ask
+	}
+	f.mu.Unlock()
+	return ask()
+}
+
+// askPublic asks codeload, without a token, whether it hands the
+// repository out, and leaves the download.
+func askPublic(src Source) error {
+	req, err := http.NewRequest("HEAD", tarballURL(src.Repo, src.Ref), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "magpie")
+	resp, err := source.DoOfficial(&http.Client{Timeout: 30 * time.Second}, req)
+	if err != nil {
+		return fmt.Errorf("couldn't reach GitHub: %w", err)
+	}
+	resp.Body.Close()
+	switch resp.StatusCode {
+	case 200:
+		return nil
+	case 404:
+		return notPublic(src)
+	case 403, 429:
+		return fmt.Errorf("GitHub is limiting requests from here; try again in a while")
+	}
+	return fmt.Errorf("GitHub answered %s", resp.Status)
 }
 
 // folder is fetch for the folder path of the repository, wanted whole
@@ -2590,7 +2713,9 @@ type skillUpdate struct {
 	src    *Source
 	adopt  bool
 	from   string
-	commit string // the commit a git repository was fetched at
+	commit string      // the commit a git repository was fetched at
+	hash   string      // of what was fetched, once check read it
+	held   *HeldUpdate // the new warnings it would bring (check)
 }
 
 func (f *fetcher) prepare(s *Skill) (*skillUpdate, error) {

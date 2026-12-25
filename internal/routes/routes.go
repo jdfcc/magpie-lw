@@ -49,6 +49,11 @@ type Seat struct {
 	// it by the next one, as what that leaves at its reset is lost
 	// (#5639). 0 for every account whose windows don't tell their counts.
 	Unreached int
+	// Lost is when the first of what its windows have left is lost
+	// (Allowance.LostAt): the first renewal of Soon, a five-hour cap of a
+	// longer window left out. Zero when not known. Free quota by expiry
+	// goes by it (Expires).
+	Lost time.Time
 	// Lapse is when the soonest of what it has left is lost, apart from
 	// its windows' renewals (Allowance.Lapse): zero when not told. Smart
 	// goes by it when Soon ties.
@@ -105,6 +110,10 @@ type Seat struct {
 	// TPS is how fast it wrote them, output tokens a second, 0 when not
 	// told (a reply let go in a burst tells none). Fastest goes by them.
 	TTFT, TPS float64
+	// Untimed: its answers to such a request tell no speed (a picture, a
+	// clip of speech, an embedding, a decision), so Fastest spends no turn
+	// on measuring it.
+	Untimed bool
 	// Left is a prepaid wallet's balance, what it has left in its unit
 	// (provider.Allowance.Left, #3950), and LeftIn whose wallet that is:
 	// its provider and unit, empty when no balance was told. A wallet has

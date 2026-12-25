@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strconv"
@@ -46,7 +47,7 @@ var Keys = []string{
 	"workbuddyCheckin", "traeCheckin", "minimaxCheckin", "qoderCheckin", "checkinAt",
 	// models: replies, vision, images, search
 	"replyModel", "conciseOutput", "noLoopGuard", "claudeLeanPrompt", "claudeNoExtraUsage", "claudeRegionHold", "claudeWaysOut", "claudePrintMode", "refusalRetries", "retryAfterCap", "keepHeldAfter", "retryCount", "retryCodes", "passCodes",
-	"vision", "visionEffort", "imageGen", "videoGen", "speechToText", "textToSpeech", "imageTimeout", "imageResolution", "classifyTimeout", "translate", "translateOK", "groupDraft", "groupDraftEffort",
+	"vision", "visionEffort", "imageGen", "videoGen", "speechToText", "textToSpeech", "imageTimeout", "imageResolution", "classifyTimeout", "translate", "translateOK", "translateSkills", "groupDraft", "groupDraftEffort",
 	// what every routing group does that says nothing of its own, and
 	// where every provider's requests go on to after its own fallbacks
 	"groupSink", "groupFirstToken", "groupPatience", "fallback",
@@ -303,6 +304,29 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	if _, sent := fields["translateOK"]; !sent {
 		in.TranslateOK = cur.TranslateOK
 	}
+	// nor the answers about the installed skills' descriptions, given over
+	// their list or in Translation's row, each for one provider: what is
+	// sent is laid over what is kept, so an answer about one is never an
+	// answer about another, nor undoes it. "" takes one back, null all
+	if raw, sent := fields["translateSkills"]; !sent {
+		in.TranslateSkills = cur.TranslateSkills
+	} else if string(raw) != "null" {
+		said := maps.Clone(cur.TranslateSkills)
+		if said == nil {
+			said = map[string]string{}
+		}
+		for id, v := range in.TranslateSkills {
+			if v == "" {
+				delete(said, id)
+			} else {
+				said[id] = v
+			}
+		}
+		if len(said) == 0 {
+			said = nil
+		}
+		in.TranslateSkills = said
+	}
 	// nor the model routing groups are drafted with, picked in its own
 	// row and in Smart create's preview
 	if _, sent := fields["groupDraft"]; !sent {
@@ -464,6 +488,7 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	settings.CarryPerModel(&in, &cur)
 	in.Wallpaper, in.WallpaperShow = cur.Wallpaper, cur.WallpaperShow // set on their own (appearance/wallpaper)
 	in.WallpaperDir, in.WallpaperFile, in.WallpaperOff = cur.WallpaperDir, cur.WallpaperFile, cur.WallpaperOff
+	in.WallpaperOrder = cur.WallpaperOrder // set on appearance/folder
 	in.LAN, in.LANKey = cur.LAN, cur.LANKey
 	in.LANKeyID = cur.LANKeyID
 	// Bark has its own route (bark); the page never sees its key
@@ -523,6 +548,7 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	// used or left is the Usage page's toggle as much as Settings', set on its own
 	in.QuotaLeft = cur.QuotaLeft
 	in.QuotaReads = cur.QuotaReads               // set on its own (quota-reads)
+	in.ClaudeReads = cur.ClaudeReads             // and this (quota-reads)
 	in.QuotaEvery = cur.QuotaEvery               // set on its own (quota-every)
 	in.SearchAll = cur.SearchAll                 // set on its own (search-all)
 	in.SearchFetch = cur.SearchFetch             // and this (search-fetch)

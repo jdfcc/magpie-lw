@@ -6,11 +6,13 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"image"
 	"image/jpeg"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -21,15 +23,16 @@ import (
 // frames a second, 8 seconds) and uneven.mp4 (frame k comes on at 0.02·k²
 // seconds) frame k has a white bar 4k pixels wide, so a picture says which
 // frame it is; even.mp4 is silent but for a tone from 2 to 3 seconds, and
-// late.mp4's sound track begins, with its tone, at 1.5.
+// late.mp4's sound track begins, with its tone, at 1.5. still.mp4 is a
+// screen on which little happens: its clock goes from 12:04 to 12:05, in
+// letters 6 pixels high as they are read, at 3 seconds, and a caret 2 pixels
+// wide comes on at 5.
 
-type maker = func(*source) (decoder, error)
-
-// eachDecoder runs f with every decoder this machine has: the system's own,
-// and ffmpeg on a Mac that has it, which decodes for Windows and Linux.
+// eachDecoder runs f with every decoder this machine has, each by itself:
+// macOS's own, and ffmpeg where it is installed.
 func eachDecoder(t *testing.T, f func(t *testing.T, decode maker)) {
 	if runtime.GOOS == "darwin" {
-		t.Run("avfoundation", func(t *testing.T) { f(t, systemDecoder) })
+		t.Run("avfoundation", func(t *testing.T) { f(t, systemDecoders[0]) })
 	}
 	t.Run("ffmpeg", func(t *testing.T) { needFFmpeg(t); f(t, newFFmpeg) })
 }
@@ -52,9 +55,9 @@ func clip(t *testing.T, name string) string {
 
 func num(v float64) *float64 { return &v }
 
-func mustRead(t *testing.T, path string, ask Ask, decode maker) *Clip {
+func mustRead(t *testing.T, path string, ask Ask, decoders ...maker) *Clip {
 	t.Helper()
-	c, err := readWith(t.Context(), path, ask, decode)
+	c, err := readWith(t.Context(), path, ask, decoders...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,6 +137,90 @@ func TestUnevenFramesKeepTheirTimes(t *testing.T) {
 			}
 		}
 	})
+}
+
+// On a screen that stands still each picture is given once and says until
+// when, though the video's compression makes no two of its frames alike; and
+// the smallest thing that changes on it is a new picture.
+func TestSmallChangeIsNeverLeftOut(t *testing.T) {
+	eachDecoder(t, func(t *testing.T, decode maker) {
+		c := mustRead(t, clip(t, "still.mp4"), Ask{FPS: num(4)}, decode)
+		// how often the noise is over what still allows is the decoder's: such
+		// a picture is given again, but never kept over a change
+		var got [][2]float64
+		begins := map[float64]bool{}
+		for _, f := range c.Frames {
+			got, begins[f.At] = append(got, [2]float64{f.At, f.Still}), true
+		}
+		over := slices.ContainsFunc(got, func(p [2]float64) bool { return p[0] < 3 && p[1] >= 3 || p[0] < 5 && p[1] >= 5 })
+		if !begins[3] || !begins[5] || over || c.Repeated < 16 || len(c.Frames)+c.Repeated != 32 {
+			t.Fatalf("pictures at and until %v, %d repeated; want new ones at 3 and 5, and most of the 32 left out", got, c.Repeated)
+		}
+		alike := 0
+		all := mustRead(t, clip(t, "still.mp4"), Ask{Start: num(1), End: num(1.1), FPS: num(10)}, decode)
+		for at := 1.5; at < 3; at += 0.5 {
+			if one := mustRead(t, clip(t, "still.mp4"), Ask{Start: num(at), End: num(at + 0.1), FPS: num(10)}, decode); bytes.Equal(one.Frames[0].JPEG, all.Frames[0].JPEG) {
+				alike++
+			}
+		}
+		if alike == 3 {
+			t.Error("the clip's frames are the same bytes: it has no noise to tell from a change")
+		}
+	})
+}
+
+// One block of one component is enough for another picture, wherever it is,
+// at an edge that isn't a whole block too; noise all over isn't.
+func TestStill(t *testing.T) {
+	pic := func(w, h int, noise int, set func(*image.YCbCr)) []plane {
+		m := image.NewYCbCr(image.Rect(0, 0, w, h), image.YCbCrSubsampleRatio420)
+		for i := range m.Y {
+			m.Y[i] = byte(120 + noise*(i%2*2-1))
+		}
+		for i := range m.Cb {
+			m.Cb[i], m.Cr[i] = 128, 128
+		}
+		if set != nil {
+			set(m)
+		}
+		return split(m)
+	}
+	block := func(plane func(*image.YCbCr) ([]byte, int), x, y, n int, by byte) func(*image.YCbCr) {
+		return func(m *image.YCbCr) {
+			pix, stride := plane(m)
+			for r := y; r < y+n; r++ {
+				for c := x; c < x+n; c++ {
+					pix[r*stride+c] += by
+				}
+			}
+		}
+	}
+	y := func(m *image.YCbCr) ([]byte, int) { return m.Y, m.YStride }
+	cr := func(m *image.YCbCr) ([]byte, int) { return m.Cr, m.CStride }
+	plain := pic(50, 30, 0, nil)
+	for name, c := range map[string]struct {
+		other []plane
+		same  bool
+	}{
+		"itself":               {plain, true},
+		"noise all over":       {pic(50, 30, 4, nil), true},
+		"a block":              {pic(50, 30, 0, block(y, 20, 12, 4, 6)), false},
+		"the last corner":      {pic(50, 30, 0, block(y, 47, 27, 3, 40)), false},
+		"a block's colour":     {pic(50, 30, 0, block(cr, 8, 4, 4, 5)), false},
+		"another size":         {pic(50, 32, 0, nil), false},
+		"one not decodable":    {planes([]byte("no JPEG")), false},
+		"smaller than a block": {pic(3, 2, 0, nil), false},
+	} {
+		if got := still(plain, c.other); got != c.same {
+			t.Errorf("%s: the same %v, want %v", name, got, c.same)
+		}
+	}
+	if small := pic(3, 2, 0, nil); !still(small, small) || still(small, pic(3, 2, 0, block(y, 0, 0, 1, 90))) {
+		t.Error("a picture smaller than a block")
+	}
+	if none := planes(nil); still(none, none) {
+		t.Error("two that can't be decoded are the same")
+	}
 }
 
 func TestPictureIsTurnedAndMadeSmaller(t *testing.T) {
@@ -237,7 +324,7 @@ func TestWebM(t *testing.T) {
 		for _, name := range []string{"clip.webm", "live.webm"} { // live.webm doesn't say how long it is
 			c, err := readWith(t.Context(), clip(t, name), Ask{End: num(3), FPS: num(2)}, decode)
 			if strings.HasSuffix(t.Name(), "avfoundation") {
-				if err == nil || !strings.Contains(err.Error(), "macOS can't decode this kind") {
+				if err != errKind {
 					t.Errorf("%s: %v", name, err)
 				}
 				continue
@@ -432,7 +519,7 @@ func TestNotAVideo(t *testing.T) {
 	}
 	for path, want := range map[string]string{
 		dir:                                   "folder",
-		filepath.Join(dir, "none.mp4"):        "none.mp4",
+		filepath.Join(dir, "none.mp4"):        "none.mp4 on the computer magpie runs on",
 		filepath.Join("testdata", "even.mp4"): "absolute",
 	} {
 		if _, err := readWith(t.Context(), path, Ask{}, never); err == nil || !strings.Contains(err.Error(), want) {
@@ -483,11 +570,13 @@ type fake struct {
 	size  int          // each frame's bytes
 	bad   map[int]bool // the frames that don't decode
 	mute  error
+	not   error // probe's answer
+	dark  error // frames'
 	asked []float64
 	heard [2]float64
 }
 
-func (f *fake) probe(context.Context) (info, error) { return f.info, nil }
+func (f *fake) probe(context.Context) (info, error) { return f.info, f.not }
 
 func (f *fake) frames(_ context.Context, times []float64) ([]Frame, error) {
 	f.asked = times
@@ -497,7 +586,7 @@ func (f *fake) frames(_ context.Context, times []float64) ([]Frame, error) {
 			got[i].JPEG = make([]byte, max(1, f.size))
 		}
 	}
-	return got, nil
+	return got, f.dark
 }
 
 func (f *fake) sound(_ context.Context, from, length float64) ([]byte, error) {
@@ -561,5 +650,187 @@ func TestWhatCouldNotBeDecodedIsSaid(t *testing.T) {
 	f := &fake{info: info{duration: 8, sound: true}, bad: map[int]bool{2: true, 3: true}, mute: errors.New("no such codec")}
 	if c := f.read(t, Ask{}); len(c.Frames) != 6 || c.Missing != 2 || c.WAV != nil || c.SoundLost != "no such codec" {
 		t.Errorf("%d frames, %d missing, %d bytes of sound, lost %q", len(c.Frames), c.Missing, len(c.WAV), c.SoundLost)
+	}
+}
+
+// The next decoder is tried on a video the first can't read, or not all of,
+// and on no other failure; and what it gives is taken only when it has all
+// the first had, and more.
+func TestNextDecoderReadsWhatTheFirstCannot(t *testing.T) {
+	eight := info{duration: 8, width: 2, height: 2, sound: true}
+	first, second := func(f fake) *fake { f.info, f.size = eight, 1; return &f }, func(f fake) *fake { f.info, f.size = eight, 2; return &f }
+	lost, other, two := errors.New("no such codec"), errors.New("out of memory"), map[int]bool{2: true, 3: true}
+	for name, x := range map[string]struct {
+		first, second *fake
+		none          error // there is no second decoder
+		tried         bool
+		took          int // whose clip
+		err           error
+		noFFmpeg      bool
+	}{
+		"all of it":                      {first: first(fake{}), took: 1},
+		"not its kind":                   {first: first(fake{not: errKind}), second: second(fake{}), tried: true, took: 2},
+		"no picture":                     {first: first(fake{dark: errKind}), second: second(fake{}), tried: true, took: 2},
+		"some pictures":                  {first: first(fake{bad: two}), second: second(fake{}), tried: true, took: 2},
+		"no sound":                       {first: first(fake{mute: lost}), second: second(fake{}), tried: true, took: 2},
+		"no more pictures":               {first: first(fake{bad: two}), second: second(fake{bad: two}), tried: true, took: 1},
+		"fewer pictures":                 {first: first(fake{mute: lost}), second: second(fake{bad: two}), tried: true, took: 1},
+		"more pictures and no sound":     {first: first(fake{bad: two}), second: second(fake{mute: lost}), tried: true, took: 1},
+		"some, and the second fails":     {first: first(fake{bad: two}), second: second(fake{not: other}), tried: true, took: 1},
+		"some, and there is no second":   {first: first(fake{bad: two}), none: errNoFFmpeg, tried: true, took: 1, noFFmpeg: true},
+		"another failure":                {first: first(fake{not: other}), err: other},
+		"neither its kind":               {first: first(fake{not: errKind}), second: second(fake{not: other}), tried: true, err: other},
+		"not its kind, and no second":    {first: first(fake{not: errKind}), none: errNoFFmpeg, tried: true, err: errNoFFmpeg},
+		"partly, neither with any sound": {first: first(fake{bad: two, mute: lost}), second: second(fake{mute: lost}), tried: true, took: 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var a, b *source
+			c, err := readWith(t.Context(), clip(t, "even.mp4"), Ask{},
+				func(s *source) (decoder, error) { a = s; return x.first, nil },
+				func(s *source) (decoder, error) { b = s; return x.second, x.none })
+			if err != x.err || (b != nil) != x.tried || b != nil && b != a {
+				t.Fatalf("ended with %v, the second tried: %v, over the same file: %v", err, b != nil, a == b)
+			}
+			if err == nil && (len(c.Frames[0].JPEG) != x.took || c.NoFFmpeg != x.noFFmpeg) {
+				t.Errorf("took decoder %d's, want %d's; ffmpeg said missing: %v", len(c.Frames[0].JPEG), x.took, c.NoFFmpeg)
+			}
+		})
+	}
+}
+
+// Once the request has ended or the time is up nothing more is started, and
+// what was decoded by then is kept.
+func TestNextDecoderHasTheSameTime(t *testing.T) {
+	for name, x := range map[string]struct {
+		in   int // the decoder it ends in
+		want error
+	}{"first": {1, context.Canceled}, "second": {2, nil}} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			partly := &fake{info: info{duration: 8, width: 2, height: 2}, bad: map[int]bool{1: true}}
+			tried := 0
+			at := func(n int) maker {
+				return func(*source) (decoder, error) {
+					if tried = n; n == x.in {
+						cancel()
+						return nil, errKind
+					}
+					return partly, nil
+				}
+			}
+			c, err := readWith(ctx, clip(t, "even.mp4"), Ask{}, at(1), at(2), func(*source) (decoder, error) {
+				t.Error("one more was started")
+				return partly, nil
+			})
+			if err != x.want || tried != x.in || err == nil && len(c.Frames) != 7 {
+				t.Errorf("ended with %v in decoder %d", err, tried)
+			}
+		})
+	}
+}
+
+// recoded is even.mp4 with the codec of a track named from called to.
+func recoded(t *testing.T, from, to string) string {
+	t.Helper()
+	b, err := os.ReadFile(clip(t, "even.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range b[:len(b)-20] { // a sample table's first entry
+		if string(b[i:i+4]) == "stsd" && string(b[i+16:i+20]) == from {
+			copy(b[i+16:], to)
+			p := filepath.Join(t.TempDir(), to+".mp4")
+			if err := os.WriteFile(p, b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return p
+		}
+	}
+	t.Fatalf("no %s in even.mp4", from)
+	return ""
+}
+
+// The tracks a file says it has don't depend on who can decode them.
+func TestTracksOfAFile(t *testing.T) {
+	for path, want := range map[string][2]bool{
+		clip(t, "even.mp4"):        {true, true},
+		recoded(t, "mp4a", "zz01"): {true, true},
+		clip(t, "sdr.mp4"):         {true, false},
+		clip(t, "clip.webm"):       {},
+	} {
+		s, err := open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		video, sound := s.tracks()
+		s.close()
+		if got := [2]bool{video, sound}; got != want {
+			t.Errorf("%s: %v, want %v", filepath.Base(path), got, want)
+		}
+	}
+	// boxes that hold each other, claim more than there is, or never end
+	box := func(size uint32, kind, body string) string {
+		return string(binary.BigEndian.AppendUint32(nil, size)) + kind + body
+	}
+	hdlr := box(24, "hdlr", "\x00\x00\x00\x00\x00\x00\x00\x00soun\x00\x00\x00\x00")
+	for name, x := range map[string]struct {
+		body string
+		want bool
+	}{
+		"to the end":   {box(0, "moov", box(0, "trak", box(0, "mdia", hdlr))), true},
+		"64 bits":      {box(1, "moov", "\x00\x00\x00\x00\x00\x00\x00\x38"+box(40, "trak", box(32, "mdia", hdlr))), true},
+		"too long":     {box(1000, "moov", hdlr), false},
+		"too short":    {box(4, "moov", hdlr), false},
+		"cut":          {box(0, "moov", hdlr[:18]), false},
+		"huge":         {box(1, "moov", strings.Repeat("\xff", 8)+hdlr), false},
+		"without end":  {strings.Repeat(box(8, "free", ""), maxBoxes) + box(0, "moov", hdlr), false},
+		"too deep":     {strings.Repeat(box(0, "moov", ""), maxBoxes) + hdlr, false}, // each holds the rest
+		"in no parent": {box(uint32(8+len(hdlr)), "junk", hdlr), false},
+	} {
+		p := filepath.Join(t.TempDir(), "a.mp4")
+		if err := os.WriteFile(p, []byte(x.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, sound := (&source{file: f, kind: mp4}).tracks()
+		f.Close()
+		if sound != x.want {
+			t.Errorf("%s: sound %v", name, sound)
+		}
+	}
+}
+
+// A picture that changes a little at a time is compared with the one given,
+// not with the one before it, or no step of it would ever be a change. And
+// after one that couldn't be decoded the next is given, whatever it shows.
+func TestSlowChangeIsSeen(t *testing.T) {
+	grey := func(v byte) []byte {
+		m := image.NewGray(image.Rect(0, 0, 16, 16))
+		for i := range m.Pix {
+			m.Pix[i] = v
+		}
+		var b bytes.Buffer
+		if err := jpeg.Encode(&b, m, &jpeg.Options{Quality: 100}); err != nil {
+			t.Fatal(err)
+		}
+		return b.Bytes()
+	}
+	var times []float64
+	var frames []Frame
+	for i, b := range [][]byte{grey(100), grey(102), grey(104), grey(106), grey(108), nil, grey(108)} {
+		times, frames = append(times, float64(i)), append(frames, Frame{At: float64(i), JPEG: b})
+	}
+	c := &Clip{Got: Range{To: 7, FPS: 1}}
+	c.fit(times, frames, nil)
+	var got [][2]float64
+	for _, f := range c.Frames {
+		got = append(got, [2]float64{f.At, f.Still})
+	}
+	if want := [][2]float64{{0, 2}, {3, 4}, {6, 0}}; !slices.Equal(got, want) || c.Repeated != 3 || c.Missing != 1 {
+		t.Errorf("pictures at and until %v, %d repeated, %d missing; want %v, 3 and 1", got, c.Repeated, c.Missing, want)
 	}
 }

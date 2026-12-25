@@ -26,6 +26,8 @@ package gateway
 //     own, never a subscription's, an OAuth sign-in's or a plugin's, whose
 //     tokens aren't API keys and whose vendors don't take their own API
 //     asked with them;
+//   - a request that names a model the user turned off is refused, wherever
+//     it names it (native_off.go);
 //   - a path that stays on the provider's host (nativeTarget): no "." or
 //     ".." segment, encoded or not, no scheme, no second host;
 //   - the caller's own auth headers (and its gateway key in ?key=) never
@@ -48,6 +50,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/tidwall/gjson"
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/lazyre"
@@ -106,6 +110,10 @@ func (s *Server) native(w http.ResponseWriter, r *http.Request) {
 	found, err := provider.Find(id)
 	if err != nil || !found.On() || found.DecideOnly() {
 		refuse(http.StatusNotFound, fmt.Sprintf("magpie has no provider %q turned on", id))
+		return
+	}
+	if slices.Contains(barredFor(heldAs(r)), found.ID) {
+		refuse(http.StatusForbidden, fmt.Sprintf("%s is kept to other agents (the provider's settings in magpie, Advanced, Allowed agents)", found.ID))
 		return
 	}
 	// on the account or key its agent is set to use (agentHeld)
@@ -192,7 +200,8 @@ func (s *Server) nativeArk(w http.ResponseWriter, r *http.Request, p provider.Pr
 	}
 	res, err := p.Do(s.client, req)
 	if err != nil {
-		fail(http.StatusBadGateway, fmt.Sprintf("%s didn't answer: %v", p.Name, err))
+		code, err := agentLeft(r, http.StatusBadGateway, fmt.Errorf("%s didn't answer: %v", p.Name, err))
+		fail(code, err.Error())
 		return
 	}
 	defer res.Body.Close()
@@ -395,10 +404,24 @@ func (s *Server) nativeAny(w http.ResponseWriter, r *http.Request, p provider.Pr
 	// the path after the provider, as the caller escaped it
 	rest := strings.TrimPrefix(r.URL.EscapedPath(), NativePath)
 	_, raw, _ := strings.Cut(rest, "/")
+	raw = nativePathWithinKeyLevels(r.Context(), p, raw)
 	at, err := nativeTarget(base, raw, nativeQuery(r.URL.RawQuery))
 	if err != nil {
 		refuse(http.StatusBadRequest, err.Error())
 		return
+	}
+	// a model the user turned off, wherever the request names it
+	// (native_off.go)
+	off := nativeOffOf(p)
+	if off != nil {
+		off.query(at.RawQuery)
+		if asksOfPath(r) {
+			off.path(raw)
+		}
+		if off.msg != "" {
+			refuse(http.StatusForbidden, off.msg)
+			return
+		}
 	}
 	var body []byte
 	masked := false
@@ -411,19 +434,27 @@ func (s *Server) nativeAny(w http.ResponseWriter, r *http.Request, p provider.Pr
 	}
 	if len(body) > 0 {
 		trimmed := bytes.TrimSpace(body)
-		// the model, read where a JSON body names one, for a model the
-		// user turned off and the record
-		if len(trimmed) > 0 && trimmed[0] == '{' && len(trimmed) <= 32<<20 {
-			var m struct {
-				Model any `json:"model"`
-			}
-			if json.Unmarshal(trimmed, &m) == nil {
-				call.Model, _ = m.Model.(string)
+		// the model, read where a JSON body names one, for the record and
+		// the model's own proxy and headers
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			if v := topGet(body, "model"); v.Type == gjson.String {
+				call.Model = strings.Clone(v.String())
 			}
 		}
-		if msg, off := modelOff(p, call.Model, p.ID+"/"+call.Model); call.Model != "" && off {
-			refuse(http.StatusForbidden, msg)
-			return
+		if off != nil {
+			if err := off.body(r.Header.Values("Content-Type"), body); err != nil {
+				refuse(http.StatusBadRequest, err.Error())
+				return
+			}
+			if off.msg != "" {
+				refuse(http.StatusForbidden, off.msg)
+				return
+			}
+		}
+		// at a thinking level the calling key may use, where the body says
+		// one in words magpie reads (key_levels_routes.go)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			body, call.Model = s.nativeWithinKeyLevels(r.Context(), p, raw, call.Model, body)
 		}
 		var hits maskHits
 		if redactionWantedFor(r.Context()) && !p.SkipsRedaction() {
@@ -488,7 +519,8 @@ func (s *Server) nativeAny(w http.ResponseWriter, r *http.Request, p provider.Pr
 		res, err = provider.RetryGeminiBearer(p, req, res, func(q *http.Request) (*http.Response, error) { return p.Do(s.client, q) })
 	}
 	if err != nil {
-		fail(http.StatusBadGateway, fmt.Sprintf("%s didn't answer: %v", p.Name, err))
+		code, err := agentLeft(r, http.StatusBadGateway, fmt.Errorf("%s didn't answer: %v", p.Name, err))
+		fail(code, err.Error())
 		return
 	}
 	defer res.Body.Close()

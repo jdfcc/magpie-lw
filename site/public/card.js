@@ -1,16 +1,16 @@
 // A contributor's card (cards.js serves the page, its data in #cc-data).
-// The front is a painting in the manner of a scroll's: a magpie perched on
-// a branch of plum in flower before the moon (喜鹊登梅, a magpie on the
-// plum, the old picture of good news), with the paper left empty around
-// it, the house's name small in a corner, and the person's name and number
-// set in a serif along the foot beside a seal. The branch, its twigs and
-// flowers, the moon and the bird's place are all grown from the person's
-// id, so no two cards are alike. The back, on the same paper, says who
-// they are, what they built, newest first, and since when. The colours
-// are the card's edition (editionOf): night for those who built the most,
-// snow for those who built a few things, and one of four seasons for
-// everyone else. It tilts under a mouse, turns over on a click, and saves
-// as one picture of both sides.
+// The front is the house's bird, struck in metal on black or white cotton
+// paper, with nothing round it or in its beak. Under it are a name, what magpie
+// calls them and their number, and nothing else; the rest of the card is
+// left empty. The feathers of its breast are engraved from the
+// person's id, so no two are alike. The back is a wing, too large for the
+// card, with since when and the card's address under it; what they built
+// is the page's own list. The card is black or white and its metal gold,
+// platinum or silver, with no other colour (editionOf): snow, silver in
+// white, for everyone; moon, platinum in black, for those who built a few
+// things; night, gold in black, for those who built the most. It tilts
+// under a mouse, the light moving over the metal, turns over on a click,
+// and saves as one picture of both sides.
 (function () {
   // the house's bird (img/magpie.svg), drawn as a path so it is sharp at
   // any size and needs nothing loaded; its first outline is the whole
@@ -19,55 +19,508 @@
 
   // which card someone gets, by how much they built: ten lines or more
   // (as many as make magpie call them Chief, cards.js titleOf) night,
-  // three or more snow, then the seasons (the owner asked for three tiers,
-  // 12-02; the names are the old finishes', which the deck still reads)
+  // three or more moon, everyone else snow (the owner asked for three
+  // tiers, 12-02; the names are the old finishes', which the deck reads)
   const tierOf = (c) => {
     const n = c.count || (c.lines || []).length;
     return n >= 10 ? "black" : n >= 3 ? "plat" : "gold";
   };
-  function hashOf(s) {
-    let h = 0;
-    for (const ch of String(s)) h = (Math.imul(h, 31) + ch.codePointAt(0)) >>> 0;
-    return h;
-  }
-  const SEASONS = ["pine", "blush", "sand", "dusk"];
-  const editionOf = (c) => {
-    const t = tierOf(c);
-    return t === "black" ? "night" : t === "plat" ? "snow" : SEASONS[hashOf(c.id) % SEASONS.length];
-  };
-  // each edition's colours, few and quiet, as a print's inks are: the
-  // front's ground (sky) and its moon; the branch's ink; a flower's petal,
-  // the fine line around it and its stamens; the bird and its white; the
-  // front's lettering and its quieter second; the seal; the back's paper,
-  // its lettering, its quieter second and its rules; and the card's core,
-  // seen at its edge
+  const editionOf = (c) => ({ black: "night", plat: "moon", gold: "snow" })[tierOf(c)];
+  // each edition's colours: the ground, at its lightest (lit) and as it is
+  // taken for a flat colour (sky the front's, paper the back's); the metal
+  // of its edge and lettering, in shadow, in the open and in the light, and
+  // so the bird's two, its plumage and the white of its breast; the
+  // lettering and its quieter second; and the card's core, seen at its
+  // edge, with the shade a face darkens to as it turns away
   const EDITION = {
-    night: { sky: "#131315", moon: "#e2d2a8", branch: "#5b5145", bloom: "#f1e9d4", petal: "#a8936a", heart: "#c9a660", bird: "#0a0a0b", white: "#efe8d6", ink: "#ece2c8", dim: "#8f8670", seal: "#a7442f", paper: "#141416", text: "#ebe3cf", soft: "#8c846f", rule: "rgba(235,227,207,0.12)", core: [22, 22, 24], shade: "#000" },
-    snow: { sky: "#eceeef", moon: "#fafafa", branch: "#2e3339", bloom: "#ffffff", petal: "#8e99a3", heart: "#5f6b75", bird: "#1a1f25", white: "#ffffff", ink: "#1a1f25", dim: "#6c757d", seal: "#b1402e", paper: "#fafaf9", text: "#1a1f25", soft: "#78818a", rule: "rgba(26,31,37,0.1)", core: [236, 236, 234], shade: "#2c3239" },
-    pine: { sky: "#273d34", moon: "#e9dfc7", branch: "#101a15", bloom: "#f4eddf", petal: "#a89e85", heart: "#c99c55", bird: "#0c1410", white: "#f4eddf", ink: "#efe7d5", dim: "#9caea3", seal: "#b0452f", paper: "#fbfaf6", text: "#1d2a24", soft: "#6f7c75", rule: "rgba(29,42,36,0.1)", core: [236, 235, 230], shade: "#0f1a15" },
-    blush: { sky: "#ecdcd4", moon: "#f9f2ee", branch: "#47302a", bloom: "#fffaf7", petal: "#c28c80", heart: "#ad5446", bird: "#241a17", white: "#fffaf7", ink: "#3a2824", dim: "#85675f", seal: "#b0402f", paper: "#fdfaf8", text: "#3a2824", soft: "#8c7670", rule: "rgba(58,40,36,0.1)", core: [240, 236, 234], shade: "#3a2420" },
-    sand: { sky: "#ebe0cb", moon: "#f8f2e6", branch: "#3d2e22", bloom: "#fffbf2", petal: "#bb9772", heart: "#b2643c", bird: "#211a14", white: "#fffbf2", ink: "#3a2c1f", dim: "#7d6852", seal: "#ad432c", paper: "#fcfaf5", text: "#3a2c1f", soft: "#8a7b6c", rule: "rgba(58,44,31,0.1)", core: [240, 237, 230], shade: "#3a2a18" },
-    dusk: { sky: "#27324a", moon: "#ece3cb", branch: "#0e1320", bloom: "#f4eee2", petal: "#a7a497", heart: "#d09a6a", bird: "#0d1220", white: "#f4eee2", ink: "#efe8d7", dim: "#a6aebd", seal: "#b04a33", paper: "#fbfaf7", text: "#1f2635", soft: "#717989", rule: "rgba(31,38,53,0.1)", core: [236, 236, 232], shade: "#121824" },
+    night: { sky: "#131314", paper: "#131314", lit: [21, 21, 22], metal: ["#1c1108", "#b4925c", "#fae8c0"], plume: ["#1a0f06", "#a98753", "#fae6ba"], breast: ["#38270f", "#d8bd88", "#fff7e2"], ink: "#eadcbd", dim: "#9c8d6e", core: [22, 22, 24], shade: "#000" },
+    moon: { sky: "#131314", paper: "#131314", lit: [21, 21, 22], metal: ["#0f1011", "#94979b", "#f6f7f8"], plume: ["#040405", "#3b3e42", "#dfe2e6"], breast: ["#1b1d1f", "#c6c9cc", "#ffffff"], ink: "#eceded", dim: "#85888c", core: [22, 22, 24], shade: "#000" },
+    snow: { sky: "#f3f2ef", paper: "#f3f2ef", lit: [245, 244, 241], metal: ["#3c3e41", "#a4a7ab", "#fbfbfb"], plume: ["#030304", "#2a2c30", "#d5d8dc"], breast: ["#25272a", "#cdd0d3", "#ffffff"], ink: "#1b1b1c", dim: "#737578", core: [236, 236, 234], shade: "#2c3239" },
   };
   // the ground a card lies on, in a picture of it and on its page: one
   // quiet stone colour for every card, as a card is shown on a counter
   const GROUND = "#e8e6e1";
 
-  // the serif the name and number are set in (Newsreader, OFL,
-  // fonts/), loaded beside this script; a card drawn before it has come
-  // is drawn again once it has (fonts, below). Chinese and Japanese fall
-  // to the system's serif
+  // the serif everything is set in (Newsreader, OFL, fonts/), light for the
+  // name and number and regular for small text, loaded beside this script;
+  // a card drawn before it has come is drawn again once it has (fonts,
+  // below). Chinese and Japanese fall to the system's serif
   const SERIF = '"Newsreader", "Songti SC", "STSong", "Noto Serif CJK SC", "Source Han Serif SC", "Noto Serif SC", "Hiragino Mincho ProN", "Yu Mincho", Georgia, serif';
   let fonts = Promise.resolve();
   try {
     const here = document.currentScript && document.currentScript.src;
     if (here && typeof FontFace === "function" && document.fonts) {
-      const faces = [["newsreader.woff2", "normal"], ["newsreader-italic.woff2", "italic"]].map(([f, style]) => new FontFace("Newsreader", `url(${new URL("fonts/" + f, here).href})`, { style }));
+      const faces = [["newsreader-light.woff2", "300"], ["newsreader.woff2", "400"]].map(([f, weight]) => new FontFace("Newsreader", `url(${new URL("fonts/" + f, here).href})`, { weight }));
       faces.forEach((f) => document.fonts.add(f));
       // never wait long: a card in the fallback serif beats no card
       fonts = Promise.race([Promise.all(faces.map((f) => f.load().catch(() => null))), new Promise((ok) => setTimeout(ok, 2500))]);
     }
   } catch (e) { /* the system's serif */ }
+
+  const ramp = (a, b, v) => { const t = Math.max(0, Math.min(1, (v - a) / (b - a))); return t * t * (3 - 2 * t); };
+  const rgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+
+  // the room the metal reflects: a large soft lamp over the left shoulder, a
+  // strip at the right, a low one at the left, a counter's bounce below, and
+  // the dark between them. The lamps' edges are hard and the dark is dark,
+  // which is what makes metal look like metal: with soft lamps in a grey
+  // room it looked moulded in plastic and sprayed. Kept
+  // as a square of brightnesses by which way a point reflects, once for
+  // each of three finishes: polished, bright and satin. A tilt only moves
+  // where in the square a point looks
+  const SPAN = 1.7, SIDE = 224, SCALE = SIDE / (2 * SPAN), FINISH = [0.015, 0.01, 0.05];
+  let room = null;
+  function lamps() {
+    if (room) return room;
+    const all = [[1.15, -0.42, -0.62, 0.34, 0.2, 0.06], [0.8, 0.78, -0.12, 0.08, 0.6, 0.03], [0.5, -0.95, 0.35, 0.1, 0.5, 0.05], [0.3, 0.15, 0.9, 0.6, 0.1, 0.06]];
+    room = new Float32Array(FINISH.length * SIDE * SIDE);
+    FINISH.forEach((f, n) => {
+      for (let j = 0; j < SIDE; j++) for (let i = 0; i < SIDE; i++) {
+        const u = i / SCALE - SPAN, v = j / SCALE - SPAN;
+        let e = 0.05 + 0.5 * (1 - ramp(0, 0.75, dist(u + 0.12, v + 0.2)));
+        for (const [k, x, y, w, h, soft] of all) e += k * (1 - ramp(-soft - f, soft + f, Math.abs(u - x) - w)) * (1 - ramp(-soft - f, soft + f, Math.abs(v - y) - h));
+        room[(n * SIDE + j) * SIDE + i] = e;
+      }
+    });
+    return room;
+  }
+  // a metal's colour by how much light it returns, 0 to 2 in 512 steps
+  const STEPS = 512;
+  const tone = (metal, e) => {
+    const [lo, mid, hi] = metal, a = ramp(0.02, 0.46, e), b = ramp(0.42, 1, e), c = 0.75 * ramp(1, 1.5, e);
+    return [0, 1, 2].map((i) => { let v = lo[i] + (mid[i] - lo[i]) * a; v += (hi[i] - v) * b; return v + (255 - v) * c; });
+  };
+
+  // The bird is a piece of metal of its own, with nothing round it (it stood
+  // within the ring of a medal, and looked caged) and nothing in its beak.
+  // UNIT is one unit of its drawing in the card's; the box it is struck in
+  // starts at LEFT, TOP and is ACROSS by DOWN of them, with room for the
+  // shade it throws
+  const UNIT = 7.3, LEFT = -4, TOP = 1.5, ACROSS = 52, DOWN = 43, PARTS = BIRD.split(/(?=M)/);
+  const dist = (a, b) => Math.sqrt(a * a + b * b); // Math.hypot is many times slower
+  const facing = (nx, ny, finish) => {
+    const l = (2 * SCALE) / (nx * nx + ny * ny + 1), o = SPAN * SCALE + 0.5;
+    return (finish * SIDE + ((ny * l + o) | 0)) * SIDE + ((nx * l + o) | 0);
+  };
+  // 256 by 256 chances, -1 to 1 and mostly near 0, always the same ones
+  let chances = null;
+  function grit() {
+    if (!chances) { const g = seeded("grit"); chances = Float32Array.from({ length: 65536 }, () => (g() + g() + g()) / 1.5 - 1); }
+    return chances;
+  }
+  // a coat of feathers laid in rows round a point, at r from it and angle
+  // an: how high it stands there and how much light gets in. Each row is
+  // grow times as far out as the last, with cells feathers to a full turn,
+  // so they grow longer and wider as they go. Each leans a little its own
+  // way, as a cutter's hand leaves them, and so takes the light by itself:
+  // all alike, they looked moulded
+  const coat = [0, 1];
+  function feathers(r, an, grow, cells, amount, px) {
+    const lg = Math.log(grow), at = Math.log(r / 30) / lg, first = Math.floor(at), pitch = r * lg, wide = (2 * Math.PI * r) / cells;
+    let d = -1, u = 0, own = 0;
+    for (let n = first + 1; n >= first - 1; n--) {
+      const a = (an / (2 * Math.PI)) * cells + (n & 1 ? 0.5 : 0), f = 2 * (a - Math.round(a)), v = at - n;
+      const tip = Math.sqrt(1 - 0.98 * f * f) * 0.75 + 0.35 * (1 - Math.abs(f));
+      if (v <= tip) { d = (tip - v) * pitch; u = f; own = n * 57 + Math.round(a); }
+    }
+    coat[0] = 0; coat[1] = 1;
+    if (d < 0) return coat;
+    const g = amount * ramp(1.8 * px, 4 * px, wide), sand = grit(), lean = sand[own & 65535], side = sand[(own + 7919) & 65535];
+    coat[0] = g * (0.85 * (1 - Math.exp(-d / 0.7)) - (0.2 + 0.17 * lean) * d + 0.17 * side * u * wide + 0.28 * Math.exp((-u * u * wide * wide) / 1.4));
+    coat[1] = 1 - 0.6 * g * Math.exp(-d / 0.45);
+    return coat;
+  }
+  // a map w by h blurred by running means, down and across, twice over
+  function* soft(map, w, h, sigma) {
+    const r = Math.max(0, Math.round(sigma * 0.87));
+    if (!r) return map;
+    for (let pass = 0; pass < 4; pass++) {
+      const o = new Float32Array(map.length), step = pass & 1 ? 1 : w, line = pass & 1 ? w : 1, n = pass & 1 ? w : h, lines = pass & 1 ? h : w;
+      for (let l = 0; l < lines; l++) {
+        let sum = 0;
+        for (let i = -r; i < n; i++) {
+          if (i + r < n) sum += map[l * line + (i + r) * step];
+          if (i - r - 1 >= 0) sum -= map[l * line + (i - r - 1) * step];
+          if (i >= 0) o[l * line + i * step] = sum / (2 * r + 1);
+        }
+      }
+      map = o;
+      yield;
+    }
+    return map;
+  }
+  // a map made f times smaller, and one read between its points, at a point
+  // of the larger
+  function smaller(map, w, h, f) {
+    const W = Math.ceil(w / f) + 1, H = Math.ceil(h / f) + 1, o = new Float32Array(W * H);
+    for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) o[((j / f) | 0) * W + ((i / f) | 0)] += map[j * w + i] / (f * f);
+    return { map: o, w: W, h: H, f };
+  }
+  function between(map, m, i, j) {
+    const x = Math.max(0, Math.min(m.w - 1.001, (i + 0.5) / m.f - 0.5)), y = Math.max(0, Math.min(m.h - 1.001, (j + 0.5) / m.f - 0.5)), a = x | 0, b = y | 0, u = x - a, v = y - b, k = b * m.w + a;
+    return (map[k] * (1 - u) + map[k + 1] * u) * (1 - v) + (map[k + m.w] * (1 - u) + map[k + m.w + 1] * u) * v;
+  }
+  // how a map rises, across and down, a point's worth of q to a unit
+  function rise(map, m, q) {
+    const gx = new Float32Array(map.length), gy = new Float32Array(map.length), k = q / m.f / 2;
+    for (let j = 1; j < m.h - 1; j++) for (let i = 1; i < m.w - 1; i++) { const p = j * m.w + i; gx[p] = (map[p + 1] - map[p - 1]) * k; gy[p] = (map[p + m.w] - map[p - m.w]) * k; }
+    return [gx, gy];
+  }
+
+  // the bird struck for one size of picture: every point of it, four to a
+  // pixel, with where it looks in the room (look), its metal (kind) and how
+  // much light it keeps (mul), so that lighting it, as the card tilts, is
+  // only looking up. ox, oy is where in its pixel its box starts. It is the
+  // same for everyone but for the engraving of its white, which engrave cuts.
+  // It takes a while at a large size, so it is made in steps (see made)
+  function* strike(kx, ky, ox, oy, white) {
+    const w = Math.ceil(ACROSS * UNIT * kx + 1), h = Math.ceil(DOWN * UNIT * ky + 1), nw = 2 * w, nh = 2 * h, N = nw * nh, q = 2 * kx, px = 1 / kx, deg = 180 / Math.PI;
+    const masks = [PARTS[0], PARTS[4] + PARTS[5]].map((part) => {
+      const cv = document.createElement("canvas");
+      cv.width = nw; cv.height = nh;
+      const x = cv.getContext("2d", { willReadFrequently: true });
+      x.setTransform(UNIT * q, 0, 0, 2 * UNIT * ky, 2 * (ox - LEFT * UNIT * kx), 2 * (oy - TOP * UNIT * ky));
+      x.fill(new Path2D(part));
+      const d = x.getImageData(0, 0, nw, nh).data, o = new Float32Array(N);
+      for (let i = 0; i < N; i++) o[i] = d[i * 4 + 3] / 255;
+      return o;
+    });
+    const [all, pale] = masks;
+    yield;
+    // its body, rounded: worked out coarsely, being smooth
+    const mid = smaller(all, nw, nh, Math.max(1, Math.round(q / 2.4))), far = smaller(all, nw, nh, Math.max(1, Math.round(q))), qm = q / mid.f, qf = q / far.f;
+    yield;
+    const palem = smaller(pale, nw, nh, mid.f).map, palef = smaller(pale, nw, nh, far.f).map;
+    yield;
+    const roll = yield* soft(mid.map, mid.w, mid.h, qm), sunk = yield* soft(palem, mid.w, mid.h, 1.5 * qm), body = new Float32Array(mid.map.length), dome = new Float32Array(far.map.length);
+    for (let i = 0; i < body.length; i++) body[i] = 1.3 * roll[i] - 1.5 * sunk[i];
+    for (const [k, s] of [[4, 2.2], [5, 7], [6, 18]]) { const b = yield* soft(far.map, far.w, far.h, s * qf); for (let i = 0; i < dome.length; i++) dome[i] += k * b[i]; }
+    { const b = yield* soft(palef, far.w, far.h, 5 * qf); for (let i = 0; i < dome.length; i++) dome[i] += 3.4 * b[i]; }
+    const [bx, by] = rise(body, mid, q), [dx, dy] = rise(dome, far, q);
+    yield;
+    const under = yield* soft(far.map, far.w, far.h, 4.5 * qf), close = yield* soft(far.map, far.w, far.h, 1.3 * qf);
+    yield;
+    // its feathers and the white's bright edge, cut finely
+    const edge = yield* soft(pale, nw, nh, 0.55 * q), high = new Float32Array(N), keep = new Float32Array(N).fill(1), shown = (pitch) => ramp(1.4 * px, 2.8 * px, pitch);
+    const barbs = shown(3.4), fine = shown(2.9);
+    for (let j = 0; j < nh; j++, yield) for (let i = 0; i < nw; i++) {
+      const k = j * nw + i;
+      if (all[k] === 0 && !(i && all[k - 1]) && !(all[k + 1] > 0) && !(j && all[k - nw]) && !(all[k + nw] > 0)) continue;
+      const x = (i / 2 + 0.25 - ox) / kx / UNIT + LEFT, y = (j / 2 + 0.25 - oy) / ky / UNIT + TOP, p = edge[k], plain = 1 - ramp(0.1, 0.9, p);
+      let e = 3.6 * p * (1 - p), l = 1;
+      // the tail: three feathers, each with its quill and barbs
+      const tx = 14.5 - x, ty = 24 - y, tr = dist(tx, ty), ta = Math.atan2(ty, tx) * deg, tail = ta > 12 ? ramp(4.5, 9, tr) * ramp(17, 14, x) * plain : 0;
+      if (tail > 0) {
+        const s = ((ta - (ta > 48 ? 57 : ta > 34.9 ? 41.6 : 27)) / deg) * tr * UNIT, d = (Math.min(Math.abs(ta - 48), Math.abs(ta - 34.9)) / deg) * tr * UNIT;
+        const c = 0.5 + 0.5 * Math.cos((2 * Math.PI * (tr * UNIT - 0.9 * Math.abs(s))) / 3.4), g = barbs * tail * ramp(0.6, 2, Math.abs(s));
+        e += 0.46 * g * c + tail * (0.9 * Math.exp((-s * s) / 1.2) - 1.6 * Math.exp((-d * d) / 1.7));
+        l *= 1 - 0.4 * g * (1 - c);
+      }
+      // the wing: long feathers fanned from the shoulder, each over the next
+      const wx = 33 - x, wy = y - 17, wr = dist(wx, wy), wa = Math.atan2(wy, wx) * deg;
+      const wing = wx > 0 && wy > 0 ? ramp(18.5, 21, wa) * (1 - ramp(39, 42.5, wa) * ramp(18.2, 16.4, x)) * ramp(56, 51, wa) * plain * ramp(4.5, 8, wr) : 0;
+      if (wing > 0) {
+        const t = (wa - 20) / 3.3, f = t - Math.floor(t), wide = (3.3 / deg) * wr * UNIT;
+        const c = 0.5 + 0.5 * Math.cos((2 * Math.PI * (wr * UNIT - 0.8 * (f - 0.5) * wide)) / 2.9), g = fine * wing;
+        e += wing * 0.3 * wide * (f < 0.86 ? f / 0.86 : (1 - f) / 0.14) + 0.24 * g * c;
+        l *= (1 - 0.35 * wing * ramp(0.8, 1, f)) * (1 - 0.25 * g * (1 - c));
+      }
+      // its head and back: small feathers, growing away from the bill
+      const rest = plain * (1 - tail) * (1 - wing) * (1 - ramp(17, 14.5, x) * ramp(23, 20, y)), hx = 38.2 - x, hy = y - 10.6, hr = dist(hx, hy), eye = dist(x - 34.08, y - 9.92) * UNIT;
+      if (rest > 0.02 && hr > 3.6) {
+        const f = feathers(hr * UNIT, Math.atan2(hy, hx), 1.075, 74, ramp(3.6, 8, hr) * ramp(4, 11, eye) * rest * 0.66, px);
+        e += f[0]; l *= f[1];
+      }
+      // the bill, set into the face, and its two halves
+      if (x > 35 && y < 14) {
+        const b = x - 37.6 + 0.09 * (y - 10.9) * (y - 10.9), m = (y - 11.15 + 0.05 * (x - 40)) * UNIT, on = ramp(38, 38.8, x);
+        e -= 1.1 * Math.exp((-b * b) / 0.05) * ramp(9, 9.8, y) * ramp(13.4, 12.2, y) + 0.7 * on * Math.exp((-m * m) / 0.5);
+        l *= (1 - 0.45 * Math.exp((-b * b) / 0.035) * ramp(13.2, 12.2, y)) * (1 - 0.5 * on * Math.exp((-m * m) / 0.45));
+      }
+      // its eye, a bead of black
+      if (eye < 8) l *= 1 - 0.97 * ramp(3.6, 2.6, eye);
+      high[k] = e; keep[k] = l;
+    }
+    // each pixel: four points of the bird, and under it the shade it throws
+    // on the card, close and dark, as it is fixed there: a soft wide one
+    // made it a sticker
+    const at = [], end = [], look = [], kind = [], mul = [], from = [], pic = new Uint8ClampedArray(w * h * 4);
+    const thrown = (map, i, j) => (i < 0 || j < 0 || i >= nw || j >= nh ? 0 : between(map, far, i, j));
+    for (let j = 0; j < h; j++, yield) for (let i = 0; i < w; i++) {
+      const k0 = 2 * j * nw + 2 * i, cover = (all[k0] + all[k0 + 1] + all[k0 + nw] + all[k0 + nw + 1]) / 4;
+      const a1 = thrown(under, 2 * i - 2.4 * q, 2 * j - 5 * q), a2 = thrown(close, 2 * i - 0.9 * q, 2 * j - 1.8 * q);
+      const shade = 1 - (1 - a1 * (white ? 0.14 : 0.5)) * (1 - a2 * (white ? 0.5 : 0.85)), whole = cover + (1 - cover) * shade;
+      if (whole < 0.003) continue;
+      pic[(j * w + i) * 4 + 3] = whole * 255;
+      if (!(cover > 0)) continue;
+      for (let s = 0; s < 4; s++) {
+        const k = Math.min(nh - 2, Math.max(1, 2 * j + (s >> 1))) * nw + Math.min(nw - 2, Math.max(1, 2 * i + (s & 1)));
+        // on white, its edge is dark where it turns down to the paper: a
+        // feather's highlight there ran into the white, and its outline with it
+        const turn = white ? 0.12 + 0.88 * ramp(0.5, 0.86, between(close, far, k % nw, (k / nw) | 0)) : 1;
+        look.push(0); from.push(k); kind.push(edge[k] > 0.5 ? 1 : 0); mul.push((keep[k] * turn * cover) / 4 / whole);
+      }
+      at.push(j * w + i); end.push(look.length);
+    }
+    const m = { w, h, nw, q, px, pic, high, edge, at: Uint32Array.from(at), end: Uint32Array.from(end), look: Uint32Array.from(look), kind: Uint8Array.from(kind), mul: Float32Array.from(mul), from: Uint32Array.from(from), rx: null, ry: null };
+    // which way the body turns at each point, which no engraving changes,
+    // with the metal's own tooth, a pixel each: a surface without any is
+    // plastic's
+    m.rx = new Float32Array(m.look.length); m.ry = new Float32Array(m.look.length);
+    const skin = [], sand = grit(), TOOTH = 0.034;
+    for (let s = 0; s < m.from.length; s++) {
+      if (!(s & 8191)) yield;
+      const k = m.from[s], i = k % nw, j = (k / nw) | 0;
+      const n = ((j >> 1) & 255) * 256 + ((i >> 1) & 255);
+      m.rx[s] = between(bx, mid, i, j) + between(dx, far, i, j) + TOOTH * sand[n]; m.ry[s] = between(by, mid, i, j) + between(dy, far, i, j) + TOOTH * sand[65535 - n];
+      if (edge[k] > 0.004) skin.push(s);
+      else m.look[s] = facing(-m.rx[s] - ((high[k + 1] - high[k - 1]) * q) / 2, -m.ry[s] - ((high[k + nw] - high[k - nw]) * q) / 2, 0);
+    }
+    const breast = [];
+    for (let k = 0; k < N; k++) if (edge[k] > 0.002) breast.push(k);
+    m.skin = Uint32Array.from(skin); m.pale = Uint32Array.from(breast);
+    m.where = (k) => [((k % nw) / 2 + 0.25 - ox) / kx + LEFT * UNIT, (((k / nw) | 0) / 2 + 0.25 - oy) / ky + TOP * UNIT];
+    return m;
+  }
+  // one person's engraving, cut into the white of the bird's breast and
+  // shoulder: its feathers, spreading from the throat, where they spread
+  // from, how close their rows are and how wide each is being theirs
+  function engrave(m, cut) {
+    const look = m.look.slice(), mul = m.mul.slice(), high = m.high.slice(), keep = new Float32Array(high.length).fill(1), { nw, q } = m;
+    for (let i = 0; i < m.pale.length; i++) {
+      const k = m.pale[i], [px, py] = m.where(k), x = cut.x * UNIT - px, y = py - cut.y * UNIT;
+      const f = feathers(dist(x, y), Math.atan2(y, x), cut.grow, cut.cells, 0.5 * m.edge[k], m.px);
+      high[k] += f[0]; keep[k] = f[1];
+    }
+    for (let i = 0; i < m.skin.length; i++) {
+      const s = m.skin[i], k = m.from[s];
+      look[s] = facing(-m.rx[s] - ((high[k + 1] - high[k - 1]) * q) / 2, -m.ry[s] - ((high[k + nw] - high[k - nw]) * q) / 2, m.kind[s] ? 2 : 0);
+      mul[s] *= keep[k];
+    }
+    return { look, mul };
+  }
+  function seeded(s) {
+    let h = 1779033703 ^ s.length;
+    for (let i = 0; i < s.length; i++) { h = Math.imul(h ^ s.charCodeAt(i), 3432918353); h = (h << 13) | (h >>> 19); }
+    return function () {
+      h = Math.imul(h ^ (h >>> 16), 2246822507); h = Math.imul(h ^ (h >>> 13), 3266489909);
+      return ((h ^= h >>> 16) >>> 0) / 4294967296;
+    };
+  }
+  // the engraving, from the person's id: where its feathers spread from, how
+  // much each row grows, and how many there are to a turn
+  const cutOf = (id) => {
+    const r = seeded(id + "/dial"), one = (a) => a[Math.floor(r() * a.length)];
+    return { x: one([34.5, 36, 37.5, 39]), y: one([2, 4.5, 7, 9]), grow: one([1.036, 1.04, 1.045, 1.05]), cells: one([116, 126, 136, 148]) };
+  };
+  // what is slow to make and used again, kept up to so many pixels of it,
+  // the longest unused let go first. make is a generator, so it can be made
+  // a little at a time: null, if it isn't done by until
+  const store = (most) => ({ all: new Map(), most, area: 0 });
+  function made(kept, key, area, make, until) {
+    let o = kept.all.get(key);
+    if (o) kept.all.delete(key);
+    else { o = { area, work: make(), it: null }; kept.area += area; }
+    kept.all.set(key, o);
+    for (const [k, old] of kept.all) {
+      if (kept.area <= kept.most || old === o) break;
+      kept.all.delete(k); kept.area -= old.area;
+    }
+    while (o.work) {
+      const r = o.work.next();
+      if (r.done) { o.it = r.value; o.work = null; } else if (until !== undefined && performance.now() >= until) return null;
+    }
+    return o.it;
+  }
+  // the bird in each size it was struck in, and the one lit last with its
+  // picture: a card's page lights the same one again and again
+  const blanks = store(2.5e6);
+  let struck = null;
+  const blankOf = (white, kx, ky, ox, oy, until) => made(blanks, [kx, ky, ox, oy, white].join(" "), ACROSS * DOWN * UNIT * UNIT * kx * ky, () => strike(kx, ky, ox, oy, white), until);
+  // where the bird's box goes, on the picture's own pixels, so nothing is
+  // drawn twice, to a 64th of one, or the last digits of where the card
+  // stands would have the same bird struck again. Its body's middle is over
+  // the name's
+  const SEAT = [500 - 23.2 * UNIT + LEFT * UNIT, 84 - 5.5 * UNIT + TOP * UNIT];
+  function seat(kx, ky, e, f) {
+    const left = e + SEAT[0] * kx, top = f + SEAT[1] * ky, px = Math.floor(left), py = Math.floor(top);
+    return [px, py, Math.round((left - px) * 64) / 64, Math.round((top - py) * 64) / 64];
+  }
+  // a canvas's scale as it was set: Chromium keeps it as a 32-bit float, and
+  // 1.024 read back as 1.02400005 would have it all made again
+  const scaleOf = (m) => [m.a, m.d].map((v) => Math.round(v * 1e6) / 1e6);
+  // for the deck, which can't wait in the middle of a frame: true once what
+  // a card of this edition drawn k to a unit needs is made, going on with it
+  // until then
+  function prepare(edition, k, until) {
+    const K = EDITION[edition], at = seat(k, k, 0, 0);
+    return !!blankOf(K.lit[0] > 128, k, k, at[2], at[3], until) && !!wing(edition, K, k, k, until);
+  }
+  function bird(id, cut, K, kx, ky, ox, oy, tilt) {
+    const white = K.lit[0] > 128, key = [id, kx, ky, ox, oy, K.metal].join(" ");
+    if (!struck || struck.key !== key) {
+      const m = blankOf(white, kx, ky, ox, oy);
+      const cv = document.createElement("canvas");
+      cv.width = m.w; cv.height = m.h;
+      const x = cv.getContext("2d"), im = x.createImageData(m.w, m.h);
+      im.data.set(m.pic);
+      // the tones of its two metals, the plumage's and then the white's
+      const tones = new Float32Array(STEPS * 2 * 3), dark = K.plume.map(rgb), pale = K.breast.map(rgb);
+      for (let i = 0; i < STEPS; i++) { tones.set(tone(dark, i / (STEPS / 2)), i * 3); tones.set(tone(pale, i / (STEPS / 2)), (STEPS + i) * 3); }
+      struck = { key, m, cv, x, im, tones, ...engrave(m, cut) };
+    }
+    const { m, cv, x, im, tones, look, mul } = struck, E = lamps(), d = im.data, { at, end, kind } = m;
+    const shift = Math.round(tilt[1] * SCALE) * SIDE + Math.round(tilt[0] * SCALE), gain = [1.15, 1.1], add = [0.02, 0.1], lo = [0, STEPS];
+    for (let p = 0, s = 0; p < at.length; p++) {
+      let r = 0, g = 0, b = 0;
+      for (const n = end[p]; s < n; s++) {
+        const c = kind[s], e = E[look[s] + shift] * gain[c] + add[c], t = (lo[c] + (e >= 1.99 ? STEPS - 1 : (e * (STEPS / 2)) | 0)) * 3, k = mul[s];
+        r += tones[t] * k; g += tones[t + 1] * k; b += tones[t + 2] * k;
+      }
+      const o = at[p] * 4;
+      d[o] = r; d[o + 1] = g; d[o + 2] = b;
+    }
+    x.putImageData(im, 0, 0);
+    return cv;
+  }
+
+  // The back is a wing, larger than the card, lying on its paper: three
+  // rows of feathers fanned from a point past its top right corner. A vane
+  // is lit as satin is, by which way its barbs run, so one side of a
+  // feather shines and the other falls away. Kept for each size and edition,
+  // and made in steps, as the bird is
+  const HUB = [1120, -300], WING = [
+    { reach: 1040, fall: -3.6, step: 6.6, tip: 105, barb: 4.6, quill: 2.1 },
+    { reach: 690, fall: -1.9, step: 7.2, tip: 74, barb: 4.2, quill: 1.7 },
+    { reach: 500, fall: -0.9, step: 8.2, tip: 56, barb: 3.8, quill: 1.4 },
+  ];
+  const wings = store(14e6);
+  const wing = (edition, K, kx, ky, until) => made(wings, [edition, kx, ky].join(" "), 631e3 * kx * ky, () => spread(K, kx, ky), until);
+  function* spread(K, kx, ky) {
+    const w = Math.ceil(1000 * kx), h = Math.ceil(631 * ky), px = 1 / kx, deg = Math.PI / 180, white = K.lit[0] > 128, tones = Array.from({ length: 256 }, (_, i) => tone(K.plume.map(rgb), i / 200));
+    const cv = document.createElement("canvas");
+    cv.width = w; cv.height = h;
+    const y = cv.getContext("2d"), im = y.createImageData(w, h), D = im.data;
+    // halfway between the light, over the left shoulder, and the eye
+    const LX = -0.5, LY = -0.42, LZ = 0.757;
+    // each feather's own: its length, the set of its barbs and its tilt
+    const each = WING.map((R, q) => Array.from({ length: 40 }, (_, n) => [R.reach + R.fall * n * R.step + 10 * Math.sin(n * 2.4 + q), 1 + 0.12 * Math.sin(n * 1.7 + q), 0.3 + 0.1 * Math.sin(n * 3.1 + 2 * q)]));
+    const sand = grit();
+    // its two distances are written out: with dist() in here, WebKit drew the
+    // first wing six times slower on about half the loads of the deck
+    for (let j = 0; j < h; j++, yield) for (let i = 0; i < w; i++) {
+      const cx = (i + 0.5) / kx, cy = (j + 0.5) / ky, X = cx - HUB[0], Y = cy - HUB[1], r = Math.sqrt(X * X + Y * Y);
+      if (r > 1190) continue;
+      const an = Math.atan2(Y, X), a0 = 180 - an / deg + 11 * (r / 1000) * (r / 1000);
+      // glow is the light it gives back, dark the shade on the paper, over
+      // how far off the nearest feather lying above is, left what is still
+      // to be seen through the edges of those above
+      let glow = 0, dark = 0, over = 1e3, left = 1;
+      for (let q = WING.length - 1; q >= 0 && left > 0.01; q--) {
+        const R = WING[q];
+        if (r > R.reach + 90) continue;
+        const near = Math.floor(a0 / R.step + 0.45), half = 0.8 * R.step * deg * r;
+        for (let n = near + 1; n >= Math.max(0, near - 1) && left > 0.01; n--) {
+          const [reach, set, tilt] = each[q][n];
+          // its outline: straight sided, then a leaning round end. e is how
+          // far within it this point is, past it when less than nothing
+          const s = (a0 - n * R.step) * deg * r, back = reach - r, p = Math.max(0, 1 - back / R.tip), v0 = s / half - 0.16 * Math.min(1.3, p), pp = p > 0 ? Math.pow(p, 1.1) : 0, F = v0 * v0 + p * pp;
+          const sx = (2 * v0) / half, sy = (2.1 * pp) / R.tip, slope = Math.sqrt(sx * sx + sy * sy), e = Math.min((1 - Math.abs(v0)) * half, (1 - F) / Math.max(slope, 1e-4));
+          if (e <= 0) { over = Math.min(over, -e); continue; }
+          const sg = s < 0 ? -1 : 1, av = Math.min(1, Math.abs(v0) / Math.sqrt(Math.max(0.05, 1 - p * pp))), th = an + sg * (0.62 - 0.22 * av) * set, fall = tilt - 0.62 * av;
+          const dot = (Math.cos(th) * LX + Math.sin(th) * LY + fall * LZ) / Math.sqrt(1 + fall * fall), flat = 1 - Math.min(1, dot * dot), flat3 = flat * flat * flat, sheen = flat3 * flat3 * flat3;
+          // each barb takes the light a little differently from the next
+          const at = (r - 1.25 * Math.abs(s) + 9 * av * av) / R.barb, of = Math.round(at), own = 1 + 0.55 * sand[(of + 911 * n + 4001 * q + (s < 0 ? 0 : 20011)) & 65535];
+          const comb = own * (1 - ramp(2 * px, 4 * px, R.barb) * 0.24 * (1 - Math.cos(2 * Math.PI * at)));
+          const thick = R.quill * (0.35 + 0.65 * Math.min(1, back / 300)), quill = ramp(thick + px, thick - 0.2, Math.abs(s)) * ramp(2, 26, back), cast = 0.75 * Math.exp(-over / 16) + 0.25 * Math.exp(-over / 4);
+          const g = ((0.1 + 0.9 * sheen) * comb * (1 - 0.75 * Math.exp((thick - Math.abs(s)) / 2.4)) * (1 - quill) + quill * (s < 0 ? 0.95 : 0.35) + 0.5 * Math.exp(-(((e - 1.1) / 0.8) ** 2)) * (sheen + 0.15)) * (1 - 0.85 * cast);
+          const on = left * Math.min(1, e / (1.3 * px));
+          glow += on * g; dark += on * (0.3 + 0.45 * cast); left -= on; over = Math.min(over, 0.5);
+        }
+      }
+      if (left === 1 && over > 90) continue;
+      if (left > 0.01) dark += left * (left < 1 ? 0.6 : 0.55 * Math.exp(-over / 15) + 0.2 * Math.exp(-over / 4));
+      const on = 1 - left, beam = 0.2 + 0.8 * Math.exp(-(((cx * 0.55 + cy * 0.83 - 430) / 260) ** 2)), o = (j * w + i) * 4;
+      if (white) {
+        // pearl: greyer where it turns from the light, whiter where it meets it
+        const v = on * 0.13 + (dark - on * 0.3) * 0.2 - Math.min(1, glow) * (0.09 + 0.1 * beam);
+        if (v >= 0) { D[o] = 66; D[o + 1] = 67; D[o + 2] = 72; D[o + 3] = 255 * v; } else { D[o] = D[o + 1] = D[o + 2] = 255; D[o + 3] = -1500 * v; }
+      } else {
+        const l = Math.min(1, glow) * beam, t = tones[Math.min(255, (l * 200) | 0)], k = Math.min(1, l * 1.6) * 0.82, r1 = t[0] * k, g1 = t[1] * k, b1 = t[2] * k, a = Math.max(dark, r1 / 255);
+        if (a > 0.004) { D[o] = r1 / a; D[o + 1] = g1 / a; D[o + 2] = b1 / a; D[o + 3] = 255 * a; }
+      }
+    }
+    y.putImageData(im, 0, 0);
+    return cv;
+  }
+
+  // a side of a small card (lite) without its lettering, kept as a picture:
+  // one for each edition, its bird too small for an engraving to tell
+  // anyone apart. The deck draws thousands of these, and WebKit waits 10 to
+  // 25ms on its GPU for each when the bird's pixels are put, or a letter
+  // filled with a gradient (see foil), card by card; so it takes under one.
+  // x is where the card goes; paint draws it
+  const plates = new Map();
+  function plate(x, face, paint) {
+    const m = x.getTransform(), px = Math.floor(m.e), py = Math.floor(m.f), ox = Math.round((m.e - px) * 64) / 64, oy = Math.round((m.f - py) * 64) / 64;
+    const key = [face, m.a, m.d, ox, oy].join(" ");
+    let cv = plates.get(key);
+    if (!cv) {
+      cv = document.createElement("canvas");
+      cv.width = Math.ceil(1000 * m.a + ox) + 1; cv.height = Math.ceil(631 * m.d + oy) + 1;
+      const y = cv.getContext("2d");
+      y.setTransform(m.a, 0, 0, m.d, ox, oy);
+      paint(y);
+      if (plates.size > 11) plates.delete(plates.keys().next().value);
+      plates.set(key, cv);
+    }
+    x.save();
+    x.setTransform(1, 0, 0, 1, 0, 0);
+    x.drawImage(cv, px, py);
+    x.restore();
+  }
+
+  // what the card is made of: heavy cotton paper, its tooth and fibres lit
+  // low from the upper left. A tile of that light and shade, laid over the
+  // ground pixel for pixel. The ground was a smooth fall from light to dark,
+  // with nothing to say what it was, and looked like plastic
+  const stocks = [];
+  function stock(white) {
+    if (stocks[+white]) return stocks[+white];
+    const n = 320, g = seeded("cotton"), high = new Float32Array(n * n);
+    // its lumps, of three sizes, as running means of chance, meeting
+    // themselves at the tile's edges
+    for (const [r, much] of [[1, 0.85], [2, 0.4], [4, 0.22]]) {
+      let map = Float32Array.from({ length: n * n }, () => g() - 0.5), sum = 0;
+      for (let pass = 0; pass < 6; pass++) {
+        const o = new Float32Array(n * n), step = pass & 1 ? 1 : n, line = pass & 1 ? n : 1;
+        for (let l = 0; l < n; l++) {
+          let v = 0;
+          for (let i = -r; i <= r; i++) v += map[l * line + ((i + n) % n) * step];
+          for (let i = 0; i < n; i++) { o[l * line + i * step] = v; v += map[l * line + ((i + r + 1) % n) * step] - map[l * line + ((i - r + n) % n) * step]; }
+        }
+        map = o;
+      }
+      for (const v of map) sum += v * v;
+      for (let i = 0, k = much / Math.sqrt(sum / map.length); i < map.length; i++) high[i] += k * map[i];
+    }
+    for (let f = 0; f < 900; f++) {
+      const up = (g() < 0.6 ? 1 : -1) * (0.25 + 0.4 * g()), bend = (g() - 0.5) * 0.12;
+      let x = g() * n, y = g() * n, an = g() * 2 * Math.PI;
+      for (let l = 10 + g() * 30; l > 0; l--) { high[(y | 0) * n + (x | 0)] += up; x = (x + Math.cos(an) + n) % n; y = (y + Math.sin(an) + n) % n; an += bend; }
+    }
+    const cv = document.createElement("canvas");
+    cv.width = cv.height = n;
+    const x = cv.getContext("2d"), im = x.createImageData(n, n);
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+      const row = j * n, up = ((j + n - 1) % n) * n, down = ((j + 1) % n) * n, k = (row + i) * 4;
+      const v = 0.6 * (high[row + ((i + 1) % n)] - high[row + ((i + n - 1) % n)]) + 0.8 * (high[down + i] - high[up + i]);
+      im.data.fill(v > 0 ? 255 : 0, k, k + 3);
+      im.data[k + 3] = Math.min(40, Math.abs(v) * (white ? (v > 0 ? 22 : 3.4) : v > 0 ? 2.2 : 13));
+    }
+    x.putImageData(im, 0, 0);
+    return (stocks[+white] = cv);
+  }
 
   // the card's drawing: this page's two sides, its link preview and saved
   // picture, and every card in the deck (/cards, deck.js), which draws
@@ -75,20 +528,9 @@
   // can show
   function art(c, w) {
     // the card in its own units; a canvas is these times its scale
-    const W = 1000, H = 631, R = 38, M = 64;
-    const SANS = '-apple-system, BlinkMacSystemFont, "SF Pro Display", "Inter", "Segoe UI", "PingFang SC", "Hiragino Sans", "Microsoft YaHei", "Noto Sans CJK SC", system-ui, sans-serif';
-    const MONO = 'ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace';
+    const W = 1000, H = 631, R = 38, M = 64, EDGE = 3;
     const tier = tierOf(c), edition = editionOf(c), K = EDITION[edition];
     const no = String(c.no).padStart(4, "0");
-
-    function seeded(s) {
-      let h = 1779033703 ^ s.length;
-      for (let i = 0; i < s.length; i++) { h = Math.imul(h ^ s.charCodeAt(i), 3432918353); h = (h << 13) | (h >>> 19); }
-      return function () {
-        h = Math.imul(h ^ (h >>> 16), 2246822507); h = Math.imul(h ^ (h >>> 13), 3266489909);
-        return ((h ^= h >>> 16) >>> 0) / 4294967296;
-      };
-    }
 
     function round(x, px, py, pw, ph, r) {
       x.beginPath();
@@ -100,513 +542,173 @@
       x.closePath();
     }
 
-    const quad = (a, b, d) => (t) => {
-      const u = 1 - t;
-      return [u * u * a[0] + 2 * u * t * b[0] + t * t * d[0], u * u * a[1] + 2 * u * t * b[1] + t * t * d[1]];
-    };
-    // a point along a broken line, t from 0 to 1 by length: a plum's
-    // twigs turn at an angle, never in a curve
-    const polyline = (pts) => {
-      const seg = [];
-      let all = 0;
-      for (let i = 1; i < pts.length; i++) { const l = Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]); seg.push(l); all += l; }
-      return (t) => {
-        let d = t * all;
-        for (let i = 0; i < seg.length; i++) {
-          if (d <= seg[i] || i === seg.length - 1) {
-            const k = seg[i] ? Math.min(1, d / seg[i]) : 0, a = pts[i], b = pts[i + 1];
-            return [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k];
-          }
-          d -= seg[i];
-        }
-        return pts[pts.length - 1];
-      };
-    };
+    const cut = cutOf(c.id);
+    const metal = K.metal.map(rgb), white = K.lit[0] > 128;
+    const css = (v) => `rgb(${v.map((n) => Math.round(n)).join(",")})`;
 
-    // the bird in its own 44 units: where its belly meets a perch, and
-    // the box it fills
-    const FOOT = [24.6, 37.9];
-
-    // the painting, grown once from the person's id: the moon, the limb
-    // in from the right edge rising to the left, the bird perched on it
-    // before the moon, the twigs off the limb, the straight young shoots a
-    // plum puts up, and the flowers, buds and falling petals
-    const scene = (() => {
-      const r = seeded(c.id + "/scene");
-      const moon = { x: 640 + r() * 80, y: 250 + r() * 30, r: 148 + r() * 26 };
-      const b0 = [W + 30, 392 + r() * 46], b1 = [770 + r() * 60, 330 + r() * 50], b2 = [330 + r() * 90, 196 + r() * 54];
-      const at = quad(b0, b1, b2);
-      const w0 = 30 + r() * 6, w1 = 3.5;
-      const width = (t) => w0 + (w1 - w0) * Math.pow(t, 0.8);
-      // the perch: the limb under the moon's middle, a little to its right
-      const px = moon.x + (r() - 0.3) * 50;
-      let lo = 0, hi = 1;
-      for (let i = 0; i < 30; i++) { const m = (lo + hi) / 2; if (at(m)[0] > px) lo = m; else hi = m; }
-      const pt = (lo + hi) / 2, perch = at(pt);
-      const bs = 178 + r() * 26;
-      const bird = { s: bs, x: perch[0] - FOOT[0] * (bs / 44), y: perch[1] - width(pt) * 0.32 - FOOT[1] * (bs / 44) };
-      const box = { l: bird.x + 0.08 * bs, r: bird.x + 0.98 * bs, t: bird.y + 0.12 * bs, b: bird.y + 0.88 * bs };
-      const inBird = (p, pad) => p[0] > box.l - pad && p[0] < box.r + pad && p[1] > box.t - pad && p[1] < box.b + pad;
-      // where nothing of the painting goes: the house's name, the person's
-      // name and number along the foot
-      const clear = (p) => p[1] < 128 || (p[1] > 478 && p[0] < 600) || p[1] > 500 || p[0] < 70;
-
-      // twigs: off the limb at an angle, turning once or twice
-      const twigs = [];
-      const n = 4 + Math.floor(r() * 2);
-      for (let i = 0; i < n; i++) {
-        const t = 0.12 + (i + 0.15 + r() * 0.7) * (0.8 / n);
-        if (Math.abs(t - pt) < 0.06) continue;
-        const from = at(t), d = at(Math.min(1, t + 0.01)), dir = Math.atan2(d[1] - from[1], d[0] - from[0]);
-        const up = i % 2 === 0 || from[1] > 360 ? -1 : 1;
-        let ang = dir + up * (0.55 + r() * 0.45);
-        const pts = [from];
-        let p = from, len = 64 + r() * 58;
-        const turns = 2 + Math.floor(r() * 2);
-        for (let k = 0; k < turns; k++) {
-          let q = [p[0] + Math.cos(ang) * len, p[1] + Math.sin(ang) * len];
-          if (clear(q) || inBird(q, 10)) { ang -= up * 0.6; q = [p[0] + Math.cos(ang) * len * 0.6, p[1] + Math.sin(ang) * len * 0.6]; }
-          if (clear(q)) break;
-          pts.push(q);
-          p = q;
-          ang += (r() - 0.5) * 0.9;
-          len *= 0.7 + r() * 0.15;
-        }
-        if (pts.length > 1) twigs.push({ pts, w0: Math.max(3, width(t) * 0.42), w1: 1.4 });
-      }
-      // the young shoots: long, straight, thin, upward
-      const shoots = [];
-      for (let i = 0; i < 2; i++) {
-        const t = 0.35 + r() * 0.5, from = at(t);
-        const ang = -Math.PI / 2 - 0.15 - r() * 0.5, len = 90 + r() * 90;
-        let to = [from[0] + Math.cos(ang) * len, from[1] + Math.sin(ang) * len];
-        if (to[1] < 140) { const k = (from[1] - 140) / (from[1] - to[1]); to = [from[0] + (to[0] - from[0]) * k, 140]; }
-        if (!inBird(to, 6)) shoots.push({ pts: [from, to], w0: 3.2, w1: 1 });
-      }
-      // the flowers: open ones, half open, buds; most at the twigs' ends
-      // and turns, a few along the limb, none over the bird's head
-      const blooms = [];
-      const put = (p, kind, s, spread) => {
-        const q = [p[0] + (r() - 0.5) * spread, p[1] + (r() - 0.5) * spread];
-        if (inBird(q, -6) || clear(q)) return;
-        blooms.push({ x: q[0], y: q[1], s, kind, turn: r() * Math.PI * 2 });
-      };
-      const pick = () => { const v = r(); return v < 0.58 ? "open" : v < 0.82 ? "half" : "bud"; };
-      const size = (kind) => (kind === "bud" ? 7 + r() * 3 : 15 + r() * 9);
-      for (const tw of twigs) {
-        const end = tw.pts[tw.pts.length - 1];
-        put(end, "bud", 7 + r() * 2, 4);
-        for (let k = 1; k < tw.pts.length; k++) { const kd = pick(); put(tw.pts[k], kd, size(kd), 18); }
-        const mid = polyline(tw.pts)(0.4 + r() * 0.3), kd = pick();
-        put(mid, kd, size(kd), 14);
-      }
-      for (const sh of shoots) { put(sh.pts[1], "bud", 6.5, 2); put(polyline(sh.pts)(0.55), "bud", 6, 6); }
-      put(b2, "bud", 7, 3);
-      for (let i = 0; i < 6; i++) { const kd = pick(); put(at(0.35 + r() * 0.62), kd, size(kd), 22); }
-      // what is in the air: petals falling (stars by night, snow on snow)
-      const air = [];
-      for (let i = 0; i < 9; i++) {
-        const p = [360 + r() * 560, 150 + r() * 320];
-        if (Math.hypot(p[0] - moon.x, p[1] - moon.y) < moon.r + 10 || inBird(p, 10) || clear(p)) continue;
-        air.push({ x: p[0], y: p[1], s: 0.6 + r() * 0.7, turn: r() * Math.PI });
-      }
-      // the moss dots a painter puts along an old limb
-      const moss = [];
-      for (let i = 0; i < 9; i++) { const t = 0.05 + r() * 0.55; moss.push({ t, side: r() < 0.5 ? -1 : 1, s: 1.6 + r() * 1.8 }); }
-      // the paper's grain
-      const grain = [];
-      for (let i = 0; i < 2600; i++) grain.push([r() * W, r() * H, r() < 0.5]);
-      return { moon, at, width, bird, twigs, shoots, blooms, air, moss, grain, perch };
-    })();
-
-    let birdPath = null, birdBody = null;
-    if (typeof Path2D === "function") {
-      birdPath = new Path2D(BIRD);
-      birdBody = new Path2D(BIRD.slice(0, BIRD.indexOf("Z") + 1));
-    }
-    // the bird at (px, py), size wide: its white first under the whole
-    // outline, then the bird with its patches cut out
-    function bird(x, px, py, size, ink, white) {
-      if (!birdPath) return;
-      x.save();
-      x.translate(px, py);
-      x.scale(size / 44, size / 44);
-      if (white) { x.fillStyle = white; x.fill(birdBody); }
-      x.fillStyle = ink;
-      x.fill(birdPath, "evenodd");
-      x.restore();
-    }
-
-    // a stroke that thins along its way, as a brush's does: one outline,
-    // its sides a little uneven, drawn as one shape so it has no joins
-    function brush(x, pt, w0, w1, steps, r, ease) {
-      const L = [], Rt = [];
-      let wob = 0;
-      for (let i = 0; i <= steps; i++) {
-        const t = i / steps, p = pt(t);
-        const a = pt(Math.max(0, t - 0.5 / steps)), b = pt(Math.min(1, t + 0.5 / steps));
-        let dx = b[0] - a[0], dy = b[1] - a[1];
-        const l = Math.hypot(dx, dy) || 1;
-        dx /= l; dy /= l;
-        wob = wob * 0.6 + (r ? (r() - 0.5) * 0.24 : 0);
-        const ww = (w0 + (w1 - w0) * (ease ? ease(t) : t)) * (1 + wob) / 2;
-        L.push([p[0] - dy * ww, p[1] + dx * ww]);
-        Rt.push([p[0] + dy * ww, p[1] - dx * ww]);
-      }
-      x.beginPath();
-      x.moveTo(L[0][0], L[0][1]);
-      for (const q of L) x.lineTo(q[0], q[1]);
-      for (let i = Rt.length - 1; i >= 0; i--) x.lineTo(Rt[i][0], Rt[i][1]);
-      x.closePath();
-      x.fill();
-      const end = pt(1);
-      x.beginPath();
-      x.arc(end[0], end[1], w1 / 2, 0, Math.PI * 2);
-      x.fill();
-    }
-
-    // a plum flower drawn as a painter outlines one (圈花): five round
-    // petals, each with a fine line, the later over the earlier, and
-    // stamens from the heart; half open, three petals and the stamens
-    // above them; a bud, one round in its cup
-    function flower(x, f, lite) {
-      const line = Math.max(0.9, f.s * 0.06);
-      x.lineWidth = line;
-      x.strokeStyle = K.petal;
-      if (f.kind === "bud") {
-        x.fillStyle = K.bloom;
-        x.beginPath(); x.arc(f.x, f.y, f.s * 0.62, 0, Math.PI * 2); x.fill();
-        if (!lite) x.stroke();
-        x.fillStyle = K.branch;
-        x.beginPath(); x.ellipse(f.x + Math.cos(f.turn) * f.s * 0.5, f.y + Math.sin(f.turn) * f.s * 0.5, f.s * 0.36, f.s * 0.26, f.turn, 0, Math.PI * 2); x.fill();
-        return;
-      }
-      const open = f.kind === "open";
-      const petals = open ? 5 : 3, spread = open ? (Math.PI * 2) / 5 : 0.82;
-      const pr = f.s * (open ? 0.5 : 0.48), pd = f.s * (open ? 0.56 : 0.36);
-      for (let k = 0; k < petals; k++) {
-        const a = open ? f.turn + k * spread : f.turn + (k - 1) * spread;
-        x.fillStyle = K.bloom;
-        x.beginPath(); x.arc(f.x + Math.cos(a) * pd, f.y + Math.sin(a) * pd, pr, 0, Math.PI * 2); x.fill();
-        if (!lite) x.stroke();
-      }
-      if (!open) {
-        // the cup it opens from
-        x.fillStyle = K.branch;
-        x.beginPath(); x.ellipse(f.x - Math.cos(f.turn) * f.s * 0.12, f.y - Math.sin(f.turn) * f.s * 0.12, f.s * 0.3, f.s * 0.2, f.turn + Math.PI / 2, 0, Math.PI * 2); x.fill();
-      }
-      x.fillStyle = K.heart;
-      x.strokeStyle = K.heart;
-      if (lite) { x.beginPath(); x.arc(f.x, f.y, f.s * 0.16, 0, Math.PI * 2); x.fill(); return; }
-      const n = open ? 9 : 5;
-      x.lineWidth = Math.max(0.7, f.s * 0.035);
-      for (let k = 0; k < n; k++) {
-        const a = open ? f.turn + 0.3 + (k * Math.PI * 2) / n : f.turn + (k - (n - 1) / 2) * 0.26;
-        const len = f.s * (open ? 0.42 + (k % 3) * 0.07 : 0.62 + (k % 2) * 0.12);
-        const ex = f.x + Math.cos(a) * len, ey = f.y + Math.sin(a) * len;
-        x.beginPath(); x.moveTo(f.x, f.y); x.lineTo(ex, ey); x.stroke();
-        x.beginPath(); x.arc(ex, ey, Math.max(0.9, f.s * 0.055), 0, Math.PI * 2); x.fill();
-      }
-      x.beginPath(); x.arc(f.x, f.y, f.s * 0.09, 0, Math.PI * 2); x.fill();
-    }
-
-    // what is in the air: petals falling in the seasons, a few stars by
-    // night, snow on snow; kept out of the moon
-    function air(x, list) {
-      for (const p of list) {
-        if (edition === "night") {
-          x.fillStyle = K.moon;
-          x.globalAlpha = 0.25 + p.s * 0.3;
-          x.beginPath(); x.arc(p.x, p.y, 0.9 + p.s * 1.1, 0, Math.PI * 2); x.fill();
-        } else if (edition === "snow") {
-          x.fillStyle = K.white;
-          x.beginPath(); x.arc(p.x, p.y, 2 + p.s * 2.4, 0, Math.PI * 2); x.fill();
-        } else {
-          x.fillStyle = K.bloom;
-          x.strokeStyle = K.petal;
-          x.lineWidth = 0.8;
-          x.beginPath(); x.ellipse(p.x, p.y, 4 + p.s * 3.4, 2.8 + p.s * 2, p.turn, 0, Math.PI * 2); x.fill(); x.stroke();
-        }
-        x.globalAlpha = 1;
-      }
-    }
-
-    // a fine grain over the whole side, as on printed card stock
-    function grain(x) {
-      // faint enough that no one grain moves a colour more than a few
-      // steps (card.browser.mjs reads the sky at one pixel)
-      x.globalAlpha = 0.022;
-      for (const [gx, gy, light] of scene.grain) {
-        x.fillStyle = light ? "#fff" : "#000";
-        x.fillRect(gx, gy, 1.2, 1.2);
-      }
-      x.globalAlpha = 1;
-    }
-
-    // the seal: the house's bird cut out of a square of red, as a painter
-    // stamps a finished picture
-    function seal(x, px, py, s, ground) {
-      x.fillStyle = K.seal;
-      round(x, px, py, s, s, s * 0.05);
-      x.fill();
-      // the bird's own box is 44 square, its middle at 22, 22
-      const k = 0.74;
-      bird(x, px + s / 2 - 22 * (s * k) / 44, py + s / 2 - 22 * (s * k) / 44, s * k, ground);
-    }
-
-    // letters set apart, as a card's small capitals are; text with no
-    // spaces between words (Chinese, Japanese) is set as written
+    const type = (size, weight) => `${weight || 400} ${size}px ${SERIF}`;
     const CJK = /[　-鿿＀-￯]/;
-    const caps = (s) => (CJK.test(s) ? s : s.toUpperCase());
-    function spaced(x, s, px, py, gap, align) {
-      if (CJK.test(s)) gap = 0;
-      const ws = Array.from(s, (ch) => x.measureText(ch).width);
-      const all = ws.reduce((a, b) => a + b, 0) + gap * (ws.length - 1);
-      let at = align === "right" ? px - all : align === "center" ? px - all / 2 : px;
-      const was = x.textAlign;
-      x.textAlign = "left";
-      Array.from(s).forEach((ch, i) => { x.fillText(ch, at, py); at += ws[i] + gap; });
-      x.textAlign = was;
-      return all;
-    }
     function fit(x, s, max) {
       s = String(s || "");
       if (x.measureText(s).width <= max) return s;
-      let a = Array.from(s);
+      const a = Array.from(s);
       while (a.length > 1 && x.measureText(a.join("") + "…").width > max) a.pop();
       return a.join("").trimEnd() + "…";
     }
-    function span(x, s, gap) {
-      if (CJK.test(s)) return x.measureText(s).width;
-      const a = Array.from(s);
-      return a.reduce((n, ch) => n + x.measureText(ch).width, 0) + gap * (a.length - 1);
-    }
-    // small type in Chinese or Japanese is set a size up, as it reads smaller
-    const sm = (px, s) => (CJK.test(s) ? Math.round(px * 1.3) : px);
-    // a line set wide, shortened to fit when it won't
-    function line(x, s, px, py, gap, max, align) {
-      if (span(x, s, gap) <= max) return spaced(x, s, px, py, gap, align);
-      const t = fit(x, s, max), was = x.textAlign;
-      x.textAlign = align || "left";
-      x.fillText(t, px, py);
-      x.textAlign = was;
-      return x.measureText(t).width;
-    }
-    // text broken into lines no wider than max, at most n of them, the
-    // last shortened when the rest won't fit; words stay whole, and
-    // Chinese or Japanese breaks between any two characters
-    function wrap(x, s, max, n) {
-      const words = String(s || "").match(/[　-鿿＀-￯]|[^\s　-鿿＀-￯]+|\s+/g) || [];
-      const out = [];
-      let cur = "";
-      for (let i = 0; i < words.length; i++) {
-        const tok = words[i];
-        const next = cur + tok;
-        if (!cur.trim() || x.measureText(next.trimEnd()).width <= max) { cur = /^\s+$/.test(tok) && !cur ? "" : next; continue; }
-        out.push(cur.trimEnd());
-        if (out.length === n) { out[n - 1] = fit(x, out[n - 1] + " " + words.slice(i).join("").trim(), max); return out; }
-        cur = /^\s+$/.test(tok) ? "" : tok;
-      }
-      if (cur.trim()) out.push(cur.trimEnd());
-      return out.map((l) => fit(x, l, max));
+    // a line centred on cx with its letters gap apart, each pair as close
+    // as the face sets it (kerning); one that won't fit so is set close, and
+    // shortened if it still won't. A 1 stands in as wide a square as the
+    // other figures, so it is drawn in a little
+    function centre(x, s, cx, py, gap, max) {
+      const a = Array.from(String(s || "")), ws = a.map((ch) => x.measureText(ch).width);
+      let run = "", in1 = 0, out = 0;
+      const at = a.map((ch, i) => {
+        run += ch;
+        if (ch === "1") in1 += ws[i] * 0.095;
+        if (i) out += typeof gap === "function" ? gap(a[i - 1], ch) : gap;
+        const px = x.measureText(run).width - ws[i] + out - in1;
+        if (ch === "1") in1 += ws[i] * 0.065;
+        return px;
+      });
+      const all = a.length ? at[a.length - 1] + ws[a.length - 1] - (a[a.length - 1] === "1" ? ws[a.length - 1] * 0.065 : 0) : 0;
+      if (all > max) {
+        x.textAlign = "center";
+        x.fillText(fit(x, a.join(""), max), cx, py);
+        x.textAlign = "left";
+      } else a.forEach((ch, i) => x.fillText(ch, cx - all / 2 + at[i], py));
     }
 
-    const assets = { bird: null, face: null };
-
-    const since = (() => {
-      if (!c.since) return "";
-      if (!c.since.t) return c.since.v;
-      const d = new Date(c.since.t * 1000);
-      // the whole day, year first: "10/26" read as October 26th (erlinerd)
-      return `${c.since.v}  ${d.toISOString().slice(0, 10)}`;
-    })();
-    const handle = c.github ? `@${c.github}` : c.x ? `@${c.x}` : "";
-
-    // the number, as a print's is: "No." in italic, the figures upright
-    function number(x, px, py, size, ink, soft) {
-      x.font = `400 ${size}px ${SERIF}`;
-      const nw = x.measureText(no).width;
-      x.font = `italic 400 ${Math.round(size * 0.62)}px ${SERIF}`;
-      const lw = x.measureText("No.").width;
-      x.textAlign = "left";
-      x.fillStyle = soft;
-      x.fillText("No.", px - nw - lw - size * 0.18, py);
-      x.font = `400 ${size}px ${SERIF}`;
-      x.fillStyle = ink;
-      x.fillText(no, px - nw, py);
-      return nw + lw + size * 0.18;
+    // since when, the whole day, year first: "10/26" read as October 26th
+    // (erlinerd)
+    const since = c.since ? [w.since, c.since.v, c.since.t && new Date(c.since.t * 1000).toISOString().slice(0, 10).replace(/-/g, ".")].filter(Boolean).join("  ") : "";
+    // the name, centred, as large as it fits; one all in Chinese or Japanese
+    // is set a size down and further apart, as its characters fill their
+    // squares
+    function name(x, py, size, max) {
+      const square = Array.from(c.name).every((ch) => CJK.test(ch));
+      if (square) size = Math.round(size * 0.82);
+      const gap = () => size * (square ? 0.2 : 0.03);
+      x.font = type(size, 300);
+      while (size > 28 && x.measureText(c.name).width + gap() * (c.name.length - 1) > max) { size -= 2; x.font = type(size, 300); }
+      centre(x, c.name, W / 2, py, gap(), max);
     }
 
-    function front(x, lite) {
-      const s = scene;
-      x.save();
+    // the card itself: its metal edge, a polished chamfer whose brightness
+    // runs along it, and within that its ground, lit from the upper left.
+    // The edge lies under the ground, so nothing black shows past it
+    function blank(x, lite, tilt) {
+      const e = x.createLinearGradient(0, 0, 834, -500);
+      for (let i = 0; i <= 12; i++) e.addColorStop(i / 12, css(tone(metal, 0.3 + 0.55 * (0.5 + 0.5 * Math.sin((i / 12) * 9.6 + 0.6 + tilt[0] * 6)))));
       round(x, 0, 0, W, H, R);
+      x.fillStyle = e;
+      x.fill();
+      round(x, EDGE, EDGE, W - 2 * EDGE, H - 2 * EDGE, R - EDGE);
       x.clip();
-      x.fillStyle = K.sky;
-      x.fillRect(0, 0, W, H);
-      x.fillStyle = K.moon;
-      x.beginPath(); x.arc(s.moon.x, s.moon.y, s.moon.r, 0, Math.PI * 2); x.fill();
-      const r = seeded(c.id + "/brush");
-      // the limb, then its twigs and shoots
-      x.fillStyle = K.branch;
-      brush(x, s.at, s.width(0), s.width(1), lite ? 14 : 48, r, (t) => Math.pow(t, 0.8));
-      for (const tw of s.twigs) brush(x, polyline(tw.pts), tw.w0, tw.w1, lite ? 6 : 20, r);
-      for (const sh of s.shoots) brush(x, polyline(sh.pts), sh.w0, sh.w1, lite ? 3 : 10, r);
+      x.save();
+      x.translate(420, 120);
+      x.scale(900, 640);
+      const g = x.createRadialGradient(0, 0, 0, 0, 0, 1.15);
+      for (let i = 0; i <= 10; i++) {
+        const f = 1 - ramp(0, 1, i / 10);
+        g.addColorStop(i / 10, css(K.lit.map((v) => Math.min(255, v * (white ? 0.965 + 0.035 * f : 0.7 + 0.42 * f)))));
+      }
+      x.fillStyle = g;
+      x.fillRect(-1, -1, 3, 3);
+      x.restore();
       if (!lite) {
-        // the dry brush (飞白): the paper showing through along the limb
-        x.strokeStyle = K.sky;
-        x.lineCap = "round";
-        for (const [k, a] of [[0.22, 0.22], [-0.18, 0.14]]) {
-          x.globalAlpha = a;
-          x.beginPath();
-          for (let i = 0; i <= 30; i++) {
-            const t = 0.02 + i * 0.016, p = s.at(t), q = s.at(t + 0.004);
-            let dx = q[0] - p[0], dy = q[1] - p[1];
-            const l = Math.hypot(dx, dy) || 1;
-            const o = s.width(t) * k;
-            const px = p[0] - (dy / l) * o, py = p[1] + (dx / l) * o;
-            if (i) x.lineTo(px, py); else x.moveTo(px, py);
-          }
-          x.lineWidth = 1.6;
-          x.stroke();
-        }
-        x.globalAlpha = 1;
-        // moss dots on the old wood
-        x.fillStyle = K.branch;
-        for (const m of s.moss) {
-          const p = s.at(m.t), q = s.at(m.t + 0.01);
-          const l = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1;
-          const o = s.width(m.t) * 0.5 + m.s * 0.6;
-          x.beginPath(); x.arc(p[0] + (m.side * -(q[1] - p[1]) / l) * o, p[1] + (m.side * (q[0] - p[0]) / l) * o, m.s, 0, Math.PI * 2); x.fill();
-        }
+        // its lumps are a few pixels wide at any size, so on a smaller
+        // drawing, where they would run into each other, they are fainter
+        x.save();
+        x.globalAlpha = Math.min(1, x.getTransform().a / 1.1);
+        x.setTransform(1, 0, 0, 1, 0, 0);
+        x.fillStyle = x.createPattern(stock(white), "repeat");
+        x.fillRect(0, 0, x.canvas.width, x.canvas.height);
+        x.restore();
       }
-      for (const f of s.blooms) if (!lite || f.kind !== "bud" || f.s > 6.5) flower(x, f, lite);
-      bird(x, s.bird.x, s.bird.y, s.bird.s, K.bird, K.white);
-      if (!lite) air(x, s.air);
       x.textBaseline = "alphabetic";
-      // the house, small, and what the card is
-      x.fillStyle = K.ink;
-      x.font = `600 24px ${SANS}`;
-      const hw = spaced(x, "magpie", M, 92, 1.1);
-      x.fillStyle = K.dim;
-      x.fillRect(M + hw + 16, 75, 1, 21);
-      x.font = `500 ${sm(11.5, w.contributor)}px ${SANS}`;
-      line(x, caps(w.contributor), M + hw + 33, 91, 3.2, 300);
-      // the person, along the foot, and the seal and number at its end
-      const sealS = 40;
-      x.font = `400 30px ${SERIF}`;
-      const nw = x.measureText(no).width + 30 * 0.62 * 1.6 + 6;
-      const room = W - 2 * M - nw - 48;
-      let size = 64;
-      x.font = `400 ${size}px ${SERIF}`;
-      while (size > 34 && span(x, c.name, 0) > room) { size -= 2; x.font = `400 ${size}px ${SERIF}`; }
-      x.fillStyle = K.ink;
-      line(x, c.name, M, w.role ? 534 : 568, 0, room);
-      if (w.role) {
-        x.font = `500 ${sm(12.5, w.role)}px ${SANS}`;
-        x.fillStyle = K.dim;
-        line(x, caps(w.role), M, 569, 2.8, room);
+      x.textAlign = "left";
+    }
+
+    // the lettering's ink on the front: on white, the ink; on black, the
+    // metal, the light running over it
+    function foil(x, tilt, lite) {
+      if (white) return K.ink;
+      if (lite) return css(tone(metal, 0.79));
+      const g = x.createLinearGradient(130, 350, 726, 1095);
+      for (let i = 0; i <= 10; i++) g.addColorStop(i / 10, css(tone(metal, 0.6 + 0.42 * (0.5 + 0.5 * Math.sin((i / 10) * 7.2 + 2.6 + tilt[0] * 5 + tilt[1] * 3)))));
+      return g;
+    }
+
+    // the lettering is pressed into the paper: the edge over it is in the
+    // shade, the one under it in the light
+    function press(x, say) {
+      for (const [d, ink] of white ? [[1.1, "#fff"]] : [[-0.9, "rgba(0,0,0,.75)"], [0.9, "rgba(255,255,255,.13)"]]) {
+        x.save();
+        x.translate(0.6 * d, d);
+        x.fillStyle = ink;
+        say();
+        x.restore();
       }
-      number(x, W - M, 569, 30, K.ink, K.dim);
-      seal(x, W - M - sealS, 486, sealS, K.sky);
-      if (!lite) grain(x);
+    }
+
+    // the front without its lettering: the bird on the paper
+    function set(x, lite, tilt) {
+      blank(x, lite, tilt);
+      const m = x.getTransform(), [kx, ky] = scaleOf(m), [px, py, ox, oy] = seat(kx, ky, m.e, m.f);
+      const pic = bird(lite ? "" : c.id, lite ? cutOf("") : cut, K, kx, ky, ox, oy, tilt);
+      x.save();
+      x.setTransform(1, 0, 0, 1, 0, 0);
+      x.drawImage(pic, px, py);
       x.restore();
     }
 
+    function front(x, lite, turn) {
+      const tilt = (turn || [0, 0]).map((v) => Math.max(-0.6, Math.min(0.6, v))), cx = W / 2;
+      x.save();
+      if (lite) plate(x, edition, (y) => set(y, true, [0, 0]));
+      else set(x, false, tilt);
+      x.textBaseline = "alphabetic";
+      x.textAlign = "left";
+      // the person: foil a hair off the black, printed on the white
+      const say = () => {
+        name(x, 450, 62, 720);
+        if (w.role) {
+          const cjk = CJK.test(w.role);
+          x.font = type(cjk ? 19 : 15);
+          // Chinese stands apart, a Latin word within it stays a word
+          const apart = (l, r) => (CJK.test(l) || CJK.test(r) ? 7.5 : 1);
+          centre(x, cjk ? w.role : w.role.toUpperCase(), cx, 497, cjk ? apart : 4.6, 760);
+        }
+        x.font = type(15.5);
+        centre(x, "No. " + no, cx, H - 50, 2.6, 300);
+      };
+      if (!lite) press(x, say);
+      x.fillStyle = foil(x, tilt, lite);
+      say();
+      x.restore();
+    }
+
+    // the back: the wing, and since when and where it is found
+    function lined(x, lite) {
+      blank(x, lite, [0, 0]);
+      const m = x.getTransform(), pic = wing(edition, K, ...scaleOf(m));
+      x.save();
+      x.setTransform(1, 0, 0, 1, 0, 0);
+      x.drawImage(pic, Math.round(m.e), Math.round(m.f));
+      x.restore();
+    }
     function back(x, lite) {
       x.save();
-      round(x, 0, 0, W, H, R);
-      x.clip();
-      x.fillStyle = K.paper;
-      x.fillRect(0, 0, W, H);
+      if (lite) plate(x, edition + " back", (y) => lined(y, true));
+      else lined(x, false);
       x.textBaseline = "alphabetic";
-      // the house, and the number
-      bird(x, M - 2, 62, 34, K.text);
-      x.font = `600 22px ${SANS}`;
-      x.fillStyle = K.text;
-      spaced(x, "magpie", M + 40, 88, 1.1);
-      number(x, W - M, 88, 28, K.text, K.soft);
-      // who: the picture, the name, what magpie calls them
-      const ay = 148, as = 76;
-      x.save();
-      x.beginPath(); x.arc(M + as / 2, ay + as / 2, as / 2, 0, Math.PI * 2);
-      x.fillStyle = K.rule;
-      x.fill();
-      x.clip();
-      if (assets.face) x.drawImage(assets.face, M, ay, as, as);
-      else {
-        x.fillStyle = K.soft;
-        x.font = `400 36px ${SERIF}`;
-        x.textAlign = "center";
-        x.fillText(Array.from(c.name)[0].toUpperCase(), M + as / 2, ay + as / 2 + 12);
-        x.textAlign = "left";
-      }
-      x.restore();
-      const tx = M + as + 24, tw = W - M - tx;
-      let size = 44;
-      x.font = `400 ${size}px ${SERIF}`;
-      while (size > 26 && x.measureText(c.name).width > tw) { size -= 2; x.font = `400 ${size}px ${SERIF}`; }
-      x.fillStyle = K.text;
-      x.fillText(fit(x, c.name, tw), tx, ay + 38);
-      const sub = [w.role, handle].filter(Boolean).join("  ·  ");
-      x.font = `400 ${sm(15, sub)}px ${SANS}`;
-      x.fillStyle = K.soft;
-      x.fillText(fit(x, sub, tw), tx, ay + 66);
-      // what they built, newest first: each its version, and its words on
-      // up to two lines, as many as the card has room for
-      x.fillStyle = K.rule;
-      x.fillRect(M, 258, W - 2 * M, 1);
-      x.font = `500 ${sm(11.5, w.built)}px ${SANS}`;
-      x.fillStyle = K.soft;
-      spaced(x, caps(w.built), M, 294, 3.2);
-      const lines = c.lines || [];
-      x.font = `400 13px ${MONO}`;
-      const vw = Math.min(200, Math.max(108, ...lines.slice(0, 3).map((l) => x.measureText(l.v).width + 28)));
-      const tw2 = W - 2 * M - vw, foot = H - 104;
-      let y = 330, shown = 0;
-      for (const l of lines) {
-        x.font = `400 16.5px ${SANS}`;
-        const rows = wrap(x, l.t, tw2, 2);
-        const need = (rows.length - 1) * 24;
-        if (shown && y + need > foot - 22) break;
-        x.font = `400 13px ${MONO}`;
-        x.fillStyle = K.soft;
-        x.fillText(fit(x, l.v, vw - 20), M, y);
-        x.font = `400 16.5px ${SANS}`;
-        x.fillStyle = K.text;
-        rows.forEach((row, i) => x.fillText(row, M + vw, y + i * 24));
-        y += need + 38;
-        shown++;
-        if (shown === 3) break;
-      }
-      const more = (c.count || lines.length) - shown;
-      if (more > 0) {
-        x.font = `400 ${sm(13.5, w.more)}px ${SANS}`;
-        x.fillStyle = K.soft;
-        x.fillText(w.more.replace("{n}", String(more)), M + vw, Math.min(y - 6, foot - 4));
-      }
-      // the foot: since when, how many releases, and where the card lives
-      x.fillStyle = K.rule;
-      x.fillRect(M, H - 92, W - 2 * M, 1);
-      x.font = `400 13px ${MONO}`;
-      x.fillStyle = K.soft;
-      x.fillText(fit(x, "usemagpie.ai/c/" + c.id, 330), M, H - 50);
-      const label = (s, v, px) => {
-        x.font = `400 22px ${SERIF}`;
-        x.fillStyle = K.text;
-        x.textAlign = "right";
-        x.fillText(v, px, H - 49);
-        const vw2 = x.measureText(v).width;
-        x.font = `500 ${sm(11, s)}px ${SANS}`;
-        x.fillStyle = K.soft;
-        const lw = spaced(x, caps(s), px - vw2 - 12, H - 50, 2.4, "right");
-        x.textAlign = "left";
-        return vw2 + 12 + lw;
-      };
-      let at = W - M;
-      at -= label(w.releases, String(c.n), at) + 36;
-      if (since) label(w.since, since, at);
-      if (!lite) grain(x);
+      x.textAlign = "left";
+      x.fillStyle = foil(x, [0, 0], lite);
+      x.font = type(17);
+      centre(x, since, W / 2, H - 84, 2.2, W - 2 * M);
+      x.fillStyle = K.dim;
+      x.font = type(15);
+      centre(x, "usemagpie.ai/c/" + c.id, W / 2, H - 50, 0.8, W - 2 * M);
       x.restore();
     }
 
@@ -616,32 +718,10 @@
       x.fillStyle = GROUND;
       x.fillRect(0, 0, gw, gh);
     }
-    return { W, H, R, assets, front, back, lay, round, tier, edition, K };
+    return { W, H, R, front, back, lay, round, tier, edition, K };
   }
 
-  function load(src, cors) {
-    return new Promise((ok) => {
-      const im = new Image();
-      if (cors) { im.crossOrigin = "anonymous"; im.referrerPolicy = "no-referrer"; }
-      im.onload = () => ok(im);
-      im.onerror = () => ok(null);
-      im.src = src;
-    });
-  }
-
-  // the picture, squared, in its own colours (in grey it read as a
-  // memorial portrait: @biubiubiuzone on X)
-  function portrait(im) {
-    const n = 256, o = document.createElement("canvas");
-    o.width = o.height = n;
-    const k = Math.min(im.naturalWidth, im.naturalHeight);
-    o.getContext("2d").drawImage(im, (im.naturalWidth - k) / 2, (im.naturalHeight - k) / 2, k, k, 0, 0, n, n);
-    return o;
-  }
-
-  // (GLSL was the old metal cards' foil light, which the deck lit its
-  // cards with; a printed card has none)
-  window.magpieCard = { art, tierOf, editionOf, EDITION, GROUND, load, portrait, fonts, GLSL: null };
+  window.magpieCard = { art, prepare, tierOf, editionOf, EDITION, GROUND, fonts };
 
   const data = document.getElementById("cc-data");
   const card = document.querySelector(".cc-card");
@@ -650,16 +730,26 @@
   try { got = JSON.parse(data.textContent); } catch (e) { return; }
   const c = got.card, w = got.w;
   const A = art(c, w);
-  const { W, H, assets, front, back, lay } = A;
+  const { W, H, front, back, lay } = A;
   card.classList.add("cc-" + A.tier, "cc-" + A.edition);
   // the shade a face darkens to as it turns from the light, in its own ink
   card.style.setProperty("--shade", A.K.shade);
-  // and each face's own ground under its drawing, so its rounded edge
-  // never shows another colour
-  card.style.setProperty("--sky", A.K.sky);
-  card.style.setProperty("--paper", A.K.paper);
+  // and the rim's metal under each face's drawing, for the round corners'
+  // soft edge: with the ground there, a black line showed outside the gold
+  card.style.setProperty("--sky", A.K.metal[1]);
+  card.style.setProperty("--paper", A.K.metal[1]);
 
   const canvases = [card.querySelector(".cc-front canvas"), card.querySelector(".cc-back canvas")];
+  // how far the light on the metal has moved, across and down: none at rest
+  let gleam = [0, 0];
+  const paint = (i) => {
+    const cv = canvases[i], x = cv.getContext("2d"), k = cv.width / W;
+    x.setTransform(k, 0, 0, cv.height / H, 0, 0);
+    // from clear: drawn over itself, the round corners' soft edge would
+    // harden a little more each time
+    x.clearRect(0, 0, W, H);
+    if (i) back(x); else front(x, false, gleam);
+  };
   function draw() {
     const scale = (card.clientWidth / W) * (window.devicePixelRatio || 1);
     if (!scale) return;
@@ -668,9 +758,7 @@
     canvases.forEach((cv, i) => {
       cv.width = Math.round(W * scale);
       cv.height = Math.round(H * scale);
-      const x = cv.getContext("2d");
-      x.setTransform(scale, 0, 0, scale, 0, 0);
-      (i ? back : front)(x);
+      paint(i);
     });
   }
 
@@ -681,10 +769,7 @@
     let was = card.clientWidth;
     new ResizeObserver(() => { if (card.clientWidth !== was) { was = card.clientWidth; draw(); } }).observe(card);
   }
-  const ready = Promise.all([
-    fonts,
-    c.pic ? load(c.pic, true).then((im) => { if (im) assets.face = portrait(im); }) : null,
-  ]).then(() => { draw(); card.dataset.ready = "1"; });
+  const ready = fonts.then(() => { draw(); card.dataset.ready = "1"; });
 
   // the link preview's picture (cards.js has headless Chrome load this page
   // with ?og and read window.__og): the front on the page's quiet ground,
@@ -709,19 +794,14 @@
   // turn over. The turn is played here, not by a CSS transition, so the
   // light can follow it: the card lifts a little to turn, its edge shows,
   // each face darkens as it turns from the light (above right, in front),
-  // a glare crosses it where the light glances off, and the shadow under
-  // it narrows as it goes edge-on.
+  // and the shadow under it narrows as it goes edge-on.
   const still = matchMedia("(prefers-reduced-motion: reduce)");
   const mouse = matchMedia("(hover: hover) and (pointer: fine)");
   const flip = card.querySelector(".cc-flip"), ground = stage.querySelector(".cc-ground");
   const faces = [card.querySelector(".cc-front"), card.querySelector(".cc-back")];
   const RX = 0, RY = 0, TURN = 560, D = Math.PI / 180;
   const unit = (x, y, z) => { const l = Math.hypot(x, y, z); return [x / l, y / l, z / l]; };
-  const L = unit(0.4, -0.5, 0.77), HALF = unit(L[0], L[1], L[2] + 1);
-  // the gloss's spot: narrow across, tall, so a turn about the card's
-  // upright sweeps it over the face; none at rest, the face held flat
-  const spot = (dx, dy) => Math.exp(-(dx * dx) / 0.05 - (dy * dy) / 0.25);
-  const REST = spot(HALF[0], HALF[1]);
+  const L = unit(0.4, -0.5, 0.77);
   // cubic-bezier(.77, 0, .175, 1), the turn's ease-in-out
   const ease = (p) => {
     const bz = (t, a, b) => 3 * a * t * (1 - t) * (1 - t) + 3 * b * t * t * (1 - t) + t * t * t;
@@ -751,18 +831,13 @@
     faces.forEach((f, i) => {
       const m = i ? n.map((v) => -v) : n;
       const d = m[0] * L[0] + m[1] * L[1] + m[2] * L[2];
-      const dx = m[0] - HALF[0], dy = m[1] - HALF[1];
       f.style.setProperty("--dim", Math.min(0.62, 0.62 * (1 - Math.max(0, d) / L[2])).toFixed(3));
-      // a printed card's gloss: a soft round highlight
-      // (none at rest: only as it tilts or turns)
-      f.style.setProperty("--glare", Math.max(0, 0.3 * (spot(dx, dy) - REST) / (1 - REST)).toFixed(3));
-      f.style.setProperty("--gx", `${(50 + (i ? 1 : -1) * dx * 260).toFixed(1)}%`);
     });
     // the edge that shows is the one turned toward the screen
     const e = Math.sin(b) > 0 ? [-Math.cos(b), 0, Math.sin(b)] : [Math.cos(b), 0, -Math.sin(b)];
     const k = Math.max(0, e[0] * L[0] + e[2] * L[2]);
-    // the edge is the card's core, as a printed card's is: white, or
-    // black under night's print, a little lighter where the light meets it
+    // the edge is the card's core, a shade off its paper, and a little
+    // lighter where the light meets it
     const lit = 0.72 + 0.28 * k;
     flip.style.setProperty("--edge", `rgb(${A.K.core.map((v) => Math.round(Math.min(255, v * lit + (v < 60 ? 14 * k : 0)))).join(", ")})`);
     card.classList.toggle("cc-past", Math.cos(b) < 0);
@@ -800,6 +875,24 @@
   });
   light();
 
+  // the light on the metal follows the tilt, as what a polished thing
+  // reflects moves twice as far as it is turned. Eased toward the tilt as
+  // the card itself is (.cc-flip), and back to none, where the front is what
+  // it was drawn as
+  let toward = [0, 0], gleaming = 0;
+  const there = () => gleam[0] === toward[0] && gleam[1] === toward[1];
+  function follow() {
+    gleaming = 0;
+    const d = toward.map((v, i) => v - gleam[i]);
+    gleam = dist(d[0], d[1]) < 0.004 ? toward : gleam.map((v, i) => v + d[i] * 0.22);
+    paint(0);
+    if (!there()) gleaming = requestAnimationFrame(follow);
+  }
+  function lean(x, y) {
+    toward = [2 * Math.sin(y * D), -2 * Math.sin(x * D)];
+    if (!gleaming && !there()) gleaming = requestAnimationFrame(follow);
+  }
+
   // tilt under a mouse, the light following it
   stage.addEventListener("pointermove", (e) => {
     if (still.matches || !mouse.matches || e.pointerType !== "mouse") return;
@@ -810,10 +903,9 @@
     ty = px * 9;
     card.style.setProperty("--rx", `${tx.toFixed(2)}deg`);
     card.style.setProperty("--ry", `${ty.toFixed(2)}deg`);
-    card.style.setProperty("--mx", `${((px + 1) * 50).toFixed(1)}%`);
-    card.style.setProperty("--my", `${((py + 1) * 50).toFixed(1)}%`);
     rest(false);
     card.classList.add("cc-lit");
+    lean(tx, ty);
     light();
   });
   stage.addEventListener("pointerleave", () => {
@@ -823,6 +915,7 @@
     card.style.removeProperty("--ry");
     card.classList.remove("cc-lit");
     rest(true);
+    lean(0, 0);
     light();
   });
 

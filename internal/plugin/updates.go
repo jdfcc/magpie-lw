@@ -135,6 +135,10 @@ const (
 	updateEvery = time.Hour
 	// bunEvery is how often magpie looks for a newer Bun
 	bunEvery = 6 * time.Hour
+	// roundLasts is how long one look and the updates it makes may take:
+	// they are made one at a time, and a slow download holds nothing else
+	// up any more
+	roundLasts = 30 * time.Minute
 	// keepUpdated is how many updates magpie remembers making
 	keepUpdated = 20
 )
@@ -299,6 +303,7 @@ func CheckUpdates(ctx context.Context) (Updates, error) {
 			names = append(names, Name(e.Spec))
 		}
 	}
+	es, gits = silentLast(es), silentLast(gits)
 	start := time.Now()
 	latest := map[string]NPM{}
 	if len(names) > 0 {
@@ -313,7 +318,8 @@ func CheckUpdates(ctx context.Context) (Updates, error) {
 	var errs []error
 	// the plugins updated, whose providers alone are listed again
 	var updated []string
-	// the updates held while the plugins answer requests (UpdateWaits);
+	// the updates held while the plugins answer requests (UpdateWaits),
+	// and those whose install failed, which keep how long they waited;
 	// every other plugin looked at has none held now
 	holds := map[string]bool{}
 	defer func() {
@@ -339,6 +345,9 @@ func CheckUpdates(ctx context.Context) (Updates, error) {
 		if err != nil {
 			unknown[e.Spec] = true
 		}
+		if errors.As(err, new(*hostQuiet)) {
+			log.Printf("the plugin %s isn't looked at this round: %s", e.Spec, err)
+		}
 		if err != nil || !GitBehind(e.Spec, head) {
 			continue
 		}
@@ -352,6 +361,7 @@ func CheckUpdates(ctx context.Context) (Updates, error) {
 			continue
 		}
 		if err := reinstallGit(ctx, e.Spec); err != nil {
+			holds[e.Spec] = true
 			errs = append(errs, err)
 			log.Printf("updating the plugin %s: %s", e.Spec, err)
 			waiting = append(waiting, w)
@@ -390,6 +400,7 @@ func CheckUpdates(ctx context.Context) (Updates, error) {
 			continue
 		}
 		if err := installNewest(ctx, pkg, now); err != nil {
+			holds[e.Spec] = true
 			errs = append(errs, err)
 			log.Printf("updating the plugin %s: %s", pkg, err)
 			waiting = append(waiting, Waiting{Spec: e.Spec, Package: pkg, Version: have, Latest: now})
@@ -448,7 +459,7 @@ func CheckUpdates(ctx context.Context) (Updates, error) {
 func InstallMissing(ctx context.Context) (int, error) {
 	var errs []error
 	var made []string
-	for _, e := range Load().Plugins {
+	for _, e := range silentLast(Load().Plugins) {
 		if IsPath(e.Spec) || Installed(e.Spec) != "" {
 			continue
 		}
@@ -476,6 +487,7 @@ func InstallMissing(ctx context.Context) (int, error) {
 // Each look, and magpie's start, asks the malware advisories of every
 // npm plugin at its version installed first (CheckInstalled).
 func KeepUpdated(ctx context.Context) {
+	sweepFetches()
 	lookForMalware(ctx)
 	t := time.NewTimer(30 * time.Second)
 	defer t.Stop()
@@ -486,7 +498,7 @@ func KeepUpdated(ctx context.Context) {
 		case <-t.C:
 		}
 		if len(Load().Plugins) > 0 {
-			cctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+			cctx, cancel := context.WithTimeout(OneRound(ctx), roundLasts)
 			if n, err := InstallMissing(cctx); n > 0 || err != nil {
 				log.Printf("installed %d missing plugins again: %v", n, err)
 			}
@@ -558,8 +570,16 @@ var checkEach = 15 * time.Second
 // Upgrade. What npm says is kept, as Info keeps it, and the updates found
 // for the reader (someone else's, or pinned) wait for them as the
 // background look's do, putting the dot on Plugins.
+//
+// The malware advisories are asked beside npm, not before it: with neither
+// answering, the reader waited for the one's whole time and then the
+// other's.
 func CheckNow(ctx context.Context, only ...string) VersionChecks {
-	lookForMalware(ctx)
+	looked := make(chan struct{})
+	go func() {
+		defer close(looked)
+		lookForMalware(ctx)
+	}()
 	es := Load().Plugins
 	if len(only) > 0 {
 		es = slices.DeleteFunc(slices.Clone(es), func(e Entry) bool { return !slices.Contains(only, e.Spec) })
@@ -642,6 +662,13 @@ func CheckNow(ctx context.Context, only ...string) VersionChecks {
 		}(&out[i])
 	}
 	wg.Wait()
+	<-looked
+	// one flagged just now was turned off meanwhile
+	for _, e := range Load().Plugins {
+		if i := slices.IndexFunc(out, func(c VersionCheck) bool { return c.Spec == e.Spec }); i >= 0 {
+			out[i].Off, out[i].Auto = e.Off, AutoUpdates(e)
+		}
+	}
 	now := time.Now().UTC().Truncate(time.Second)
 
 	// the updates found wait for the reader, as the background look's do;
@@ -738,7 +765,7 @@ func whyNot(err error) string {
 	switch {
 	case errors.As(err, &le):
 		return le.c.Why
-	case errors.Is(err, errUnanswered):
+	case errors.Is(err, errUnanswered), errors.As(err, new(*hostQuiet)):
 		return "offline"
 	case errors.Is(err, errNotFound):
 		return "missing"

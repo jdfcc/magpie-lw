@@ -236,7 +236,10 @@ func (s *Server) alphaSearchAsked(w http.ResponseWriter, r *http.Request, body [
 			who = "OpenAI (" + on.AccountShown(on.Account.User) + "): "
 		}
 		ctx := on.Via(r.Context())
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.url, bytes.NewReader(withModel(body, model)))
+		// the level Codex may name beside the search, within the calling
+		// key's (key_levels.go)
+		asked := s.namedWithinKeyLevels(r.Context(), body, on, model)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.url, bytes.NewReader(withModel(asked, model)))
 		if err != nil {
 			errs = append(errs, who+err.Error())
 			continue
@@ -245,6 +248,10 @@ func (s *Server) alphaSearchAsked(w http.ResponseWriter, r *http.Request, body [
 			if codexHeader(k) {
 				req.Header[k] = vs
 			}
+		}
+		if on.Account != nil {
+			// the model searched on, as the body names it
+			provider.CodexTurnModelHeader(req.Header, req.URL.Path, model)
 		}
 		if on.Account == nil {
 			// a relay is asked as Codex asks it: its originator, and its

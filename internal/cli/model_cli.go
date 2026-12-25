@@ -2,7 +2,6 @@ package cli
 
 import (
 	"cmp"
-	"fmt"
 	"maps"
 	"slices"
 	"strconv"
@@ -12,6 +11,7 @@ import (
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 // A model's name and reasoning levels, from the terminal: magpie model.
@@ -490,10 +490,11 @@ func modelPrice(args []string) error {
 			fmt.Println(faint.Render("  · a price you gave is not usable and is ignored"))
 		default:
 			from := "what its provider lists, else its maker's on models.dev"
-			_, listed := p.ListPrice(model)
-			_, made := provider.MakerPrice(model)
 			st := settings.Load()
-			if _, same := provider.SamePriceIn(st, p.ID, model); same && !listed && !made {
+			_, listed, _ := p.Pricer().Prices(st, model)
+			_, made := provider.MakerPrice(model)
+			_, said := provider.SaidBeforeDated(st, p.ID, model)
+			if _, same := provider.SamePriceIn(st, p.ID, model); same && !listed && (!made || said) {
 				from = "the maker's price of " + provider.SameAsIn(st, p.ID, model) + " on models.dev, which you said it is the same as"
 			} else if p.RemotePriced(model) {
 				from = "what the other magpie counts it at"

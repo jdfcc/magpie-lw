@@ -65,9 +65,16 @@
   // usemagpie.ai for a session: the API, a token, the viewer and the
   // capabilities. The frame says hello to its parent, which answers with
   // the session, again when the token is renewed; it relays the room's
-  // socket too ({type: "live"}). Only the parent is heard.
+  // socket too ({type: "live"}). Only the parent is heard. Comments on a
+  // link use the same port: {type: "mode", on}, "pins" and "reveal" come in
+  // from the link's page, "compose", "placed", "hover", "drag-box" and
+  // "escape" go out, all as the shell has them.
   var ST = "artifact-share", session = null, sessionWait = [], fromShare = null, onSharedServer = null;
-  var waitsSession = C.shared && window.parent !== window && !!(C.caps.db || C.caps.room || C.caps.user || C.caps.endpoints || C.caps.server);
+  // linked: a shared copy in a frame, its link's page's or one the page
+  // made. It says hello even when it needs no session, since the link's page
+  // may take comments on it.
+  var linked = !!C.shared && window.parent !== window;
+  var waitsSession = linked && !!(C.caps.db || C.caps.room || C.caps.user || C.caps.endpoints || C.caps.server || C.caps.sample || C.caps.reads);
   function adopt(s) {
     if (!s || typeof s.api !== "string" || typeof s.token !== "string" || !s.viewer || typeof s.viewer !== "object") return;
     C.api = s.api;
@@ -76,8 +83,8 @@
     session = s;
     if (!first) return;
     var caps = s.caps && typeof s.caps === "object" ? s.caps : {};
-    C.caps = Object.assign({}, C.caps, { db: caps.db, room: caps.room, user: caps.user, endpoints: caps.endpoints, server: caps.server });
-    ["db", "room", "user", "endpoints", "server"].forEach(function (k) { if (!C.caps[k]) delete C.caps[k]; });
+    C.caps = Object.assign({}, C.caps, { db: caps.db, room: caps.room, user: caps.user, endpoints: caps.endpoints, server: caps.server, sample: caps.sample, reads: caps.reads });
+    ["db", "room", "user", "endpoints", "server", "sample", "reads"].forEach(function (k) { if (!C.caps[k]) delete C.caps[k]; });
     C.viewer = { id: typeof s.viewer.id === "string" ? s.viewer.id : "", name: typeof s.viewer.name === "string" ? s.viewer.name : "", owner: !!s.viewer.owner, guest: !!s.viewer.guest };
     level = LEVELS[s.viewer.level] != null ? LEVELS[s.viewer.level] : LEVELS.view;
     served.db = !!C.caps.db;
@@ -86,6 +93,9 @@
     served.room = !!C.caps.room && !!C.viewer.id;
     served.endpoints = !!C.caps.endpoints;
     served.server = !!C.caps.server;
+    served.sample = !!C.caps.sample && !!s.sampleEnabled;
+    served.reads = !!C.caps.reads;
+    syncReadsAliases();
     whoAmI();
     sessionWait.splice(0).forEach(function (f) { f(); });
   }
@@ -101,7 +111,7 @@
   // it, so a page navigated to in this window never gets the session. It
   // leaves the address before the page's own scripts read it.
   var shareKey = "";
-  if (waitsSession) {
+  if (linked) {
     var km = /(^#|&)magpie-share=([A-Za-z0-9_-]+)&?/.exec(location.hash);
     if (km) {
       shareKey = km[2];
@@ -122,9 +132,15 @@
         var d = e.data;
         if (!d || d.magpie !== ST) return;
         if (d.type === "session") adopt(d);
+        else if (d.type === "theme") {
+          var th = d.theme === "dark" || d.theme === "light" ? d.theme : "";
+          if (th) document.documentElement.dataset.theme = th;
+          else delete document.documentElement.dataset.theme;
+        }
         else if (d.type === "live" && fromShare && d.msg && typeof d.msg === "object") fromShare(d.msg);
+        else pinsFromLink(d);
       };
-      window.parent.postMessage({ magpie: ST, type: "hello", key: shareKey }, "*", [ch.port2]);
+      window.parent.postMessage({ magpie: ST, type: "hello", key: shareKey, picks: true }, "*", [ch.port2]);
     } catch (e) {}
   }
   function toLink(m) {
@@ -132,8 +148,11 @@
     try { sharePort.postMessage(Object.assign({ magpie: ST }, m)); } catch (e) { return false; }
     return true;
   }
-  if (waitsSession) {
+  // One that needs no session says hello only with a key: without one it is
+  // a page the first led to, and the answer would be the first again.
+  if (waitsSession || shareKey) {
     window.addEventListener("pagehide", function () { toLink({ type: "bye" }); });
+    window.addEventListener("pageshow", function (e) { if (e.persisted) sayHello(); });
     sayHello();
   }
   var freeze = Object.freeze;
@@ -265,23 +284,74 @@
       else location.reload();
     }, 30);
   }
+  // stream hears an artifact's events, each a JSON object, at path until it
+  // is closed: got has each, up every opening (again: after a loss, so what
+  // came meanwhile is asked for), down each loss. It is a WebSocket: a
+  // browser keeps six other connections to a host, for all its tabs
+  // together, and an EventSource holds one of them. That one is for where
+  // no WebSocket gets through (pageStream in the gateway's
+  // artifacts_stream.go). runtime.js and shell.js have the same function.
+  function stream(path, got, up, down) {
+    var conn, timer = 0, wait = 1000, socket = false, lost = false, over = false;
+    function address() {
+      var u = new URL(C.api + path, location.href);
+      u.searchParams.set("t", C.token);
+      return u;
+    }
+    function hear(e) {
+      var m;
+      try { m = JSON.parse(e.data); } catch (_) { return; }
+      if (m && typeof m === "object") got(m);
+    }
+    function opened() {
+      var again = lost;
+      lost = false;
+      wait = 1000;
+      if (up) up(again);
+    }
+    function gone() {
+      if (over) return;
+      lost = true;
+      if (down) down();
+      timer = setTimeout(dial, wait);
+      wait = Math.min(wait * 2, 10000);
+    }
+    function dial() {
+      var u = address();
+      u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
+      try { conn = new WebSocket(u.href); } catch (_) { return events(); }
+      conn.onopen = function () { socket = true; opened(); };
+      conn.onmessage = hear;
+      // one that has opened here will again: it is magpie that is away
+      conn.onclose = function () { if (socket) gone(); else events(); };
+    }
+    function events() {
+      if (over) return;
+      if (typeof EventSource !== "function") return gone();
+      lost = true;
+      conn = new EventSource(address().href);
+      conn.onopen = opened;
+      conn.onmessage = hear;
+      conn.onerror = function () { conn.close(); gone(); };
+    }
+    dial();
+    return { close: function () { over = true; clearTimeout(timer); if (conn) conn.close(); } };
+  }
   function connect() {
     // a shared copy hears its writes on the room's socket (live)
     if (C.shared) return;
-    if (source || !(listeners.size || follows) || typeof EventSource !== "function") return;
-    source = new EventSource(C.api + "/events?t=" + encodeURIComponent(C.token) + (follows ? "&v=" + version : ""));
-    source.onmessage = function (e) {
-      var m;
-      try { m = JSON.parse(e.data); } catch (_) { return; }
+    if (source || !(listeners.size || follows)) return;
+    // v: magpie tells a version newer than it on opening, so one that came
+    // while the stream was down is heard too
+    source = stream("/events" + (follows ? "?v=" + version : ""), function (m) {
       if (m.version) return newer(+m.version);
       heard(m.paths || null);
-    };
-    source.onopen = function () {
-      if (poll) { clearInterval(poll); poll = null; heard(null); }
-    };
-    source.onerror = function () {
+    }, function (again) {
+      if (poll) { clearInterval(poll); poll = null; }
+      if (again) heard(null);
+    }, function () {
       if (!poll) poll = setInterval(function () { heard(null); }, 30000);
-    };
+    });
   }
   function disconnect() {
     if (listeners.size || follows) return;
@@ -303,10 +373,12 @@
     else if (typeof reportError === "function") reportError(e);
     else setTimeout(function () { throw e; }, 0);
   }
-  // listener: reads one at a time, again when asked mid-read
+  // listener: reads one at a time, again when asked mid-read, with write-storm
+  // detection (>50 refreshes/sec warns once per burst and debounces to 50ms)
   function reader(read, error) {
     var l = { busy: false, again: false, dead: false };
-    l.refresh = function () {
+    var winStart = 0, winCount = 0, stormWarned = false, stormTimer = 0;
+    function runRead() {
       if (l.dead) return;
       if (l.busy) { l.again = true; return; }
       l.busy = true;
@@ -322,8 +394,105 @@
         disconnect();
         fail(error, e);
       });
+    }
+    l.refresh = function () {
+      if (l.dead) return;
+      var now = Date.now();
+      if (now - winStart >= 1000) { winStart = now; winCount = 0; stormWarned = false; }
+      winCount++;
+      if (winCount > 50) {
+        if (!stormWarned) {
+          stormWarned = true;
+          try { console.warn("db.onSnapshot: high-frequency refresh storm detected (>50/sec); throttling listener"); } catch (e) {}
+        }
+        if (!stormTimer) {
+          stormTimer = setTimeout(function () { stormTimer = 0; runRead(); }, 50);
+        }
+        return;
+      }
+      runRead();
     };
     return l;
+  }
+
+  // -- offline db write queue (IndexedDB with in-memory fallback) ---------
+  var dbOfflineQueue = [], dbFlushing = false, dbIDBName = "magpie-dbq-" + (C.id || "local");
+  function openQueueIDB() {
+    return new Promise(function (resolve) {
+      try {
+        if (typeof indexedDB === "undefined" || !indexedDB || !indexedDB.open) return resolve(null);
+        var req = indexedDB.open(dbIDBName, 1);
+        req.onupgradeneeded = function () {
+          if (!req.result.objectStoreNames.contains("ops")) req.result.createObjectStore("ops", { keyPath: "qid", autoIncrement: true });
+        };
+        req.onsuccess = function () { resolve(req.result); };
+        req.onerror = function () { resolve(null); };
+      } catch (e) { resolve(null); }
+    });
+  }
+  function persistOfflineQueue() {
+    openQueueIDB().then(function (idb) {
+      if (!idb) return;
+      try {
+        var tx = idb.transaction("ops", "readwrite"), st = tx.objectStore("ops");
+        st.clear();
+        dbOfflineQueue.forEach(function (item) { st.add(item); });
+      } catch (e) {}
+    });
+  }
+  function enqueueOfflineDB(op, body) {
+    if (dbOfflineQueue.length >= 200) throw dbError("limit_reached", "offline write queue is full (200 ops)");
+    dbOfflineQueue.push({ op: op, body: body, at: Date.now() });
+    pendingDocs.set(body.path, (pendingDocs.get(body.path) || 0) + 1);
+    persistOfflineQueue();
+  }
+  function flushOfflineDB() {
+    if (dbFlushing || !dbOfflineQueue.length) return Promise.resolve({ flushed: 0, remaining: dbOfflineQueue.length });
+    dbFlushing = true;
+    var flushed = 0;
+    function step() {
+      if (!dbOfflineQueue.length) {
+        dbFlushing = false;
+        persistOfflineQueue();
+        return Promise.resolve({ flushed: flushed, remaining: 0 });
+      }
+      var next = dbOfflineQueue[0];
+      return call(next.op, next.body).then(function () {
+        dbOfflineQueue.shift();
+        flushed++;
+        var p = next.body.path;
+        var n = (pendingDocs.get(p) || 1) - 1;
+        if (n > 0) pendingDocs.set(p, n); else pendingDocs.delete(p);
+        heard([p]);
+        return step();
+      }, function (err) {
+        dbFlushing = false;
+        persistOfflineQueue();
+        if (err && err.code === "unavailable") return { flushed: flushed, remaining: dbOfflineQueue.length };
+        throw err;
+      });
+    }
+    return step();
+  }
+  if (typeof window !== "undefined" && window.addEventListener) {
+    window.addEventListener("online", function () { flushOfflineDB().catch(function () {}); });
+    openQueueIDB().then(function (idb) {
+      if (!idb) return;
+      try {
+        var req = idb.transaction("ops", "readonly").objectStore("ops").getAll();
+        req.onsuccess = function () {
+          var rows = Array.isArray(req.result) ? req.result : [];
+          if (!rows.length) return;
+          rows.forEach(function (r) {
+            if (r && r.op && r.body && r.body.path) {
+              dbOfflineQueue.push({ op: r.op, body: r.body, at: r.at || Date.now() });
+              pendingDocs.set(r.body.path, (pendingDocs.get(r.body.path) || 0) + 1);
+            }
+          });
+          if (typeof navigator === "undefined" || navigator.onLine !== false) flushOfflineDB().catch(function () {});
+        };
+      } catch (e) {}
+    });
   }
 
   // -- refs ---------------------------------------------------------------
@@ -342,7 +511,7 @@
     var id = path.slice(path.lastIndexOf("/") + 1);
     var self;
     var optimistic = new Set();
-    function write(op, data) {
+    function write(op, data, opts) {
       if (op !== "delete" && (data === null || typeof data !== "object" || Array.isArray(data))) {
         return Promise.reject(dbError("invalid_argument", "a document's body is a JSON object"));
       }
@@ -351,7 +520,17 @@
         try { body.data = JSON.parse(JSON.stringify(data)); } catch (e) { return Promise.reject(dbError("transform_error", e.message)); }
       }
       optimistic.forEach(function (f) { f(op, body.data); });
-      return written(path, call(op, body)).then(function () {});
+      var wantQueue = !!(opts && opts.offlineQueue);
+      if (wantQueue && typeof navigator !== "undefined" && navigator.onLine === false) {
+        try { enqueueOfflineDB(op, body); return Promise.resolve(); } catch (e) { return Promise.reject(e); }
+      }
+      return written(path, call(op, body)).then(function () {}, function (e) {
+        if (e && e.code === "unavailable" && (wantQueue || (typeof navigator !== "undefined" && navigator.onLine === false))) {
+          enqueueOfflineDB(op, body);
+          return;
+        }
+        throw e;
+      });
     }
     self = {
       id: id,
@@ -359,9 +538,9 @@
       get: function () {
         return call("get", { path: path }).then(function (j) { return docSnap(id, j.doc, false); });
       },
-      set: function (data) { return write("set", data); },
-      update: function (data) { return write("update", data); },
-      delete: function () { return write("delete"); },
+      set: function (data, opts) { return write("set", data, opts); },
+      update: function (data, opts) { return write("update", data, opts); },
+      delete: function (opts) { return write("delete", undefined, opts); },
       acquire: function (o) {
         o = o || {};
         return call("acquire", { path: path, holder: String(o.holder == null ? "" : o.holder), ttlMs: o.ttlMs | 0, data: o.data || {} })
@@ -466,8 +645,23 @@
       if (lim !== undefined && (typeof lim !== "number" || lim !== Math.floor(lim) || lim < 1 || lim > 1000)) {
         return Promise.reject(dbError("invalid_argument", "a limit is 1 to 1000"));
       }
-      return call("query", { collection: coll, where: q.where, orderBy: o.field || "", desc: !!o.desc, limit: lim || 0 }).then(function (j) { return j.docs; });
+      return call("query", { collection: coll, where: q.where, orderBy: o.field || "", desc: !!o.desc, limit: lim || 0, startAfter: q.startAfter || "" }).then(function (j) { return j.docs; });
     }
+    Object.defineProperties(self, {
+      startAfter: {
+        value: function (docOrId) {
+          var id = docOrId && typeof docOrId === "object" && typeof docOrId.id === "string" ? docOrId.id : String(docOrId || "");
+          return query(coll, Object.assign({}, q, { startAfter: id }));
+        },
+        enumerable: false,
+      },
+      count: {
+        value: function () {
+          return call("count", { collection: coll, where: q.where }).then(function (j) { return Number(j && j.count) || 0; });
+        },
+        enumerable: false,
+      },
+    });
     return self;
   }
   function querySnap(docs, changes) {
@@ -478,19 +672,115 @@
   function collRef(path) {
     checkPath(path, false);
     var q = query(path, { where: [], orderBy: [] });
-    return freeze(Object.assign({}, q, {
+    var obj = Object.assign({}, q, {
       path: path,
       doc: function (id) { return docRef(path + "/" + (id === undefined ? newId() : checkSegs(id))); },
       add: function (data) {
         var ref = docRef(path + "/" + newId());
         return ref.set(data).then(function () { return ref; });
       },
-    }));
+    });
+    Object.defineProperties(obj, {
+      startAfter: { value: q.startAfter, enumerable: false },
+      count: { value: q.count, enumerable: false },
+    });
+    return freeze(obj);
   }
-  var db = freeze({
+  var FieldValue = freeze({
+    increment: function (n) {
+      if (typeof n !== "number" || !isFinite(n)) throw new TypeError("FieldValue.increment requires a finite number");
+      return freeze({ __magpie_op__: "increment", by: n });
+    },
+    arrayUnion: function () {
+      return freeze({ __magpie_op__: "arrayUnion", elements: Array.prototype.slice.call(arguments) });
+    },
+    arrayRemove: function () {
+      return freeze({ __magpie_op__: "arrayRemove", elements: Array.prototype.slice.call(arguments) });
+    },
+    serverTimestamp: function () { return freeze({ __magpie_op__: "serverTimestamp" }); },
+    deleteField: function () { return freeze({ __magpie_op__: "delete" }); },
+  });
+  function refPathOf(ref) {
+    if (!ref || typeof ref.path !== "string") throw new TypeError("expected a document reference");
+    return checkPath(ref.path, true);
+  }
+  function clonePlainDoc(data) {
+    if (data === null || typeof data !== "object" || Array.isArray(data)) {
+      throw dbError("invalid_argument", "a document's body is a JSON object");
+    }
+    try { return JSON.parse(JSON.stringify(data)); } catch (e) { throw dbError("transform_error", e.message); }
+  }
+  function writeBatch() {
+    var ops = [], committed = false;
+    function push(op, ref, data) {
+      if (committed) throw dbError("invalid_argument", "batch has already been committed");
+      var p = refPathOf(ref);
+      if (op !== "delete") ops.push({ op: op, path: p, data: clonePlainDoc(data) });
+      else ops.push({ op: "delete", path: p });
+      return batchObj;
+    }
+    var batchObj = freeze({
+      set: function (ref, data) { return push("set", ref, data); },
+      update: function (ref, data) { return push("update", ref, data); },
+      delete: function (ref) { return push("delete", ref); },
+      commit: function () {
+        if (committed) return Promise.reject(dbError("invalid_argument", "batch has already been committed"));
+        committed = true;
+        if (!ops.length) return Promise.resolve();
+        var paths = ops.map(function (o) { return o.path; });
+        return call("batch", { ops: ops }).then(function () { heard(paths); });
+      },
+    });
+    return batchObj;
+  }
+  function runTransaction(updateFn, opts) {
+    if (typeof updateFn !== "function") return Promise.reject(new TypeError("runTransaction takes a function"));
+    var maxAttempts = Math.min(10, Math.max(1, (opts && opts.maxAttempts) || 5));
+    function attempt(n) {
+      var reads = new Map(), ops = [];
+      var tx = freeze({
+        get: function (ref) {
+          var p = refPathOf(ref);
+          var id = p.slice(p.lastIndexOf("/") + 1);
+          return call("get", { path: p }).then(function (j) {
+            var d = j && j.doc;
+            if (!reads.has(p)) reads.set(p, { path: p, exists: !!d, version: d ? Number(d.version) || 0 : 0 });
+            return docSnap(id, d, false);
+          });
+        },
+        set: function (ref, data) { ops.push({ op: "set", path: refPathOf(ref), data: clonePlainDoc(data) }); return tx; },
+        update: function (ref, data) { ops.push({ op: "update", path: refPathOf(ref), data: clonePlainDoc(data) }); return tx; },
+        delete: function (ref) { ops.push({ op: "delete", path: refPathOf(ref) }); return tx; },
+      });
+      return Promise.resolve().then(function () { return updateFn(tx); }).then(function (result) {
+        var readList = Array.from(reads.values());
+        if (!readList.length && !ops.length) return result;
+        var paths = ops.map(function (o) { return o.path; });
+        return call("commit_tx", { reads: readList, ops: ops }).then(function () {
+          if (paths.length) heard(paths);
+          return result;
+        }, function (err) {
+          if ((err && (err.code === "aborted" || err.code === "conflict")) && n < maxAttempts) {
+            return new Promise(function (res) { setTimeout(res, 15 * n + Math.floor(Math.random() * 20)); }).then(function () { return attempt(n + 1); });
+          }
+          throw err;
+        });
+      });
+    }
+    return attempt(1);
+  }
+  var dbObj = {
     doc: function (p) { return docRef(checkPath(p, true)); },
     collection: function (p) { return collRef(checkPath(p, false)); },
+  };
+  Object.defineProperties(dbObj, {
+    pendingCount: { value: function () { return dbOfflineQueue.length; }, enumerable: false },
+    flush: { value: flushOfflineDB, enumerable: false },
+    FieldValue: { value: FieldValue, enumerable: false },
+    writeBatch: { value: writeBatch, enumerable: false },
+    runTransaction: { value: runTransaction, enumerable: false },
   });
+  var db = freeze(dbObj);
 
   // -- user ---------------------------------------------------------------
   // on this computer the viewer is the artifact's owner, with no name or
@@ -548,6 +838,35 @@
       return freeze(out);
     });
   }
+  function sharedSearch(query, familiar) {
+    return whenSession(4000).then(function () {
+      if (!C.api || !C.token) return freeze([]);
+      var attempt = function (retried) {
+        var tok = C.token;
+        return fetch(C.api + "/search", {
+          method: "POST",
+          body: JSON.stringify({ t: tok, query: query, familiar: !!familiar }),
+          headers: { "Content-Type": "text/plain" },
+          cache: "no-store",
+        }).then(function (r) {
+          if (r.status === 401 && !retried) return renewed(tok).then(function (ok) { return ok ? attempt(true) : null; });
+          return r.ok ? r.json() : null;
+        });
+      };
+      return attempt(false).then(function (j) {
+        var rows = j && Array.isArray(j.users) ? j.users : [];
+        var out = [];
+        for (var i = 0; i < rows.length; i++) {
+          var u = rows[i];
+          if (!u || typeof u.id !== "string" || !u.id) continue;
+          var one = profile(u.id, typeof u.name === "string" ? u.name : "", !!u.guest, null);
+          profileCache.set(u.id, one);
+          out.push(one);
+        }
+        return freeze(out);
+      }, function () { return freeze([]); });
+    });
+  }
   var user = freeze({
     isOwner: function () { return Promise.resolve(me.isOwner); },
     canEdit: function () { return Promise.resolve(me.canEdit); },
@@ -576,8 +895,13 @@
       });
       return Promise.resolve(freeze(out));
     },
-    // hits always have a name, and no one here has one to give
-    search: function (query, opts) { return Promise.resolve(freeze([])); },
+    search: function (query, opts) {
+      if (!C.caps.user || !scoped("profile")) return Promise.resolve(freeze([]));
+      var q = typeof query === "string" ? query : "";
+      if (Array.from(q).length > 100) return Promise.resolve(freeze([]));
+      if (!C.shared) return Promise.resolve(freeze([]));
+      return sharedSearch(q, !!(opts && typeof opts === "object" && opts.familiar === true));
+    },
   });
 
   // -- artifact -----------------------------------------------------------
@@ -673,14 +997,66 @@
     if (e && e.code === "conflict") reload();
     throw e;
   }
+  function serializeLiveDoc() {
+    var clone = document.documentElement.cloneNode(true);
+    var rm = clone.querySelectorAll("artifact-local, [data-artifact-local], style[data-magpie-sync], [data-magpie-trace-ui]");
+    for (var i = 0; i < rm.length; i++) rm[i].remove();
+    var scripts = clone.querySelectorAll("script");
+    for (var j = 0; j < scripts.length; j++) {
+      var t = scripts[j].textContent || "";
+      if (t.indexOf("window.claude && window.claude.use") >= 0) scripts[j].remove();
+    }
+    return "<!doctype html>\n" + clone.outerHTML;
+  }
   var artifactNS = {
     publish: publish,
-    edit: function () { return Promise.reject(artifactError("not_granted", "a page here changes itself with publish")); },
+    edit: function (spec) {
+      if (!arguments.length || spec == null) return Promise.reject(artifactError("not_granted", "a page here changes itself with publish"));
+      if (!mayPublish) return Promise.reject(artifactError("not_granted", "the artifact declares artifact with publish: false"));
+      var edits = Array.isArray(spec) ? spec : (spec && Array.isArray(spec.edits) ? spec.edits : null);
+      if (!edits || !edits.length) return Promise.reject(artifactError("invalid_content", "edit takes an array of {old_str, new_str, path?, replace_all?} patches"));
+      var body = { t: C.token, base: version, edits: edits };
+      if (spec && typeof spec.label === "string" && spec.label) body.label = spec.label;
+      inflight++;
+      return post("publish", body, artifactError, "upstream_error").then(function (j) {
+        mine.add(+j.version);
+        settled();
+        reload();
+        return freeze({ version: j.version });
+      }, function (e) {
+        settled();
+        return lost(e);
+      });
+    },
     sync: function (fn) {
       if (typeof fn !== "function") return Promise.reject(artifactError("transform_error", "sync takes a function"));
       if (!mayPublish) return Promise.resolve().then(function () { return fn(); }).then(function () { throw artifactError("not_granted", "the artifact declares artifact with publish: false"); });
+      var beforeRegions = {};
+      if (artifactKind === "live_doc") {
+        var rNodes = document.querySelectorAll("artifact-sync[id], [artifact-sync][id]");
+        for (var i = 0; i < rNodes.length; i++) {
+          var rid = rNodes[i].getAttribute("id");
+          if (rid) beforeRegions[rid] = rNodes[i].outerHTML;
+        }
+      }
       return Promise.resolve().then(function () { return fn(); }).then(function () {
-        if (artifactKind === "live_doc" || document.querySelector("artifact-sync, [artifact-sync]")) throw artifactError("invalid_content", "artifact-sync saves nothing: publish the page instead");
+        if (artifactKind === "live_doc") {
+          var edits = [];
+          var keys = Object.keys(beforeRegions);
+          for (var j = 0; j < keys.length; j++) {
+            var el = document.getElementById(keys[j]);
+            if (el && el.outerHTML !== beforeRegions[keys[j]]) {
+              edits.push({ old_str: beforeRegions[keys[j]], new_str: el.outerHTML });
+            }
+          }
+          if (edits.length > 0) {
+            return artifactNS.edit({ edits: edits, label: "sync" }).catch(function () {
+              return publish(serializeLiveDoc());
+            });
+          }
+          return publish(serializeLiveDoc());
+        }
+        if (document.querySelector("artifact-sync, [artifact-sync]")) throw artifactError("invalid_content", "artifact-sync saves nothing: publish the page instead");
       });
     },
     metadata: function (refs) {
@@ -729,9 +1105,33 @@
   if (served.artifact) {
     // claude.ai's elements for a sync no page here uses take no box
     var css = document.createElement("style");
+    css.setAttribute("data-magpie-sync", "1");
     css.textContent = "artifact-sync,artifact-local{display:contents}";
     (document.head || document.documentElement).appendChild(css);
     connect();
+  }
+  // Real-visit runtime error telemetry (local views only, capped at 10 beacons/session)
+  if (!C.shared && C.api && C.token && typeof addEventListener === "function") {
+    var telSent = 0;
+    var sendTel = function (kind, msg, src, line, col) {
+      if (telSent >= 10 || !msg) return;
+      telSent++;
+      try {
+        fetch(C.api + "/telemetry", {
+          method: "POST",
+          headers: { "Content-Type": "text/plain" },
+          body: JSON.stringify({ t: C.token, kind: kind, message: String(msg).slice(0, 1000), source: String(src || "").slice(0, 300), line: line | 0, col: col | 0, version: version | 0 }),
+          keepalive: true,
+        }).catch(function () {});
+      } catch (e) {}
+    };
+    addEventListener("error", function (ev) {
+      sendTel("error", (ev && ev.message) || (ev && ev.error && ev.error.message) || "Script error", ev && ev.filename, ev && ev.lineno, ev && ev.colno);
+    });
+    addEventListener("unhandledrejection", function (ev) {
+      var r = ev && ev.reason;
+      sendTel("unhandledrejection", (r && r.message) ? r.message : String(r || "Unhandled rejection"), "", 0, 0);
+    });
   }
 
   // -- assets -------------------------------------------------------------
@@ -1316,6 +1716,28 @@
     m.magpie = SH;
     try { window.parent.postMessage(m, C.origin); } catch (e) {}
   }
+  // what comment mode and the pins say goes to whoever shows them: the
+  // shell, or a shared copy's link page, which tells the page no comment's
+  // words and nobody's name: its scripts could read them.
+  function toPins(m) {
+    if (linked) toLink(m);
+    else toShell(m);
+  }
+  function setPins(list) {
+    cpins = Array.isArray(list) ? list.slice(0, 500) : [];
+    stale = true;
+    measured = 0;
+    if (!ca) place();
+  }
+  function reveal(path) {
+    var el = find(path);
+    if (el && el.scrollIntoView) el.scrollIntoView({ block: "center", behavior: "smooth" });
+  }
+  function pinsFromLink(d) {
+    if (d.type === "mode") setCMode(!!d.on);
+    else if (d.type === "pins") setPins(d.list);
+    else if (d.type === "reveal") reveal(d.path);
+  }
   function whenShell() {
     if (shellUp) return Promise.resolve(true);
     if (!framed) return Promise.resolve(false);
@@ -1368,20 +1790,110 @@
     var x = r.width ? (cx - r.left) / r.width : 0.5, y = r.height ? (cy - r.top) / r.height : 0.5;
     return { path: pathOf(e), x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) };
   }
-  // where each pin goes, in the frame's own coordinates
-  var placing = false;
+  // where each pin goes, in the frame's own coordinates: its point (x, y),
+  // and the corner (left, top) of the box it is drawn in, with the corner
+  // of the box that points back (tip). The box has its tip at the point
+  // where that covers no words, and stands beside the nearest ones else;
+  // where the page has no room for it, over as little of them as can be.
+  // It is kept as a distance from the point, so scrolling measures nothing;
+  // a page that changes is measured again, twice a second at most.
+  var PIN = 26, REACH = 120, placing = false, seats = {}, stale = true, measured = 0, again = 0;
+  function pointOf(p) {
+    var e = find(p.path), r = e && e.getBoundingClientRect();
+    return r && (r.width || r.height) ? { x: r.left + p.x * r.width, y: r.top + p.y * r.height, r: r } : null;
+  }
+  // the words within reach of any of the points, a box for each run of them
+  // on a line, about as tall as its letters
+  function wordsNear(points) {
+    var out = [], left = 20000, range = document.createRange();
+    function near(top, bottom) {
+      return points.some(function (p) { return p && bottom > p.y - REACH && top < p.y + REACH; });
+    }
+    function add(r) {
+      if (!r.width || !r.height || !near(r.top, r.bottom)) return;
+      var o = { l: r.left, r: r.right, t: r.top + r.height * 0.15, b: r.bottom - r.height * 0.15 }, was = out[out.length - 1];
+      if (was && Math.abs(was.t - o.t) < 3 && Math.abs(was.b - o.b) < 3 && o.l > was.l && o.l - was.r < 10) was.r = Math.max(was.r, o.r);
+      else out.push(o);
+    }
+    // 1 takes a node, 2 leaves it out with what is in it, 3 goes into it
+    var walk = document.createTreeWalker(document.body, 5, { acceptNode: function (n) {
+      if (--left < 0) return 2;
+      if (n.nodeType === 3) return /\S/.test(n.data) ? 1 : 3;
+      if (/^(script|style|template|noscript)$/i.test(n.tagName)) return 2;
+      var r = n.getBoundingClientRect();
+      if ((r.width || r.height) && !near(r.top, Math.max(r.bottom, r.top + (n.scrollHeight || 0)))) return 2;
+      return /^(input|textarea|select)$/i.test(n.tagName) ? 1 : 3;
+    } });
+    for (var n = walk.nextNode(); n; n = walk.nextNode()) {
+      if (n.nodeType === 1) { add(n.getBoundingClientRect()); continue; }
+      range.selectNodeContents(n);
+      [].forEach.call(range.getClientRects(), add);
+    }
+    return out;
+  }
+  function measure(points) {
+    var all = document.body && points.some(Boolean) ? wordsNear(points) : [], taken = [];
+    var doc = document.documentElement, sx = window.scrollX, sy = window.scrollY;
+    var tall = Math.max(doc.scrollHeight, window.innerHeight);
+    seats = {};
+    cpins.forEach(function (pin, i) {
+      var p = points[i];
+      if (!p) return;
+      // the page's own edges; what is off to its side is not to be found
+      var wide = p.x + sx <= doc.clientWidth ? doc.clientWidth : doc.scrollWidth;
+      var best = null, words = all.filter(function (o) { return o.b > p.y - REACH - 2 * PIN && o.t < p.y + REACH + 2 * PIN; });
+      function over(o, x, y) {
+        return Math.max(0, Math.min(o.r, x + PIN) - Math.max(o.l, x)) * Math.max(0, Math.min(o.b, y + PIN) - Math.max(o.t, y));
+      }
+      function offer(x, y, more) {
+        if (x + sx < 0 || x + sx + PIN > wide || y + sy < 0 || y + sy + PIN > tall) return;
+        var hid = 0, dx = Math.max(x - p.x, 0, p.x - x - PIN), dy = Math.max(y - p.y, 0, p.y - y - PIN);
+        words.forEach(function (o) { hid += over(o, x, y); });
+        taken.forEach(function (o) { hid += over(o, x, y); });
+        var cost = Math.sqrt(dx * dx + dy * dy) + more + (hid > 4 ? 1e5 + 10 * hid : 0);
+        if (!best || cost < best.cost) best = { cost: cost, x: x, y: y };
+      }
+      [[-4, 4 - PIN], [4 - PIN, 4 - PIN], [-4, -4], [4 - PIN, -4]].forEach(function (d) { offer(p.x + d[0], p.y + d[1], 0); });
+      words.forEach(function (o) {
+        var mid = (o.t + o.b) / 2;
+        if (o.r < p.r.left || o.l > p.r.right || mid < p.r.top || mid > p.r.bottom || Math.abs(mid - p.y) > REACH) return;
+        // beside a line rather than over or under it: it is that line's then
+        for (var k = 0; k < 3; k++) {
+          var by = 3 + k * (PIN + 2);
+          offer(k ? o.r + by : Math.min(o.r + by, wide - sx - PIN), mid - PIN / 2, 0);
+          offer(k ? o.l - by - PIN : Math.max(o.l - by - PIN, -sx), mid - PIN / 2, 0);
+        }
+        var x = Math.max(o.l, Math.min(p.x - PIN / 2, o.r - PIN));
+        offer(x, o.t - 1 - PIN, 60);
+        offer(x, o.b + 1, 60);
+      });
+      if (!best) best = { x: Math.max(-sx, Math.min(p.x - 4, wide - sx - PIN)), y: Math.max(-sy, p.y + 4 - PIN) };
+      taken.push({ l: best.x, r: best.x + PIN, t: best.y, b: best.y + PIN });
+      seats[pin.id] = { x: best.x - p.x, y: best.y - p.y, tip: (p.y < best.y + PIN / 2 - 1 ? "t" : "b") + (p.x > best.x + PIN / 2 ? "r" : "l") };
+    });
+  }
   function place() {
     if (placing) return;
     placing = true;
     requestAnimationFrame(function () {
       placing = false;
-      var map = {};
-      cpins.forEach(function (p) {
-        var e = find(p.path), r = e && e.getBoundingClientRect();
-        map[p.id] = r && (r.width || r.height) ? { x: r.left + p.x * r.width, y: r.top + p.y * r.height } : null;
+      var map = {}, points = cpins.map(pointOf), now = Date.now();
+      if (stale && now - measured >= 500) {
+        stale = false;
+        measured = now;
+        measure(points);
+      } else if (stale && !again) again = setTimeout(function () { again = 0; place(); }, 500 - (now - measured));
+      cpins.forEach(function (p, i) {
+        var at = points[i], s = seats[p.id];
+        map[p.id] = at && s ? { x: at.x, y: at.y, left: at.x + s.x, top: at.y + s.y, tip: s.tip } : at && { x: at.x, y: at.y };
       });
-      toShell({ type: "placed", map: map });
+      toPins({ type: "placed", map: map });
     });
+  }
+  // the page isn't as it was measured
+  function moved() {
+    stale = true;
+    if (cpins.length) place();
   }
   function setCMode(on, byKey) {
     var changed = cmode !== on;
@@ -1401,7 +1913,7 @@
     } else if (!on && cstyle) {
       cstyle.remove();
       cstyle = null;
-      toShell({ type: "hover", rect: null });
+      toPins({ type: "hover", rect: null });
     }
   }
   if (framed) {
@@ -1428,6 +1940,9 @@
         case "print":
           try { window.print(); } catch (e) {}
           break;
+        case "trace-inspect":
+          setTraceInspect(!!d.on);
+          break;
         case "hot-snapshot":
           handleHotSnapshot(d);
           break;
@@ -1447,12 +1962,10 @@
           setCMode(!!d.on, d.byKey);
           break;
         case "pins":
-          cpins = Array.isArray(d.list) ? d.list.slice(0, 500) : [];
-          if (!ca) place();
+          setPins(d.list);
           break;
         case "reveal":
-          var el = find(d.path);
-          if (el && el.scrollIntoView) el.scrollIntoView({ block: "center", behavior: "smooth" });
+          reveal(d.path);
           break;
         case "ca-threads":
           caThreads = Array.isArray(d.threads) ? d.threads : [];
@@ -1666,7 +2179,8 @@
         toShell({ type: "find-result", total: 0, current: 0 });
       }
     }
-
+  }
+  if (framed || linked) {
     // comment mode: a click on the page is a comment there, or drag >=12px for an area box
     var drag = null, suppressClick = false;
     var swallow = function (e) {
@@ -1688,10 +2202,10 @@
       if (!drag.moved && Math.hypot(dx, dy) >= 12) {
         drag.moved = true;
         hovered = null;
-        toShell({ type: "hover", rect: null });
+        toPins({ type: "hover", rect: null });
       }
       if (drag.moved) {
-        toShell({ type: "drag-box", rect: { x: Math.min(drag.sx, drag.x), y: Math.min(drag.sy, drag.y), w: Math.abs(dx), h: Math.abs(dy) } });
+        toPins({ type: "drag-box", rect: { x: Math.min(drag.sx, drag.x), y: Math.min(drag.sy, drag.y), w: Math.abs(dx), h: Math.abs(dy) } });
       }
     }, true);
     window.addEventListener("pointerup", function (e) {
@@ -1701,7 +2215,7 @@
       var d = drag;
       drag = null;
       if (!d || !d.moved) return;
-      toShell({ type: "drag-box", rect: null });
+      toPins({ type: "drag-box", rect: null });
       var x = Math.min(d.sx, e.clientX), y = Math.min(d.sy, e.clientY);
       var w = Math.abs(e.clientX - d.sx), h = Math.abs(e.clientY - d.sy);
       var cx = x + w / 2, cy = y + h / 2;
@@ -1713,7 +2227,7 @@
       anc.h = Math.min(1, Math.max(0.01, h / (tr.height || 1)));
       suppressClick = true;
       setTimeout(function () { suppressClick = false; }, 100);
-      toShell({ type: "compose", anchor: anc, at: { x: x + w, y: y + h }, label: labelOf(tgt), quote: quoteIn(tgt) });
+      toPins({ type: "compose", anchor: anc, at: { x: x + w, y: y + h }, label: labelOf(tgt), quote: quoteIn(tgt) });
     }, true);
     ["mousedown", "mouseup", "dblclick", "auxclick", "submit"].forEach(function (k) { window.addEventListener(k, swallow, true); });
     window.addEventListener("click", function (e) {
@@ -1723,7 +2237,7 @@
       if (suppressClick) { suppressClick = false; return; }
       var tgt = targetOf(e.target);
       if (!tgt) return;
-      toShell({ type: "compose", anchor: anchorAt(tgt, e.clientX, e.clientY), at: { x: e.clientX, y: e.clientY }, label: labelOf(tgt), quote: quoteIn(tgt) });
+      toPins({ type: "compose", anchor: anchorAt(tgt, e.clientX, e.clientY), at: { x: e.clientX, y: e.clientY }, label: labelOf(tgt), quote: quoteIn(tgt) });
     }, true);
     var hovered = null;
     window.addEventListener("mousemove", function (e) {
@@ -1732,17 +2246,18 @@
       if (tgt === hovered) return;
       hovered = tgt;
       var r = tgt && tgt !== document.body && tgt.getBoundingClientRect();
-      toShell({ type: "hover", rect: r ? { x: r.left, y: r.top, w: r.width, h: r.height } : null });
+      toPins({ type: "hover", rect: r ? { x: r.left, y: r.top, w: r.width, h: r.height } : null });
     }, true);
     window.addEventListener("keydown", function (e) {
-      if (e.key === "Escape" && (cmode || Object.keys(swait).length || dstate === "starting" || Object.keys(pwait).length || Object.keys(desktopWait).length || Object.keys(mwait).some(function (k) { return mwait[k].asks; }))) toShell({ type: "escape" });
+      if (e.key === "Escape" && (cmode || Object.keys(swait).length || dstate === "starting" || Object.keys(pwait).length || Object.keys(desktopWait).length || Object.keys(mwait).some(function (k) { return mwait[k].asks; }))) toPins({ type: "escape" });
     }, true);
-    window.addEventListener("scroll", function () { if (ca && caPlacedMap) caSchedulePlaced(); else if (cpins.length) place(); if (cmode && !ca && hovered) { hovered = null; toShell({ type: "hover", rect: null }); } }, true);
-    window.addEventListener("resize", function () { if (ca && caPlacedMap) caSchedulePlaced(); else if (cpins.length) place(); });
+    window.addEventListener("scroll", function () { if (ca && caPlacedMap) caSchedulePlaced(); else if (cpins.length) place(); if (cmode && !ca && hovered) { hovered = null; toPins({ type: "hover", rect: null }); } }, true);
+    window.addEventListener("resize", function () { if (ca && caPlacedMap) caSchedulePlaced(); else moved(); });
+    window.addEventListener("load", moved, true); // a picture's too
     var hello = function () {
-      toShell({ type: "hello", follows: follows, devices: declaredDevices, desktop: !!served.desktop });
+      if (framed) toShell({ type: "hello", follows: follows, devices: declaredDevices, desktop: !!served.desktop });
       if (typeof MutationObserver === "function") {
-        new MutationObserver(function () { if (cpins.length) place(); }).observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
+        new MutationObserver(moved).observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
       }
     };
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", hello);
@@ -2571,7 +3086,7 @@
   // manifest names. The shell, at magpie's origin, asks the viewer about
   // each server once and makes the calls with its own token; this keeps
   // the page's cache, its watches and their polling.
-  var MAN = (C.caps.mcp && Array.isArray(C.caps.mcp.servers) ? C.caps.mcp.servers : []).filter(function (s) { return s && typeof s.server === "string"; });
+  var MAN = [].concat(C.caps.mcp && C.caps.mcp.servers || [], C.caps.mcp && C.caps.mcp.artifactServers || []).filter(function (s) { return s && typeof s.server === "string"; });
   var mgrant = {}, mwait = {}, mreq = 0, mnotes = {}, mcache = {}, mflights = {}, mwatches = {}, mwatchN = 0;
   var MDENIALS = { not_in_manifest: 1, needs_reauth: 1, server_not_connected: 1, blocked_by_policy: 1, approval_required: 1 };
   var MREPLY = 130000, MWEEK = 604800000, MGC = 300000, MFLOOR = 30000, MWATCHES = 64, MINPUT = 1 << 20;
@@ -2928,7 +3443,33 @@
       return freeze(h);
     });
   }
-  var mcp = freeze({ callTool: callTool, watchTool: watchTool, invalidate: invalidate, listTools: listTools, server: serverOf, describeTool: describeTool });
+  function listResources(server) {
+    if (typeof server !== "string" || !server) return Promise.reject(mErr("bad_request", "server is a string"));
+    return viaMcp({ op: "list_resources", server: server, ask: true }).then(function (j) { return deepFreeze((j && j.result) || {}); });
+  }
+  function readResource(server, uri) {
+    if (typeof server !== "string" || !server || typeof uri !== "string" || !uri) return Promise.reject(mErr("bad_request", "server and uri are strings"));
+    return viaMcp({ op: "read_resource", server: server, uri: uri, ask: true }).then(function (j) { return deepFreeze((j && j.result) || {}); });
+  }
+  function listPrompts(server) {
+    if (typeof server !== "string" || !server) return Promise.reject(mErr("bad_request", "server is a string"));
+    return viaMcp({ op: "list_prompts", server: server, ask: true }).then(function (j) { return deepFreeze((j && j.result) || {}); });
+  }
+  function getPrompt(server, name, args) {
+    if (typeof server !== "string" || !server || typeof name !== "string" || !name) return Promise.reject(mErr("bad_request", "server and prompt name are strings"));
+    return viaMcp({ op: "get_prompt", server: server, prompt: name, input: args || {}, ask: true }).then(function (j) { return deepFreeze((j && j.result) || {}); });
+  }
+  var mcpObj = {
+    callTool: callTool, watchTool: watchTool, invalidate: invalidate,
+    listTools: listTools, server: serverOf, describeTool: describeTool,
+  };
+  Object.defineProperties(mcpObj, {
+    listResources: { value: listResources, enumerable: false },
+    readResource: { value: readResource, enumerable: false },
+    listPrompts: { value: listPrompts, enumerable: false },
+    getPrompt: { value: getPrompt, enumerable: false },
+  });
+  var mcp = freeze(mcpObj);
 
   // -- files --------------------------------------------------------------
   // The files of the folder the page's version names. The shell, at
@@ -3060,7 +3601,7 @@
     : [];
   var cAsks = served.comments && !composerOnly;
   var anyDevice = declaredDevices.length > 0 && framed;
-  var asksViewer = served.dictation || served.mcp || served.files || cAsks || served.paste || anyDevice || (served.network && netOrigins.length > 0) || served.desktop;
+  var asksViewer = served.dictation || served.call || served.mcp || served.files || cAsks || served.paste || anyDevice || (served.network && netOrigins.length > 0) || served.desktop;
   function mState(server) {
     if (!served.mcp || !shellUp) return "unavailable";
     if (server === null) {
@@ -3136,6 +3677,7 @@
         return viaShell("perms", {
           serves: {
             dictation: !!served.dictation,
+            call: !!served.call,
             paste: !!served.paste,
             devices: declaredDevices.slice(),
             mcp: !!served.mcp,
@@ -3982,7 +4524,9 @@
 
   // -- reads --------------------------------------------------------------
   var readsAliases = new Set();
-  (function () {
+  function syncReadsAliases() {
+    if (!readsAliases) readsAliases = new Set();
+    readsAliases.clear();
     var rc = C.caps.reads;
     if (!rc || typeof rc !== "object") return;
     if (Array.isArray(rc.aliases)) rc.aliases.forEach(function (a) { if (typeof a === "string" && a) readsAliases.add(a); });
@@ -3990,10 +4534,18 @@
       if (Array.isArray(rc.sources)) rc.sources.forEach(function (it) { if (it && typeof it.alias === "string" && it.alias) readsAliases.add(it.alias); });
       else Object.keys(rc.sources).forEach(function (k) { if (k) readsAliases.add(k); });
     }
-  })();
+  }
+  syncReadsAliases();
   var readsStreams = new Map(); // alias -> { es, poll, listeners: Set }
   function readsCall(alias, op, body) {
-    return post("reads", Object.assign({ t: C.token, alias: alias, op: op }, body), dbError, "unavailable");
+    var t = C.token;
+    return post("reads", Object.assign({ t: t, alias: alias, op: op }, body), dbError, "unavailable").catch(function (e) {
+      if (e.code !== "expired" || !C.shared) throw e;
+      return renewed(t).then(function () {
+        if (C.token === t) throw dbError("unavailable", "the page's session ended");
+        return post("reads", Object.assign({ t: C.token, alias: alias, op: op }, body), dbError, "unavailable");
+      });
+    });
   }
   function readsListen(alias, l, error) {
     var entry = readsStreams.get(alias);
@@ -4003,12 +4555,9 @@
       var notify = function (paths) {
         entry.listeners.forEach(function (x) { if (!paths || x.touches(paths)) x.refresh(); });
       };
-      if (typeof EventSource === "function" && !C.shared) {
-        entry.es = new EventSource(C.api + "/reads/events?t=" + encodeURIComponent(C.token) + "&alias=" + encodeURIComponent(alias));
-        entry.es.onmessage = function (e) {
-          var m;
-          try { m = JSON.parse(e.data); } catch (_) { return; }
-          if (m && m.error) {
+      if (!C.shared) {
+        entry.es = stream("/reads/events?alias=" + encodeURIComponent(alias), function (m) {
+          if (m.error) {
             var err = dbError(m.error.code || "unavailable", m.error.message || "source unavailable");
             Array.from(entry.listeners).forEach(function (x) {
               x.dead = true;
@@ -4017,10 +4566,13 @@
             });
             return;
           }
-          notify(Array.isArray(m && m.paths) ? m.paths : null);
-        };
-        entry.es.onopen = function () { if (entry.poll) { clearInterval(entry.poll); entry.poll = null; notify(null); } };
-        entry.es.onerror = function () { if (!entry.poll) entry.poll = setInterval(function () { notify(null); }, 30000); };
+          notify(Array.isArray(m.paths) ? m.paths : null);
+        }, function (again) {
+          if (entry.poll) { clearInterval(entry.poll); entry.poll = null; }
+          if (again) notify(null);
+        }, function () {
+          if (!entry.poll) entry.poll = setInterval(function () { notify(null); }, 30000);
+        });
       } else {
         entry.poll = setInterval(function () { notify(null); }, 5000);
       }
@@ -4136,19 +4688,23 @@
   // -- embed --------------------------------------------------------------
   var embedCfg = (C.caps.embed && typeof C.caps.embed === "object") ? C.caps.embed : {};
   var embedPins = Array.isArray(embedCfg.pins) ? embedCfg.pins.filter(function (p) { return p && typeof p === "object" && typeof p.path === "string"; }) : [];
-  var embedBase = (C.home || (C.api || "").replace(/[^/]+\/_api$/, "")).replace(/[^/]+\/$/, "");
+  var embedBase = C.home
+    ? (/\/a\/$/.test(C.home) ? C.home : C.home.replace(/[^/]+\/$/, ""))
+    : (C.api || "").replace(/[^/]+\/_api$/, "");
   var embedSelfId = C.id || "";
   var embedChain = [];
   var embedDepth = 0;
+  var embedChildInput = null;
   try {
     var wn = JSON.parse(String(window.name || "{}"));
     if (wn && Array.isArray(wn.__magpie_embed_chain)) embedChain = wn.__magpie_embed_chain;
     if (wn && typeof wn.__magpie_embed_depth === "number") embedDepth = wn.__magpie_embed_depth;
+    if (wn && wn.__magpie_embed_input !== undefined) embedChildInput = deepFreeze(wn.__magpie_embed_input);
   } catch (e) {}
-  var embedRefRe = /(?:^|\/a\/)([a-z2-7]{26})(?:@(\d+))?(?:\/|$)/;
+  var embedRefRe = /(?:^|\/a\/)([a-z2-7]{26}|[a-z2-7]{16})(?:@(\d+))?(?:\/|$)/;
   function parseEmbedRef(raw) {
     if (typeof raw !== "string") return null;
-    var s = raw.trim();
+    var s = raw.split("#")[0].split("?")[0].trim();
     var m = embedRefRe.exec(s);
     if (!m) return null;
     return { id: m[1], version: m[2] ? Number(m[2]) : 0 };
@@ -4163,16 +4719,163 @@
     return base + ref.id + (ref.version > 0 ? "@" + ref.version : "") + "/";
   }
   var embedInputFns = new Set();
-  var embedChildInput = null;
+  var embedChildTakes = { scrolls: false, drags: false };
+  var inEmbedFrame = embedDepth > 0;
+  if (window.parent !== window) {
+    window.addEventListener("message", function (e) {
+      if (e.source !== window.parent || !e.data || typeof e.data !== "object") return;
+      if (e.data.__frame_embed_init && typeof e.data.__frame_embed_init === "object") {
+        var init = e.data.__frame_embed_init;
+        inEmbedFrame = true;
+        if (typeof init.depth === "number") embedDepth = init.depth;
+        if (Array.isArray(init.chain)) embedChain = init.chain;
+        if (init.takes && typeof init.takes === "object") {
+          embedChildTakes.scrolls = !!init.takes.scrolls;
+          embedChildTakes.drags = !!init.takes.drags;
+        }
+        if (init.input !== undefined) {
+          embedChildInput = deepFreeze(init.input);
+          embedInputFns.forEach(function (fn) { try { fn(embedChildInput); } catch (x) { fail(null, x); } });
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(e.data, "__frame_embed_input")) {
+        inEmbedFrame = true;
+        embedChildInput = e.data.__frame_embed_input === undefined ? null : deepFreeze(e.data.__frame_embed_input);
+        embedInputFns.forEach(function (fn) { try { fn(embedChildInput); } catch (x) { fail(null, x); } });
+      }
+      if (e.data.__frame_embed_takes && typeof e.data.__frame_embed_takes === "object") {
+        inEmbedFrame = true;
+        embedChildTakes.scrolls = !!e.data.__frame_embed_takes.scrolls;
+        embedChildTakes.drags = !!e.data.__frame_embed_takes.drags;
+      }
+    });
+    window.addEventListener("keydown", function (e) {
+      if (!inEmbedFrame || !e || typeof e.key !== "string") return;
+      if (e.key === "Escape" || e.metaKey || e.ctrlKey) {
+        try { window.parent.postMessage({ __frame_embed_key: e.key }, "*"); } catch (_) {}
+      }
+    });
+    window.addEventListener("wheel", function (e) {
+      if (!inEmbedFrame || (!embedChildTakes.scrolls && !e.ctrlKey)) return;
+      var w = Math.max(1, window.innerWidth || 1), h = Math.max(1, window.innerHeight || 1);
+      var payload = { x: e.clientX / w, y: e.clientY / h, deltaX: e.deltaX, deltaY: e.deltaY };
+      try { window.parent.postMessage(e.ctrlKey ? { __frame_embed_zoom: payload } : { __frame_embed_pan: payload }, "*"); } catch (_) {}
+    }, { passive: true });
+    try { window.parent.postMessage({ __frame_embed_hello: true }, "*"); } catch (_) {}
+  }
+  var EMBED_MAX_LIVE = 16;
+  var embedLivePool = [];
+  function embedPoolAdd(entry) {
+    var idx = embedLivePool.indexOf(entry);
+    if (idx >= 0) embedLivePool.splice(idx, 1);
+    embedLivePool.push(entry);
+    while (embedLivePool.length > EMBED_MAX_LIVE) {
+      var oldest = embedLivePool.shift();
+      if (oldest && oldest !== entry && typeof oldest.park === "function") oldest.park();
+    }
+  }
+  function embedPoolRemove(entry) {
+    var idx = embedLivePool.indexOf(entry);
+    if (idx >= 0) embedLivePool.splice(idx, 1);
+  }
+  var embedPicRoots = new WeakMap();
+  var embedPicFrames = new Map();
+  var embedPicOffscreen = new Set();
+  var embedPicIO = null;
+  function embedEnsurePicIO() {
+    if (embedPicIO || typeof IntersectionObserver !== "function") return embedPicIO;
+    embedPicIO = new IntersectionObserver(function (entries) {
+      for (var i = 0; i < entries.length; i++) {
+        var el = entries[i].target;
+        var fr = embedPicFrames.get(el);
+        embedPicOffscreen.delete(el);
+        if (!fr) continue;
+        var sr = embedPicRoots.get(el);
+        if (entries[i].isIntersecting) {
+          if (sr && !fr.parentNode) sr.appendChild(fr);
+        } else if (fr.parentNode) {
+          embedPicOffscreen.add(el);
+        }
+      }
+      if (embedPicOffscreen.size > 12) {
+        var excess = Array.from(embedPicOffscreen).slice(0, embedPicOffscreen.size - 12);
+        for (var j = 0; j < excess.length; j++) {
+          embedPicOffscreen.delete(excess[j]);
+          var oldFr = embedPicFrames.get(excess[j]);
+          if (oldFr && oldFr.parentNode) oldFr.remove();
+        }
+      }
+    }, { rootMargin: "200px" });
+    return embedPicIO;
+  }
+  function embedPicture(el, linkOrId) {
+    var ref = typeof linkOrId === "string" ? parseEmbedRef(linkOrId) : null;
+    if (!(el instanceof HTMLElement) || !ref) {
+      var err = new TypeError("picture needs an element and an artifact's link or id.");
+      err.code = "invalid";
+      return Promise.reject(err);
+    }
+    if (embedIsCyclic(ref.id)) {
+      var cerr = new TypeError("picture cannot embed a cyclic artifact.");
+      cerr.code = "invalid";
+      return Promise.reject(cerr);
+    }
+    var sr = embedPicRoots.get(el) || el.shadowRoot;
+    if (!sr) {
+      try { sr = el.attachShadow({ mode: "open" }); } catch (e) {
+        var serr = new TypeError("picture needs an element of its own, with no shadow root.");
+        serr.code = "invalid";
+        return Promise.reject(serr);
+      }
+    }
+    embedPicRoots.set(el, sr);
+    var st = document.createElement("style");
+    st.textContent = ":host{display:block;position:relative;overflow:hidden;min-height:150px}iframe{position:absolute;inset:0;width:100%;height:100%;border:0;border-radius:inherit;pointer-events:none;color-scheme:light}";
+    sr.replaceChildren(st, document.createElement("slot"));
+    var fr = document.createElement("iframe");
+    fr.setAttribute("sandbox", "allow-scripts");
+    fr.inert = true;
+    fr.referrerPolicy = "no-referrer";
+    fr.title = el.title || "Artifact preview";
+    fr.name = JSON.stringify({ __magpie_embed_depth: embedDepth + 1, __magpie_embed_chain: embedChain.concat(embedSelfId ? [embedSelfId] : []), __magpie_embed_picture: true });
+    fr.src = embedURL(ref) + "#picture_" + ref.id;
+    embedPicFrames.set(el, fr);
+    var io = embedEnsurePicIO();
+    if (io) {
+      io.unobserve(el);
+      io.observe(el);
+    } else {
+      sr.appendChild(fr);
+    }
+    return Promise.resolve(freeze({
+      remove: function () {
+        if (embedPicFrames.get(el) === fr) {
+          embedPicFrames.delete(el);
+          embedPicOffscreen.delete(el);
+          if (embedPicIO) embedPicIO.unobserve(el);
+          fr.remove();
+          st.remove();
+        }
+      },
+    }));
+  }
   function embedRender(el, target) {
     if (!(el instanceof HTMLElement)) {
       var err = new TypeError("render needs an element.");
       err.code = "invalid";
       return Promise.reject(err);
     }
-    var status = { status: "loading" }, statusFns = new Set(), msgFns = new Set(), keyFns = new Set();
+    var status = { status: "loading" }, statusFns = new Set(), msgFns = new Set(), keyFns = new Set(), zoomFns = new Set(), msgBuf = [];
     var root = el.shadowRoot || el.attachShadow({ mode: "open" });
-    var iframe = null, gone = false;
+    var iframe = null, chipEl = null, gone = false, curRefKey = "", takesSpec = null, zoomEnabled = true, lastInput;
+    var poolEntry = {
+      park: function () {
+        if (gone || !iframe) return;
+        iframe.remove();
+        iframe = null;
+        setStatus("fallback", "over_cap");
+      },
+    };
     function setStatus(st, reason) {
       status = reason ? { status: st, reason: reason } : { status: st };
       statusFns.forEach(function (fn) { try { fn(Object.assign({}, status)); } catch (e) { fail(null, e); } });
@@ -4181,64 +4884,205 @@
       if (typeof t === "string") return t;
       if (t && typeof t === "object") {
         if (typeof t.slug === "string") return t.slug;
-        if (t.input && typeof t.input.slug === "string") return t.input.slug;
+        if (typeof t.id === "string") return t.id;
+        if (typeof t.url === "string") return t.url;
+        if (t.input && typeof t.input === "object") {
+          if (typeof t.input.slug === "string") return t.input.slug;
+          if (typeof t.input.id === "string") return t.input.id;
+          if (typeof t.input.url === "string") return t.input.url;
+        }
       }
       return "";
     }
+    function extractInput(t) {
+      if (!t || typeof t !== "object") return undefined;
+      if (t.input && typeof t.input === "object") return t.input;
+      if (t.data !== undefined) return t.data;
+      return undefined;
+    }
+    function sendTakes() {
+      if (iframe && iframe.contentWindow && takesSpec) {
+        try { iframe.contentWindow.postMessage({ __frame_embed_takes: takesSpec }, "*"); } catch (_) {}
+      }
+    }
+    function sendInput(val) {
+      if (iframe && iframe.contentWindow && val !== undefined) {
+        try { iframe.contentWindow.postMessage({ __frame_embed_input: val }, "*"); } catch (_) {}
+      }
+    }
     function onWinMsg(e) {
       if (!iframe || e.source !== iframe.contentWindow || !e.data || typeof e.data !== "object") return;
+      if (e.data.__frame_embed_hello === true) {
+        try {
+          iframe.contentWindow.postMessage({
+            __frame_embed_init: {
+              depth: embedDepth + 1,
+              chain: embedChain.concat(embedSelfId ? [embedSelfId] : []),
+              input: lastInput,
+              takes: takesSpec,
+            },
+          }, "*");
+        } catch (_) {}
+      }
       if (typeof e.data.__frame_embed_emit === "string") {
         try {
           var parsed = JSON.parse(e.data.__frame_embed_emit);
-          msgFns.forEach(function (fn) { try { fn(parsed); } catch (x) { fail(null, x); } });
+          if (msgFns.size === 0) {
+            if (msgBuf.length < 64) msgBuf.push(parsed);
+          } else {
+            msgFns.forEach(function (fn) { try { fn(parsed); } catch (x) { fail(null, x); } });
+          }
         } catch (x) {}
       }
       if (e.data.__frame_embed_child && typeof e.data.__frame_embed_child.height === "number" && e.data.__frame_embed_child.height > 0) {
         iframe.style.height = Math.ceil(e.data.__frame_embed_child.height) + "px";
       }
+      if (typeof e.data.__frame_embed_key === "string") {
+        var k = e.data.__frame_embed_key;
+        keyFns.forEach(function (fn) { try { fn(k); } catch (x) { fail(null, x); } });
+      }
+      if (e.data.__frame_embed_zoom || e.data.__frame_embed_pan) {
+        var isZoom = !!e.data.__frame_embed_zoom;
+        var zp = e.data.__frame_embed_zoom || e.data.__frame_embed_pan;
+        if (zoomEnabled && zp && typeof zp === "object" && !el.closest("[inert]")) {
+          var rect = iframe.getBoundingClientRect();
+          try {
+            el.dispatchEvent(new WheelEvent("wheel", {
+              bubbles: true, cancelable: true, composed: true,
+              ctrlKey: isZoom,
+              deltaX: Number(zp.deltaX) || 0,
+              deltaY: Number(zp.deltaY) || 0,
+              clientX: rect.left + (Number(zp.x) || 0) * rect.width,
+              clientY: rect.top + (Number(zp.y) || 0) * rect.height,
+            }));
+          } catch (_) {}
+          var zEv = freeze({ type: isZoom ? "zoom" : "pan", x: Number(zp.x) || 0, y: Number(zp.y) || 0, deltaX: Number(zp.deltaX) || 0, deltaY: Number(zp.deltaY) || 0 });
+          zoomFns.forEach(function (fn) { try { fn(zEv); } catch (x) { fail(null, x); } });
+        }
+      }
+      if (e.data.__frame_embed_drag !== undefined) {
+        var dEv = freeze({ type: "drag", detail: e.data.__frame_embed_drag });
+        zoomFns.forEach(function (fn) { try { fn(dEv); } catch (x) { fail(null, x); } });
+      }
+      if (e.data.__frame_embed_status && typeof e.data.__frame_embed_status === "object") {
+        var st = e.data.__frame_embed_status.status;
+        var rsn = typeof e.data.__frame_embed_status.reason === "string" ? e.data.__frame_embed_status.reason : undefined;
+        if (st === "blocked" || st === "fallback" || st === "live" || st === "loading") {
+          if (st === "blocked" && rsn !== "needs_allow") iframe.style.height = "0px";
+          setStatus(st, rsn);
+        }
+      }
     }
     window.addEventListener("message", onWinMsg);
+    function renderChip(spec) {
+      if (chipEl) { chipEl.remove(); chipEl = null; }
+      if (!spec || spec === false) return;
+      var label = typeof spec === "string" ? spec : (spec.label || spec.title || "");
+      var href = typeof spec === "object" && typeof spec.href === "string" ? spec.href : "";
+      if (!label && !href) return;
+      var node = href ? document.createElement("a") : document.createElement("div");
+      node.className = "mp-embed-chip";
+      node.textContent = label || "Open";
+      if (href && /^https?:|^\/a\//i.test(href)) {
+        node.href = href;
+        node.target = "_blank";
+        node.rel = "noreferrer";
+      }
+      node.style.cssText = "position:absolute;top:8px;right:8px;z-index:2;padding:3px 9px;border-radius:999px;font:500 11px/1.4 system-ui,sans-serif;background:rgba(15,23,42,.78);color:#f8fafc;text-decoration:none;backdrop-filter:blur(6px)";
+      if (root.host && getComputedStyle(root.host).position === "static") root.host.style.position = "relative";
+      chipEl = node;
+      root.appendChild(node);
+    }
     function mount(t) {
       if (gone) return;
       var raw = extractTarget(t);
       var ref = parseEmbedRef(raw);
+      var nextInput = extractInput(t);
       if (!ref) {
+        embedPoolRemove(poolEntry);
         root.textContent = "";
+        iframe = null;
+        chipEl = null;
+        curRefKey = "";
         setStatus("fallback", "failed");
         return;
       }
       if (embedIsCyclic(ref.id)) {
+        embedPoolRemove(poolEntry);
         root.textContent = "";
+        iframe = null;
+        chipEl = null;
+        curRefKey = "";
         setStatus("fallback", "nested");
         return;
       }
+      var refKey = ref.id + "@" + ref.version;
+      if (iframe && curRefKey === refKey && status.status === "live") {
+        lastInput = nextInput;
+        sendInput(nextInput);
+        return;
+      }
+      curRefKey = refKey;
+      lastInput = nextInput;
       setStatus("loading");
       var fr = document.createElement("iframe");
       fr.setAttribute("sandbox", "allow-scripts allow-forms allow-modals allow-popups");
       fr.referrerPolicy = "no-referrer";
       fr.title = el.title || "Embedded artifact";
       fr.style.cssText = "display:block;width:100%;min-height:240px;height:100%;border:0;border-radius:10px";
-      fr.name = JSON.stringify({ __magpie_embed_depth: embedDepth + 1, __magpie_embed_chain: embedChain.concat(embedSelfId ? [embedSelfId] : []) });
-      fr.addEventListener("load", function () { if (!gone && iframe === fr) setStatus("live"); });
+      var frameMeta = { __magpie_embed_depth: embedDepth + 1, __magpie_embed_chain: embedChain.concat(embedSelfId ? [embedSelfId] : []) };
+      if (nextInput !== undefined) frameMeta.__magpie_embed_input = nextInput;
+      fr.name = JSON.stringify(frameMeta);
+      fr.addEventListener("load", function () {
+        if (!gone && iframe === fr) {
+          setStatus("live");
+          sendTakes();
+          sendInput(lastInput);
+        }
+      });
       fr.addEventListener("error", function () { if (!gone && iframe === fr) setStatus("fallback", "failed"); });
       fr.src = embedURL(ref);
       iframe = fr;
-      root.replaceChildren(fr);
+      if (chipEl) root.replaceChildren(fr, chipEl);
+      else root.replaceChildren(fr);
+      embedPoolAdd(poolEntry);
     }
     mount(target);
     return Promise.resolve(freeze({
       get status() { return status.status; },
       onStatus: function (fn) { statusFns.add(fn); try { fn(Object.assign({}, status)); } catch (e) { fail(null, e); } return function () { statusFns.delete(fn); }; },
-      onMessage: function (fn) { msgFns.add(fn); return function () { msgFns.delete(fn); }; },
+      onMessage: function (fn) {
+        msgFns.add(fn);
+        if (msgBuf.length) {
+          var pending = msgBuf.splice(0);
+          for (var i = 0; i < pending.length; i++) {
+            try { fn(pending[i]); } catch (x) { fail(null, x); }
+          }
+        }
+        return function () { msgFns.delete(fn); };
+      },
       onKey: function (fn) { keyFns.add(fn); return function () { keyFns.delete(fn); }; },
-      takes: function () {},
-      chip: function () {},
-      zooms: function () {},
+      takes: function (spec) {
+        if (spec && typeof spec === "object") {
+          takesSpec = { scrolls: !!spec.scrolls, drags: !!spec.drags };
+          sendTakes();
+        }
+      },
+      chip: function (spec) { renderChip(spec); },
+      zooms: function (arg) {
+        if (typeof arg === "boolean") { zoomEnabled = arg; return; }
+        if (typeof arg === "function") {
+          zoomFns.add(arg);
+          return function () { zoomFns.delete(arg); };
+        }
+      },
       update: function (next) { mount(next); },
       remove: function () {
         gone = true;
+        embedPoolRemove(poolEntry);
         window.removeEventListener("message", onWinMsg);
         if (iframe) { iframe.remove(); iframe = null; }
+        if (chipEl) { chipEl.remove(); chipEl = null; }
         root.textContent = "";
       },
     }));
@@ -4246,6 +5090,7 @@
   var embed = freeze({
     list: function () { return Promise.resolve(deepFreeze(embedPins.map(function (p) { return Object.assign({}, p); }))); },
     render: embedRender,
+    picture: embedPicture,
     input: function () { return embedChildInput; },
     onInput: function (fn) { embedInputFns.add(fn); return function () { embedInputFns.delete(fn); }; },
     fit: function (h) {
@@ -4392,19 +5237,16 @@
   }
   function sessConnect() {
     if (sessES || sessPoll || !sessSubs.size) return;
-    if (typeof EventSource === "function" && !C.shared) {
-      sessES = new EventSource(C.api + "/session/events?t=" + encodeURIComponent(C.token));
-      sessES.onmessage = function (e) {
-        var m;
-        try { m = JSON.parse(e.data); } catch (_) { return; }
-        if (m && Array.isArray(m.messages)) sessDeliver(m.messages, m.problem);
-      };
-      sessES.onerror = function () {
-        if (!sessPoll) sessPoll = setInterval(sessFetchAll, 15000);
-      };
-      sessES.onopen = function () {
+    if (!C.shared) {
+      // magpie tells every message on opening, so none that came while the
+      // stream was down is missed
+      sessES = stream("/session/events", function (m) {
+        if (Array.isArray(m.messages)) sessDeliver(m.messages, m.problem);
+      }, function () {
         if (sessPoll) { clearInterval(sessPoll); sessPoll = null; }
-      };
+      }, function () {
+        if (!sessPoll) sessPoll = setInterval(sessFetchAll, 15000);
+      });
     } else {
       sessFetchAll();
       sessPoll = setInterval(sessFetchAll, 3000);
@@ -4460,6 +5302,7 @@
   });
 
   // -- trace --------------------------------------------------------------
+  var setTraceInspect = function () {};
   var trace = (function makeTrace() {
     var SYM_PLACES = Symbol.for("claude.places");
     var SYM_TRACED = Symbol.for("claude.traced");
@@ -4620,6 +5463,66 @@
       }
       return out;
     };
+    var traceTip = null, traceStyle = null, traceMove = null;
+    setTraceInspect = function (on) {
+      var root = document.documentElement;
+      if (!root) return;
+      if (!on) {
+        root.removeAttribute("data-inspecting");
+        if (traceMove) { document.removeEventListener("pointermove", traceMove, true); traceMove = null; }
+        if (traceStyle) { traceStyle.remove(); traceStyle = null; }
+        if (traceTip) { traceTip.remove(); traceTip = null; }
+        return;
+      }
+      root.setAttribute("data-inspecting", "1");
+      if (!traceStyle) {
+        traceStyle = document.createElement("style");
+        traceStyle.setAttribute("data-magpie-trace-ui", "1");
+        traceStyle.textContent = "[data-path],[data-trace-from],[data-trace-writes],[data-trace-label]{outline:1.5px dashed #0a84ff!important;outline-offset:2px!important;cursor:help!important}#__magpie_trace_tip{position:fixed;z-index:2147483647;pointer-events:none;max-width:340px;padding:8px 10px;border-radius:8px;background:rgba(18,20,24,.94);color:#f5f7fa;font:11.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;box-shadow:0 8px 24px rgba(0,0,0,.35);white-space:pre-wrap;word-break:break-word;display:none}";
+        (document.head || root).appendChild(traceStyle);
+      }
+      if (!traceTip) {
+        traceTip = document.createElement("div");
+        traceTip.id = "__magpie_trace_tip";
+        traceTip.setAttribute("data-magpie-trace-ui", "1");
+        (document.body || root).appendChild(traceTip);
+      }
+      if (!traceMove) {
+        traceMove = function (ev) {
+          if (!traceTip) return;
+          var cur = ev.target, hit = null;
+          while (cur && cur.nodeType === 1) {
+            if (cur.trace || (cur.hasAttribute && (cur.hasAttribute("data-path") || cur.hasAttribute("data-trace-from") || cur.hasAttribute("data-trace-writes") || cur.hasAttribute("data-trace-label")))) {
+              hit = cur;
+              break;
+            }
+            cur = cur.parentElement;
+          }
+          if (!hit) { traceTip.style.display = "none"; return; }
+          var info = {};
+          if (hit.trace && typeof hit.trace.toJSON === "function") {
+            try { info = hit.trace.toJSON(); } catch (_) {}
+          }
+          ["data-path", "data-field", "data-trace-label", "data-trace-from", "data-trace-writes"].forEach(function (attr) {
+            var val = hit.getAttribute && hit.getAttribute(attr);
+            if (val != null && info[attr] === undefined) info[attr] = val;
+          });
+          var lines = [];
+          if (info.label || info["data-trace-label"]) lines.push("label: " + (info.label || info["data-trace-label"]));
+          if (info.path || info["data-path"]) lines.push("path: " + (info.path || info["data-path"]) + (info.field || info["data-field"] ? "." + (info.field || info["data-field"]) : ""));
+          if (info.from) lines.push("from: " + (typeof info.from === "string" ? info.from : JSON.stringify(info.from)));
+          if (info.writes) lines.push("writes: " + (typeof info.writes === "string" ? info.writes : JSON.stringify(info.writes)));
+          if (!lines.length) lines.push(JSON.stringify(info));
+          traceTip.textContent = lines.join("\n");
+          traceTip.style.display = "block";
+          var x = Math.min(window.innerWidth - 356, Math.max(8, ev.clientX + 14));
+          var y = Math.min(window.innerHeight - 140, Math.max(8, ev.clientY + 14));
+          traceTip.style.left = x + "px";
+          traceTip.style.top = y + "px";
+        };
+        document.addEventListener("pointermove", traceMove, true);
+      }
+    }
     var rootNode = new TraceNode(null, "with", 0, 0);
     return freeze({
       shows: rootNode.shows.bind(rootNode),
@@ -4684,6 +5587,19 @@
         if (patch.open !== undefined) msg.open = !!patch.open;
         if (patch.menu !== undefined) msg.menu = !!patch.menu;
         if (patch.list !== undefined) msg.list = !!patch.list;
+        if (kind === "comment" && Object.prototype.hasOwnProperty.call(patch, "avoid")) {
+          if (patch.avoid === null) {
+            msg.popupAt = null;
+          } else if (typeof Element === "function" && patch.avoid instanceof Element) {
+            var ar = patch.avoid.getBoundingClientRect();
+            msg.popupAt = {
+              x: Math.max(0, Math.round(ar.x)),
+              y: Math.max(0, Math.round(ar.y)),
+              width: Math.max(0, Math.round(ar.width)),
+              height: Math.max(0, Math.round(ar.height)),
+            };
+          }
+        }
         toShell(msg);
         return Promise.resolve();
       },
@@ -4904,6 +5820,17 @@
         return r.methods[method] && r.segs.length === segs.length && r.segs.every(function (s, i) { return s === null ? segs[i] !== "" : s === segs[i]; });
       });
     }
+    function b64ToU8(b64) {
+      var s = atob(b64);
+      var out = new Uint8Array(s.length);
+      for (var i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+      return out;
+    }
+    function u8ToB64(u8) {
+      var s = "";
+      for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+      return btoa(s);
+    }
     function toResponse(raw) {
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
       var status = raw.status;
@@ -4916,8 +5843,54 @@
           if (typeof v === "string" && HDR_RE.test(k) && !/^set-cookie2?$/i.test(k) && !/[\r\n\0]/.test(v)) hdrs.append(k, v);
         });
       }
-      if (!empty && !hdrs.has("content-type")) hdrs.set("content-type", "application/json");
-      return new Response(empty ? null : JSON.stringify(raw.body === undefined ? null : raw.body), { status: status, headers: hdrs });
+      if (empty) return new Response(null, { status: status, headers: hdrs });
+      if (raw.isBase64 && typeof raw.bodyBase64 === "string") {
+        if (!hdrs.has("content-type")) hdrs.set("content-type", "application/octet-stream");
+        return new Response(b64ToU8(raw.bodyBase64), { status: status, headers: hdrs });
+      }
+      if (Array.isArray(raw.chunks)) {
+        if (!hdrs.has("content-type")) hdrs.set("content-type", "text/event-stream; charset=utf-8");
+        var enc = new TextEncoder();
+        var stream = new ReadableStream({
+          start: function (controller) {
+            raw.chunks.forEach(function (ch) { controller.enqueue(enc.encode(String(ch))); });
+            controller.close();
+          }
+        });
+        return new Response(stream, { status: status, headers: hdrs });
+      }
+      var ct = (hdrs.get("content-type") || "").toLowerCase();
+      if (typeof raw.body === "string" && ct && ct.indexOf("application/json") < 0) {
+        return new Response(raw.body, { status: status, headers: hdrs });
+      }
+      if (!hdrs.has("content-type")) hdrs.set("content-type", "application/json");
+      return new Response(JSON.stringify(raw.body === undefined ? null : raw.body), { status: status, headers: hdrs });
+    }
+    function encodeEndpointBody(b) {
+      if (typeof FormData === "function" && b instanceof FormData) {
+        var fields = {}, fileJobs = [];
+        b.forEach(function (val, key) {
+          if (typeof Blob === "function" && val instanceof Blob) {
+            fileJobs.push(val.arrayBuffer().then(function (ab) {
+              var u8 = new Uint8Array(ab);
+              if (u8.length > 524288) throw epErr("invalid_request", "FormData file exceeds 512 KiB");
+              return { name: String(key), filename: typeof val.name === "string" ? val.name : String(key), contentType: val.type || "application/octet-stream", dataBase64: u8ToB64(u8) };
+            }));
+          } else {
+            fields[String(key)] = String(val);
+          }
+        });
+        return Promise.all(fileJobs).then(function (files) { return { formFields: fields, formFiles: files }; });
+      }
+      if (b instanceof Uint8Array || b instanceof ArrayBuffer) {
+        var u8 = b instanceof Uint8Array ? b : new Uint8Array(b);
+        if (u8.length > 524288) return Promise.reject(epErr("invalid_request", "binary body exceeds 512 KiB"));
+        return Promise.resolve({ bodyBase64: u8ToB64(u8) });
+      }
+      var bs;
+      try { bs = JSON.stringify(b); } catch (e) { return Promise.reject(epErr("invalid_request", "body must be JSON-serializable")); }
+      if (typeof bs !== "string" || bs.length > 65536) return Promise.reject(epErr("invalid_request", "body must be JSON-serializable and <=64 KiB"));
+      return Promise.resolve({ body: JSON.parse(bs) });
     }
     return freeze({
       openapi: function () { return Promise.resolve(getSpec().spec); },
@@ -4938,13 +5911,14 @@
           }
           reqBody.query = qobj;
         }
-        if (o.body !== undefined) {
-          if (method === "GET") return Promise.reject(epErr("invalid_request", "a GET carries no body"));
-          var bs;
-          try { bs = JSON.stringify(o.body); } catch (e) { return Promise.reject(epErr("invalid_request", "body must be JSON-serializable")); }
-          if (typeof bs !== "string" || bs.length > 65536) return Promise.reject(epErr("invalid_request", "body must be JSON-serializable and <=64 KiB"));
-          reqBody.body = JSON.parse(bs);
+        if (o.headers && typeof o.headers === "object" && !Array.isArray(o.headers)) {
+          var hdrMap = {};
+          Object.keys(o.headers).slice(0, 32).forEach(function (hk) {
+            if (HDR_RE.test(hk) && typeof o.headers[hk] === "string") hdrMap[hk.toLowerCase()] = o.headers[hk];
+          });
+          if (Object.keys(hdrMap).length) reqBody.headers = hdrMap;
         }
+        if (o.body !== undefined && method === "GET") return Promise.reject(epErr("invalid_request", "a GET carries no body"));
         if (!matchesSpec(method, p)) return Promise.reject(epErr("invalid_request", "no endpoint for " + method + " " + p + " is declared by this artifact"));
         var sig = o.signal;
         if (sig != null && !(sig instanceof AbortSignal)) return Promise.reject(epErr("invalid_request", "signal must be an AbortSignal"));
@@ -4952,7 +5926,11 @@
         var url = C.shared && session ? session.api + "/endpoints" : C.api + "/endpoints";
         var tok = C.shared && session ? session.token : C.token;
         reqBody.t = tok;
-        return fetch(url, { method: "POST", body: JSON.stringify(reqBody), headers: { "Content-Type": "text/plain" }, cache: "no-store", signal: sig }).then(function (r) {
+        var prep = o.body !== undefined ? encodeEndpointBody(o.body) : Promise.resolve({});
+        return prep.then(function (extra) {
+          Object.assign(reqBody, extra);
+          return fetch(url, { method: "POST", body: JSON.stringify(reqBody), headers: { "Content-Type": "text/plain" }, cache: "no-store", signal: sig });
+        }).then(function (r) {
           return r.json().catch(function () { return { error: { code: "upstream_error", message: "status " + r.status } }; }).then(function (j) {
             if (j && j.error) throw epErr(j.error.code || "tool_error", j.error.message || "endpoint error");
             var resp = toResponse(j);
@@ -4972,8 +5950,33 @@
     var cfg = C.caps.server && typeof C.caps.server === "object" ? C.caps.server : {};
     var scope = cfg.scope || "artifact";
     var seq = 0, journal = [], state = {}, computed = {}, texts = {}, files = {}, unsent = [];
-    var syncState = "idle", es = null, syncing = null;
-    var jSubs = new Set(), uSubs = new Set(), cSubs = new Set(), sSubs = new Set(), tSubs = {};
+    // told: the newest seq heard of, which a sync already on its way may
+    // have left before
+    var syncState = "idle", es = null, syncing = null, told = 0;
+    var jSubs = new Set(), uSubs = new Set(), cSubs = new Set(), sSubs = new Set(), tSubs = {}, fSubs = new Set();
+    var lazyCache = {}, followingPeer = null;
+    function canonJSON(v) {
+      if (v === null || typeof v !== "object") return JSON.stringify(v);
+      if (Array.isArray(v)) return "[" + v.map(canonJSON).join(",") + "]";
+      var ks = Object.keys(v).sort();
+      return "{" + ks.map(function (k) { return JSON.stringify(k) + ":" + canonJSON(v[k]); }).join(",") + "}";
+    }
+    function fnvHex(str) {
+      var h = 2166136261 >>> 0;
+      for (var i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; }
+      return ("00000000" + h.toString(16)).slice(-8);
+    }
+    function digestHash() {
+      var raw = canonJSON({ state: state, texts: texts, files: Object.keys(files).sort() });
+      if (typeof crypto !== "undefined" && crypto.subtle && typeof crypto.subtle.digest === "function") {
+        return crypto.subtle.digest("SHA-256", new TextEncoder().encode(raw)).then(function (buf) {
+          var arr = new Uint8Array(buf), out = "";
+          for (var i = 0; i < arr.length; i++) out += (arr[i] < 16 ? "0" : "") + arr[i].toString(16);
+          return out;
+        });
+      }
+      return Promise.resolve("fnv_" + fnvHex(raw));
+    }
     var UKEY = "magpie.srv." + (C.id || "local") + ".unsent";
     try {
       var saved = localStorage.getItem(UKEY);
@@ -5033,18 +6036,16 @@
     function ensureSSE() {
       if (C.shared) {
         onSharedServer = function (m) {
-          if (typeof m.seq === "number" && m.seq > seq) doSync();
+          if (typeof m.seq === "number" && m.seq > seq) { told = m.seq; doSync(); }
         };
         return;
       }
-      if (es || typeof EventSource !== "function") return;
-      es = new EventSource(C.api + "/server/events?t=" + encodeURIComponent(C.token));
-      es.onmessage = function (ev) {
-        try {
-          var m = JSON.parse(ev.data || "{}");
-          if (typeof m.seq === "number" && m.seq > seq) doSync();
-        } catch (e) {}
-      };
+      if (es) return;
+      // magpie tells its seq on opening, so what came while the stream was
+      // down is synced too
+      es = stream("/server/events", function (m) {
+        if (typeof m.seq === "number" && m.seq > seq) { told = m.seq; doSync(); }
+      });
     }
     // A sync takes at most 200 ops (server_sync.go) and 1 MiB with all else
     // in it; what is left goes next. most is halved when one is refused, to
@@ -5077,7 +6078,9 @@
           persistUnsent();
         }
         applySnap(snap);
-        if (unsent.length) more = true;
+        var behind = told > seq;
+        told = 0;
+        if (unsent.length || behind) more = true;
         else { most = 200; setSyncState("synced"); }
         return snap;
       }, function (err) {
@@ -5147,7 +6150,7 @@
       text: freeze({
         get: function (k) { return texts[k] || ""; },
         set: function (k, v) { return enqueue({ kind: "text", key: String(k), textOp: { set: String(v) } }); },
-        splice: function (k, index, delCount, insert) { return enqueue({ kind: "text", key: String(k), textOp: { index: index | 0, delete: delCount | 0, insert: String(insert || "") } }); },
+        splice: function (k, index, delCount, insert) { return enqueue({ kind: "text", key: String(k), textOp: { index: index | 0, delete: delCount | 0, insert: String(insert || ""), baseSeq: seq } }); },
         onChange: function (k, fn) {
           k = String(k);
           (tSubs[k] = tSubs[k] || new Set()).add(fn);
@@ -5169,6 +6172,69 @@
             return !!(r && r.deleted);
           });
         }
+      }),
+      lazy: freeze({
+        load: function (key, loader) {
+          key = String(key);
+          if (Object.prototype.hasOwnProperty.call(lazyCache, key)) return lazyCache[key];
+          var p = (typeof loader === "function" ? Promise.resolve().then(function () { return loader(key); }) : doSync().then(function () {
+            return Object.prototype.hasOwnProperty.call(state, key) ? state[key] : (Object.prototype.hasOwnProperty.call(files, key) ? files[key] : null);
+          }));
+          lazyCache[key] = p;
+          return p;
+        },
+        loaded: function () { return Object.keys(lazyCache); },
+        invalidate: function (key) {
+          if (key === undefined) lazyCache = {};
+          else delete lazyCache[String(key)];
+        }
+      }),
+      digest: freeze({
+        hash: digestHash,
+        verify: function (expected) {
+          return digestHash().then(function (h) { return h === String(expected || ""); });
+        }
+      }),
+      capture: freeze({
+        snapshot: function () {
+          return deepFreeze({
+            seq: seq,
+            state: JSON.parse(JSON.stringify(state)),
+            computed: JSON.parse(JSON.stringify(computed)),
+            texts: JSON.parse(JSON.stringify(texts)),
+            files: JSON.parse(JSON.stringify(files)),
+            capturedAt: new Date().toISOString()
+          });
+        },
+        restore: function (snap) {
+          if (!snap || typeof snap !== "object") return Promise.reject(dbError("invalid_argument", "restore requires a snapshot object"));
+          var ops = [];
+          var targetState = snap.state && typeof snap.state === "object" ? snap.state : {};
+          Object.keys(state).forEach(function (k) {
+            if (!Object.prototype.hasOwnProperty.call(targetState, k)) ops.push({ kind: "delete", key: k });
+          });
+          Object.keys(targetState).forEach(function (k) {
+            ops.push({ kind: "set", key: k, value: targetState[k] });
+          });
+          var targetTexts = snap.texts && typeof snap.texts === "object" ? snap.texts : {};
+          Object.keys(targetTexts).forEach(function (k) {
+            ops.push({ kind: "text", key: k, textOp: { set: String(targetTexts[k]) } });
+          });
+          return ops.reduce(function (p, op) { return p.then(function () { return enqueue(op); }); }, Promise.resolve()).then(function () { return doSync(); });
+        }
+      }),
+      follow: freeze({
+        follow: function (peerId) {
+          followingPeer = peerId ? String(peerId) : null;
+          fSubs.forEach(function (fn) { try { fn(followingPeer); } catch (e) { fail(null, e); } });
+          return followingPeer;
+        },
+        unfollow: function () {
+          followingPeer = null;
+          fSubs.forEach(function (fn) { try { fn(null); } catch (e) { fail(null, e); } });
+        },
+        following: function () { return followingPeer; },
+        onFollow: function (fn) { fSubs.add(fn); return function () { fSubs.delete(fn); }; }
       })
     });
   })();
@@ -5176,7 +6242,7 @@
   // -- call (full-duplex voice session, contract 0.2.110) -----------------
   var callReqN = 0, callWait = {}, handleCallEvent = function () {};
   var voiceCall = (function () {
-    var curState = "idle", starting = false, activeTools = null, sharedSrc = null;
+    var curState = "idle", starting = false, activeTools = null, sharedSrc = null, sharedFrameTimer = null, lastFrameSig = "", lastFrameAt = 0;
     var stateSubs = new Set();
     var evNames = { user: "onUser", reply: "onReply", replyText: "onReplyText", word: "onWord", record: "onRecord", error: "onError", switch: "onSwitch", closing: "onClosing", share: "onShare", end: "onEnd" };
     var evSubs = {};
@@ -5185,9 +6251,41 @@
     function emit(set, payload) {
       Array.from(set).forEach(function (fn) { try { fn(payload); } catch (e) { fail(null, e); } });
     }
+    function stopFrameLoop() {
+      if (sharedFrameTimer) { clearInterval(sharedFrameTimer); sharedFrameTimer = null; }
+      lastFrameSig = "";
+      lastFrameAt = 0;
+    }
+    function pumpSharedFrame(force) {
+      if (!sharedSrc || curState === "idle" || document.hidden) return;
+      grabSharedFrame().then(function (f) {
+        if (!f || !f.data || !sharedSrc || curState === "idle") return;
+        var sig = f.data.length + ":" + f.data.slice(0, 64) + ":" + f.data.slice(-64);
+        var now = Date.now();
+        if (!force && sig === lastFrameSig && now - lastFrameAt < 5000) return;
+        lastFrameSig = sig;
+        lastFrameAt = now;
+        shellCall("frame", [f]).catch(function () {});
+      });
+    }
     function setShared(next) {
+      stopFrameLoop();
       if (sharedSrc && sharedSrc.stream) sharedSrc.stream.getTracks().forEach(function (tr) { tr.stop(); });
       sharedSrc = next;
+      if (next) {
+        if (next.stream && typeof next.stream.getVideoTracks === "function") {
+          next.stream.getVideoTracks().forEach(function (tr) {
+            tr.addEventListener("ended", function () {
+              if (sharedSrc === next) {
+                setShared(null);
+                shellCall("share", [null]).catch(function () {});
+              }
+            }, { once: true });
+          });
+        }
+        setTimeout(function () { if (sharedSrc === next) pumpSharedFrame(true); }, 150);
+        sharedFrameTimer = setInterval(function () { if (sharedSrc === next) pumpSharedFrame(false); }, 1000);
+      }
       emit(evSubs.share, { source: next ? next.source : null, stream: next ? next.stream : null });
     }
     function setState(st, reason) {
@@ -5441,8 +6539,17 @@
       shell: wrapMethods("shell", "openPath showItemInFolder trashItem"),
       window: wrapMethods("window", "setOptions getOptions place show hide getBounds setBounds print setIgnoreMouseEvents setVisibleOnAllWorkspaces setDraggableRegions"),
       notification: wrapMethods("notification", "show"),
+      dialog: wrapMethods("dialog", "showOpenDialog showSaveDialog"),
+      clipboard: wrapMethods("clipboard", "readText writeText clear readImage"),
       screen: wrapMethods("screen", "getCursorScreenPoint getAllDisplays"),
-      install: wrapMethods("install", "state request"),
+      install: (function () {
+        var o = {
+          state: function () { return rpc("install", "state"); },
+          request: function () { return rpc("install", "request"); },
+        };
+        Object.defineProperty(o, "uninstall", { value: function () { return rpc("install", "uninstall"); }, enumerable: false });
+        return freeze(o);
+      })(),
       permissions: freeze({
         state: function (tier) { return tier === undefined ? rpc("permissions", "state") : rpc("permissions", "state", tier); },
         request: function (tier) { return rpc("permissions", "request", tier || "app"); },
@@ -5528,7 +6635,8 @@
         popup: function (tpl) {
           var cbs = {}, items = packMenu(tpl, cbs);
           var id = allocHandle("menu", [["click", function (ev) { if (ev && cbs[ev.item]) cbs[ev.item](ev); }]]);
-          return rpc("Menu", "popup", id, items).finally(function () { delete handles[id]; });
+          // the choice comes over the event stream, maybe after this answer
+          return rpc("Menu", "popup", id, items).finally(function () { setTimeout(function () { delete handles[id]; }, 10000); });
         }
       }),
       app: freeze({
@@ -5622,7 +6730,7 @@
     name = String(name);
     if (!Object.prototype.hasOwnProperty.call(impls, name)) return later(function () { return null; });
     if (memo[name]) return memo[name];
-    var wait = C.shared && (name === "db" || name === "user" || name === "room" || name === "endpoints" || name === "server") ? whenSession(10000) : Promise.resolve();
+    var wait = C.shared && (name === "db" || name === "user" || name === "room" || name === "endpoints" || name === "server" || name === "sample" || name === "reads") ? whenSession(10000) : Promise.resolve();
     return (memo[name] = wait.then(function () {
       return later(function () {
         if (!served[name]) return null;

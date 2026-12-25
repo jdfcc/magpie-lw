@@ -6,7 +6,6 @@ package cli
 // on to the fallbacks, and whether usage is read again near a cap.
 
 import (
-	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,6 +13,7 @@ import (
 
 	"github.com/yetone/magpie/internal/agent"
 	"github.com/yetone/magpie/internal/provider"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 const poolUsage = "magpie provider pool <id> [--accounts a,b,… [--for 7d]] [--cap percent|off] [--stop on|off] [--careful on|off]"
@@ -227,7 +227,7 @@ func printPool(p provider.Provider, ls []provider.Login) {
 		switch {
 		case caps.All > 0:
 			capText = "capped at " + provider.FormatCap(caps.All) + "%"
-		case len(caps.Windows) > 0:
+		case len(caps.Windows)+len(caps.Amounts)+len(caps.Paces) > 0:
 			capText = "capped on some windows"
 		default:
 			if poolOn(l) {

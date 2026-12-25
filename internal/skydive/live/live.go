@@ -1,5 +1,6 @@
-// Package live is a Skydive session of this magpie's: the engine is
-// magpie's own binary again, and its offer goes through magpie's gateway.
+// Package live is a Skydive session of this magpie's: the engine is the app
+// in magpie.app, or magpie's own binary again where there is none, and its
+// offer goes through magpie's gateway.
 package live
 
 import (
@@ -14,6 +15,7 @@ import (
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/skydive"
 )
 
@@ -31,13 +33,11 @@ func spawn() (skydive.Process, error) {
 	if err != nil {
 		return skydive.Process{}, err
 	}
-	c := proc.Command(exe, skydive.EngineCommand)
-	c.Env = []string{}
-	for _, k := range engineEnv {
-		if v, ok := os.LookupEnv(k); ok {
-			c.Env = append(c.Env, k+"="+v)
-		}
+	if own := ownApp(exe); own != "" {
+		return spawnOwn(own)
 	}
+	c := proc.Command(exe, skydive.EngineCommand)
+	c.Env = engineEnviron()
 	in, err := c.StdinPipe()
 	if err != nil {
 		return skydive.Process{}, err
@@ -51,6 +51,16 @@ func spawn() (skydive.Process, error) {
 	}
 	wait := func() error { return c.Wait() } // the client's, once it has read out to its end
 	return skydive.Process{In: in, Out: out, Wait: wait, Kill: func() { _ = c.Process.Kill() }}, nil
+}
+
+func engineEnviron() []string {
+	env := []string{}
+	for _, k := range engineEnv {
+		if v, ok := os.LookupEnv(k); ok {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
 }
 
 // loopback goes to the gateway on this computer, never by a proxy.
@@ -68,6 +78,9 @@ func offer(ctx context.Context, body string) skydive.Reply {
 	}
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Authorization", "Bearer "+gateway.OwnKeyFor("skydive"))
+	if id := settings.Load().SkydivePrefs.Account; id != "" && ofChatGPT(body) {
+		r.Header.Set(gateway.AccountHeader, "codex/"+id)
+	}
 	res, err := loopback.Do(r)
 	if err != nil {
 		return fail(err)
@@ -80,6 +93,14 @@ func offer(ctx context.Context, body string) skydive.Reply {
 	return skydive.Reply{Status: res.StatusCode, Body: string(b), Account: res.Header.Get(gateway.AccountHeader)}
 }
 
+// ofChatGPT says an offer is for ChatGPT's own model: the account chosen on
+// the Skydive page is a ChatGPT one, which another model's session isn't
+// opened on.
+func ofChatGPT(offer string) bool {
+	var o struct{ Session struct{ Model string } }
+	return json.Unmarshal([]byte(offer), &o) == nil && provider.SkydiveModel(o.Session.Model)
+}
+
 // used is how much of its fullest window the account has spent, and false
 // while that isn't known.
 func used(ctx context.Context, account string) (float64, bool) {
@@ -87,12 +108,11 @@ func used(ctx context.Context, account string) (float64, bool) {
 	if id == "" {
 		return 0, false
 	}
-	for user, q := range provider.LoginUsage(ctx, agent) {
-		if provider.LoginID(agent, user) == id {
-			return fullest(q.Windows)
-		}
+	q, ok := provider.LoginUsageByID(ctx, agent, id)
+	if !ok {
+		return 0, false
 	}
-	return 0, false
+	return fullest(q.Windows)
 }
 
 // fullest is the highest reading of the windows every model shares.

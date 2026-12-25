@@ -6,6 +6,7 @@
 // every agent's row stays in Settings for when no agent holds it. app.js
 // imports this when an agent's sheet holds Long conversations, so it weighs
 // nothing on the core.
+import "./agentwindow.js";
 const compactFill = function (list, a) {
   const kind = kindOf(a);
   const row = el("div", "row pref agent-compact");
@@ -266,7 +267,8 @@ function drawCodexImages(s) {
 // taken back when magpie lets go of the agent. The compaction percent
 // (compactPctRow) comes first in the same fold.
 function ownFieldsFold(list, a) {
-  const own = (a.own || []).filter((f) => !f.setting || f.setting.advanced);
+  // the action check's switch is in the auto mode model's picker (actioncheck.js)
+  const own = (a.own || []).filter((f) => f.key !== "action_check" && (!f.setting || f.setting.advanced));
   const pct = compactPctRow(a);
   // magpie's own rows of the agent's that are seldom changed (Codex's
   // image generation), first in it
@@ -423,12 +425,13 @@ window.compactOwnLines = function (box, s) {
   }
 };
 
-// Its own context windows come in the same sheet, last (agentwindow.js).
+// Its own context windows come in the same sheet, last (agentwindow.js),
+// drawn with the rest: the sheet is measured right after (#6373).
 window.agentCompactFill = function (list, a, ids) {
   if (ids.includes("fullContextRow")) compactFill(list, a);
   for (const f of a.own || []) if (f.setting && !f.setting.advanced) list.append(settingRow(a, f));
   ownFieldsFold(list, a);
-  if (a.fields.length) import("./agentwindow.js").then(() => agentWindowFill(list, a), () => {});
+  if (a.fields.length) agentWindowFill(list, a);
 };
 
 // drawCodexAsync: Codex's background compaction (#2490), Settings' row
