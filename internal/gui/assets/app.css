@@ -5491,6 +5491,9 @@ body:is(.mac, .web) .msheet { --msheet-pad: 24px; }
 .editor .mname .msys textarea { flex: 1; min-width: 0; min-height: 25px; box-sizing: border-box; padding: 4px 8px; border-radius: 7px; border: 1px solid var(--line); background: var(--card); color: var(--fg); font: inherit; font-size: 11.5px; line-height: 1.45; resize: vertical; outline: none; transition: border-color .12s ease, box-shadow .12s ease; }
 .editor .mname .msys textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent); }
 .editor .mname label.tick { gap: 4px; }
+/* a level the model's API has no word for (modellimits.js), saying so */
+.editor .mname label.tick:has(> :disabled) { color: var(--muted); cursor: default; }
+.editor .mname label.tick > .hint { margin: 0; color: inherit; }
 .mname .text { flex: none; padding: calc(2px + var(--trim, 0px)) 7px; font-size: 11.5px; }
 
 /* ---------- settings ---------- */
@@ -6554,6 +6557,8 @@ body.panel .modal { padding: 16px 12px; }
 .prefs .sync-note .who .sub + .sub { margin-top: 2px; }
 .editor.sync-form { grid-template-columns: 86px minmax(0, 1fr); }
 .editor label.tick { display: flex; align-items: center; gap: 7px; text-align: left; padding-top: 0; color: var(--fg-2); cursor: pointer; }
+.editor .lists-as { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; color: var(--fg-2); }
+.editor .lists-as .sess-pick { max-width: 100%; }
 .editor .agent-ticks { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .editor label.tick input { margin: 0; }
 .editor .fname { flex: 1; min-width: 0; font-size: 12.5px; color: var(--fg-2); overflow: var(--line-clip, hidden); text-overflow: ellipsis; white-space: nowrap; }

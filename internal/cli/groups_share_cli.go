@@ -112,7 +112,9 @@ func groupShareCmd(rest []string) error {
 		return nil
 	}
 	if old, ok := groupshare.Shared()[g.ID]; ok {
-		meta = mergeMeta(old.Meta, meta, rest)
+		was := old.Meta
+		was.Title = old.Opens(g).Title // the note is never sent unasked
+		meta = mergeMeta(was, meta, rest)
 	}
 	if strings.TrimSpace(meta.Title) == "" {
 		meta.Title = g.Name
@@ -134,6 +136,16 @@ func groupShareCmd(rest []string) error {
 	}
 	fmt.Println(green.Render("✓"), bold.Render(g.Name), "is shared at", bold.Render(m.URL), muted.Render("· "+how+" · version "+fmt.Sprint(m.Version)))
 	fmt.Println(muted.Render("  no key, account or folder goes with it; a provider you added yourself is named custom"))
+	if s, err := provider.PublicShare(g.ID); err == nil && len(s.Models)+s.Unnamed > 0 {
+		says := "  with it go the names of " + plural(len(s.Models), "model") + " its patterns match"
+		if s.Unnamed > 0 {
+			says += fmt.Sprintf(", and that there are %d more", s.Unnamed)
+		}
+		fmt.Println(muted.Render(says))
+	}
+	if m.Description == "" && g.Note != "" {
+		fmt.Println(muted.Render("  its note stays here: --about <text> adds a description, which anyone with the link can read"))
+	}
 	return nil
 }
 
@@ -249,7 +261,12 @@ func groupManage(tok, into string, add bool) error {
 	}
 	var res *provider.Imported
 	m, err := groupshare.Manage(ctx, tok, into, func(p groupshare.Page) (string, error) {
-		r, err := importShared(p.Group, false)
+		s, err := p.Shared()
+		if err != nil {
+			return "", err
+		}
+		s, _ = groupshare.Worded(s, &p, false)
+		r, err := importShared(s, false)
 		res = &r
 		return r.ID, err
 	})
@@ -345,7 +362,10 @@ func groupImportCmd(rest []string) error {
 		if err != nil {
 			return err
 		}
-		page, s = &p, p.Group
+		if s, err = p.Shared(); err != nil {
+			return err
+		}
+		page = &p
 	} else {
 		var err error
 		if s, err = provider.ReadShared(src); err != nil {
@@ -360,12 +380,13 @@ func groupImportCmd(rest []string) error {
 		}
 		s.Group.ID, over = g.ID, true
 	}
+	s, own := groupshare.Worded(s, page, over)
 	res, err := importShared(s, over)
 	if err != nil {
 		return err
 	}
 	if page != nil {
-		if err := groupshare.Imported(res.ID, *page); err != nil {
+		if err := groupshare.Imported(res.ID, *page, own); err != nil {
 			return err
 		}
 	}
@@ -404,7 +425,11 @@ func saidImported(res provider.Imported) {
 		fmt.Println(muted.Render("  " + i))
 	}
 	for _, p := range res.NoMatch {
-		fmt.Println(amber.Render("!"), p, "matches nothing: its provider isn't in your magpie. For the same models of one that is, magpie group set", res.ID, quoteArg("models+="+provider.PatternOf(p, "<provider>")), quoteArg("models-="+p))
+		says := "matches nothing in your magpie now"
+		if as := provider.PatternOf(p, "<provider>"); as != p {
+			says += ": add its provider, or take the same models of one you have with magpie group set " + res.ID + " " + quoteArg("models+="+as) + " " + quoteArg("models-="+p)
+		}
+		fmt.Println(amber.Render("!"), p, says)
 	}
 	if len(res.Missing) > 0 {
 		fmt.Println(amber.Render("!"), "left out, not in your magpie:", strings.Join(res.Missing, ", "))

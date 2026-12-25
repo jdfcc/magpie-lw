@@ -1536,6 +1536,7 @@ func (s *Server) routes() *routeMux {
 	mux.HandleFunc("GET "+AccountsPath, s.accountsList)
 	mux.HandleFunc("GET /v1/magpie/usage", s.usageSummary)
 	mux.HandleFunc("GET /v1/magpie/usage/requests", s.usageRequests)
+	mux.HandleFunc("GET "+provider.RemoteUsagePath, s.usageDays)
 	mux.HandleFunc("POST /v1/magpie/usage/requests", s.usageIngest)
 	mux.HandleFunc("GET /v1/magpie/quotas/history", s.quotasHistory)
 	mux.HandleFunc("GET "+provider.RemoteCardsPath, s.quotaCards)
@@ -1734,7 +1735,7 @@ var catalogSize stamped[struct{}, int]
 
 func (s *Server) info(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{"name": "magpie", "version": Version, "models": catalogSize.get(struct{}{}, func() int { return len(provider.Catalog()) }), "window": Window,
-		"apis": []string{"/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/systemone", "/v1beta/models/{model}:generateContent", interactionsPath, interactionsQuotaPath, "/v1/images/generations", "/v1/images/edits", "/v1/videos", NativePath + "{provider}/{path}", "/v1/embeddings", "/v1/rerank", "/v1/decisions", "/v1/audio/transcriptions", "/v1/audio/translations", "/v1/audio/speech", "/v1/realtime", voiceLivePath, "/v1/realtime/sd", "/v1/magpie/quotas", "/v1/magpie/quotas/history", AccountsPath, "/v1/magpie/usage", "/v1/magpie/usage/requests", "/v1/magpie/route", provider.RemotePlanPath, StatuslinePath, "/v1/magpie/trace", DoctorPath, OwnMCPPath, SearchMCPPath, FirecrawlSearchPath, VisionMCPPath, MemoryMCPPath, SessionsMCPPath, SettingsMCPPath, MailboxMCPPath, ArtifactsMCPPath, ImageMCPPath, BrowserMCPPath, ToolsMCPPath, HubMCPAll, HubMCPPath + "{agent}"}}
+		"apis": []string{"/v1/chat/completions", "/v1/responses", "/v1/messages", "/v1/systemone", "/v1beta/models/{model}:generateContent", interactionsPath, interactionsQuotaPath, "/v1/images/generations", "/v1/images/edits", "/v1/videos", NativePath + "{provider}/{path}", "/v1/embeddings", "/v1/rerank", "/v1/decisions", "/v1/audio/transcriptions", "/v1/audio/translations", "/v1/audio/speech", "/v1/realtime", voiceLivePath, "/v1/realtime/sd", "/v1/magpie/quotas", "/v1/magpie/quotas/history", AccountsPath, "/v1/magpie/usage", "/v1/magpie/usage/requests", provider.RemoteUsagePath, "/v1/magpie/route", provider.RemotePlanPath, StatuslinePath, "/v1/magpie/trace", DoctorPath, OwnMCPPath, SearchMCPPath, FirecrawlSearchPath, VisionMCPPath, MemoryMCPPath, SessionsMCPPath, SettingsMCPPath, MailboxMCPPath, ArtifactsMCPPath, ImageMCPPath, BrowserMCPPath, ToolsMCPPath, HubMCPAll, HubMCPPath + "{agent}"}}
 	// whether this is the magpie that asked (selfproof.go): told to anyone,
 	// as it proves nothing to one without the secret
 	if n := r.URL.Query().Get(SelfParam); n != "" && len(n) <= 128 {
@@ -2598,10 +2599,10 @@ func viaOf(e provider.Entry) []string {
 func catalogFor(r *http.Request) []provider.Entry {
 	agent := agentOf(r)
 	if r.Header.Get(provider.DrawersHeader) != "" {
-		return keyListed(r, provider.CatalogWithCodexLevels(agent), provider.ModelOff(agent))
+		return keyListed(r, agent, provider.CatalogWithCodexLevels(agent), provider.ModelOff(agent))
 	}
 	shown, _ := provider.CatalogFor(agent)
-	return keyListed(r, shown, provider.ModelOff(agent))
+	return keyListed(r, agent, shown, provider.ModelOff(agent))
 }
 
 // listKinds is which of magpie's models a /v1/models call lists: its chat
@@ -3004,7 +3005,7 @@ func (s *Server) model(w http.ResponseWriter, r *http.Request) {
 	// the catalog the agent asking is listed from (/v1/models): Codex's
 	// own ChatGPT models a group listing alone keeps out of Catalog are
 	// still in Codex's, and found here too
-	shown := keyListed(r, provider.CatalogOf(agentOf(r)), nil)
+	shown := keyListed(r, agentOf(r), provider.CatalogOf(agentOf(r)), nil)
 	for _, e := range shown {
 		if e.ID == id || e.Group != "" && provider.SameRef(e.ID, id) {
 			// its levels as the list gives them (catalogFor)
@@ -6123,6 +6124,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				// what is left, so the walk ends before the client's
 				hw.firstWait, hw.budgeted = max(left, time.Millisecond), true
 			}
+			if isGroup {
+				hw.firstBy = walkBegan.Add(groupBudget)
+			}
 		}
 		call.Provider, call.To, call.Usage = c.p.ID, "", Usage{}
 		// Codex is told its usage counts every turn's reasoning when this
@@ -6671,6 +6675,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// a slow turn was (TryNet)
 			ctx = httptrace.WithClientTrace(ctx, nt.hooks(&asking, &asked, &wrote))
 			ctx = withBodyPace(ctx, &nt)
+			hw.sending = nt.sending
 			// the headers of its vendor's reply the provider passes on go
 			// with the try's own, to the agent if it is the one it gets
 			// (#4145)

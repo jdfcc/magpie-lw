@@ -4804,8 +4804,28 @@ function ledProviderMore(p) {
   };
 }
 
+// ledComputers are the Computer filter's choices, a Remote magpie whose
+// key may not see its usage there among them (#6211): picking it says where
+// that is turned on (ledUntold)
+function ledComputers(l) {
+  const off = (l.remotes || []).filter((r) => r.state === "off").map((r) => ({ v: "remote:" + r.provider, name: r.name, note: "" }));
+  const opts = computerOpts(l.computers, l.remotes);
+  return off.length && !opts.length ? [{ v: "this", name: t("This computer"), note: "" }, ...off] : opts.concat(off);
+}
+const ledUntold = (r) => t("{name} doesn't show its usage here yet. Turn it on there: {where}", { name: r.name, where: [t("Gateway"), t("Gateway keys"), r.key, t("Advanced"), t("This computer's usage")].filter(Boolean).join(" › ") });
+// A Remote magpie's older days come in behind the page: it is read again
+// as they do, while it is looked at.
+let ledMore = 0;
+function ledReadMore(l) {
+  clearTimeout(ledMore);
+  if (l.remotes?.some((r) => r.reading)) ledMore = setTimeout(() => {
+    if (!document.hidden && view === "usage" && usageTab === "requests" && ledger === l) loadLedger(true).then(() => { if (ledger === l) ledReadMore(l); }, () => {});
+  }, 1500);
+}
+
 function renderLedger() {
   const l = ledger;
+  ledReadMore(l);
   readsLater();
   const callers = l.callerKeys || [];
   const providers = l.providers || [];
@@ -4821,10 +4841,11 @@ function renderLedger() {
   // there are such calls, so one key's are told from the rest (#2521)
   const noKey = callers.length > 0 && (ledCallerKey === "none" || (l.by?.callerKey || []).some((s) => s.id === "none"));
   const missingCaller = ledCallerKey && ledCallerKey !== "none" && !callers.some((k) => k.id === ledCallerKey);
-  const computers = computerOpts(l.computers);
+  const computers = ledComputers(l);
   const missingComputer = ledComputer && !computers.some((c) => c.v === ledComputer);
   if (missingAgent || missingProvider || missingAccount || missingCaller || missingComputer) {
-    if (missingComputer) ledComputer = "";
+    // one picked before its usage was here stays picked once it is
+    if (missingComputer) ledComputer = l.remotes?.find((r) => "remote:" + r.provider === ledComputer && computers.some((c) => c.v === r.computer))?.computer || "";
     if (missingAccount) ledAccount = "";
     if (missingAgent) ledAgent = keptAgents.join("\n");
     if (missingProvider) ledProvider = keptProviders.join("\n");
@@ -4840,8 +4861,10 @@ function renderLedger() {
   renderPeriod();
   renderArchive();
 
-  const unknown = !l.total && l.unread; // none read, not none made (#11204)
-  if (unknown) costUnread(l.unread);
+  const untold = l.remotes?.find((r) => "remote:" + r.provider === ledComputer);
+  const unknown = untold || !l.total && l.unread; // none read, not none made (#11204)
+  if (untold) costHead("—", "", ledUntold(untold));
+  else if (unknown) costUnread(l.unread);
   else costHead(fmtCost(l, l.provider), l.unpriced ? unpricedCalls(l.unpriced) : "", unpricedCallsWhy(l.unpriced));
 
   // the filters: choices seen in the period, and failures alone
@@ -4901,6 +4924,10 @@ function renderLedger() {
     $("#ledSum").append(" · ", jump);
   }
   $("#ledSum").title = unknown || sum.join() == exact.join() ? "" : exact.join(" · ");
+  // what is here of a Remote magpie not reached now is as it last was
+  for (const r of l.remotes || []) {
+    if (r.at && (!ledComputer || ledComputer === "others" || ledComputer === r.computer)) $("#ledSum").append(" · " + t("{label}: {value}", { label: r.name, value: asOf(r.at) }));
+  }
   // the two sources and their total, in the same block of cells as the totals
   // above them: what magpie carried, what it only read about in the agents'
   // own session files, and the two together. Each is a filter: picking one
@@ -4978,7 +5005,7 @@ function renderLedger() {
     wrap.classList.add("none");
     const filtered = ledLabel || ledPurpose || ledDay || ledRoute || ledAgent || ledProvider || ledAccount || ledComputer || ledCallerKey || ledModel || ledVia || ledFailed || ledRetried || ledQuery.trim();
     const none = noCallsIn(period);
-    wrap.replaceChildren(el("div", "led-none", l.unread ? logUnread(l.unread) : filtered ? t("No requests match these filters.") : t(none, { n: periodHours(period) })));
+    wrap.replaceChildren(el("div", "led-none", untold ? ledUntold(untold) : l.unread ? logUnread(l.unread) : filtered ? t("No requests match these filters.") : t(none, { n: periodHours(period) })));
     if (!filtered && !l.unread) readsNote(wrap.firstChild);
     ledFit();
     ledHScroll();
@@ -5656,7 +5683,7 @@ async function readSessions() {
   const signal = rangeSignal("sessions", range);
   let s, st, o;
   try {
-    [s, st, o] = await Promise.all([readOnce("sessions"), readOnce("sessions/stats?days=" + sessDays() + (label && "&label=" + encodeURIComponent(label)), signal), sessOverview(q, signal)]);
+    [s, st, o] = await Promise.all([readOnce("sessions?effort=0"), readOnce("sessions/stats?days=" + sessDays() + (label && "&label=" + encodeURIComponent(label)), signal), sessOverview(q, signal)]);
   } catch (e) {
     if (range !== sessRange || label !== sessLabel || ledAborted(e)) return;
     throw e;
@@ -5692,7 +5719,7 @@ function readOnce(path, signal) {
 // sessOverview reads a query's overview, once while a read of it is under
 // way: the page's reload, a filter's and a range's each asked for their
 // own (#2278)
-const sessOverview = (q, signal) => readOnce("sessions/overview?" + q, signal);
+const sessOverview = (q, signal) => readOnce("sessions/overview?" + q + "&effort=0", signal);
 
 // the overview's query: the range and the filters
 const sessOverQ = () => new URLSearchParams({ days: sessDays(), agent: sessAgent === "all" ? "" : sessAgent, model: sessModel, [sessIsRepo(sessFolder) ? "repo" : "cwd"]: sessFolder, ...(sessLabel && { label: sessLabel }) }).toString();
@@ -6632,7 +6659,7 @@ function renderSessTop() {
       const had = sessFull.get(s.key);
       if (!open && (!had || had.error)) {
         sessFull.set(s.key, "…");
-        api("sessions/one?key=" + encodeURIComponent(s.key)).then((full) => sessFull.set(s.key, full), (e) => sessFull.set(s.key, { error: e.message }))
+        api("sessions/one?key=" + encodeURIComponent(s.key) + "&effort=0").then((full) => sessFull.set(s.key, full), (e) => sessFull.set(s.key, { error: e.message }))
           .then(() => { if (sessTopOpen === s.key && view === "usage" && usageTab === "sessions") renderSessTop(); });
       }
       renderSessTop();

@@ -92,12 +92,9 @@ func namedUnder(entries []Entry, g Group, pid string) []string {
 // replacedPatterns are the patterns of the user's group that importing g
 // over it replaces, none when it isn't over one.
 func replacedPatterns(g Group, over bool) []string {
-	if over {
-		for _, o := range Groups() {
-			if o.ID == g.ID && !o.Auto && !o.Hidden {
-				return o.Match
-			}
-		}
+	all := Groups()
+	if i := replacedAt(all, g.ID, over); i >= 0 {
+		return all[i].Match
 	}
 	return nil
 }
@@ -146,17 +143,6 @@ func planPatterns(entries []Entry, g Group, use map[string]string, had []string)
 		out = append(out, one)
 	}
 	return out
-}
-
-// asImported are the patterns of shared group g as importing it with no
-// pick of the user's makes them (WithPatterns), what the gallery counts:
-// over the group here that has g's ID, if any.
-func asImported(entries []Entry, g Group, kept map[string]string) []PlanPattern {
-	if _, match := sharedModels(g); len(match) == 0 {
-		return nil
-	}
-	over := g.ID != ""
-	return planPatterns(entries, g, WithPatterns(SharedGroup{Group: g}, nil, kept, over), replacedPatterns(g, over))
 }
 
 // WithPatterns is use with each pattern of shared group s whose provider

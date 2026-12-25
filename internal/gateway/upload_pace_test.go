@@ -121,7 +121,30 @@ func localProxy(t *testing.T) *url.URL {
 		t.Fatal(err)
 	}
 	var open sync.WaitGroup
-	t.Cleanup(func() { ln.Close(); open.Wait() })
+	var mu sync.Mutex
+	var conns []net.Conn
+	shut := false
+	keep := func(c net.Conn) {
+		mu.Lock()
+		defer mu.Unlock()
+		conns = append(conns, c)
+		if shut {
+			c.Close()
+		}
+	}
+	t.Cleanup(func() {
+		ln.Close()
+		// An HTTP/2 connection whose last stream isn't put away yet is no
+		// idle one to the client's CloseIdleConnections: it stays open for
+		// the client's 90 s.
+		mu.Lock()
+		shut = true
+		for _, c := range conns {
+			c.Close()
+		}
+		mu.Unlock()
+		open.Wait()
+	})
 	open.Add(1)
 	go func() {
 		defer open.Done()
@@ -130,6 +153,7 @@ func localProxy(t *testing.T) *url.URL {
 			if err != nil {
 				return
 			}
+			keep(c)
 			open.Add(1)
 			go func() {
 				defer open.Done()
@@ -145,6 +169,7 @@ func localProxy(t *testing.T) *url.URL {
 					return
 				}
 				defer v.Close()
+				keep(v)
 				v.(*net.TCPConn).SetWriteBuffer(64 << 10)
 				io.WriteString(c, "HTTP/1.1 200 Connection established\r\n\r\n")
 				open.Add(1)
@@ -213,6 +238,19 @@ func TestUploadPaceIsTheWaysUp(t *testing.T) {
 					tr.Proxy = http.ProxyURL(localProxy(t))
 				}
 				tr.TLSClientConfig = &tls.Config{RootCAs: pool, ServerName: "127.0.0.1"}
+				// The client's own send buffer has a set size too. NOT
+				// covered by a green run: a real one on Linux can grow while
+				// the body goes out, what it grew by counts as gone up, and
+				// the pace reads too high (#11523: 3.1 MB/s told where 1.7
+				// went, on ubuntu CI). The gateway sets no size.
+				tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+					c, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+					if err != nil {
+						return nil, err
+					}
+					c.(*net.TCPConn).SetWriteBuffer(64 << 10)
+					return c, nil
+				}
 				t.Cleanup(tr.CloseIdleConnections)
 				rt := stallGuard{tr}
 				addr := way.ln.Addr().String()

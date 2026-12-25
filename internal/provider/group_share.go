@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,6 +31,26 @@ type SharedGroup struct {
 	Magpie  string `json:"magpie"`
 	Version int    `json:"version"`
 	Group   Group  `json:"group"`
+	// Models are the models the group's patterns matched when it was shared
+	// (PublicShare), written as members are, and Unnamed how many more of
+	// them there were: to show what the patterns stood for, and no part of
+	// the group. Only a group shared on usemagpie.ai says them, and a
+	// magpie from before them reads the group without them.
+	Models  []string `json:"models,omitempty"`
+	Unnamed int      `json:"unnamed,omitempty"`
+	// slug is the id a group made of it asks for, when it goes by another
+	// name than Group.Name (Worded)
+	slug string
+}
+
+// Worded is s named and noted so. A group made of it still goes by the
+// id its own name makes: what its author's agents ask for.
+func (s SharedGroup) Worded(name, note string) SharedGroup {
+	if name = strings.TrimSpace(name); name != "" && name != strings.TrimSpace(s.Group.Name) {
+		s.slug, s.Group.Name = cmp.Or(s.slug, GroupSlug(s.Group.Name)), name
+	}
+	s.Group.Note = note
+	return s
 }
 
 // ShareGroup is group id as text to paste into another magpie: its
@@ -62,12 +83,21 @@ func copied[T any](v T) (T, error) {
 
 // sharedGroup is group id as ShareGroup shares it.
 func sharedGroup(id string) (SharedGroup, error) {
+	g, err := groupToShare(id)
+	if err != nil {
+		return SharedGroup{}, err
+	}
+	return sharedOf(g)
+}
+
+// groupToShare is group id, to share: one hidden is none.
+func groupToShare(id string) (Group, error) {
 	all := Groups()
 	i := slices.IndexFunc(all, func(g Group) bool { return g.ID == id && !g.Hidden })
 	if i < 0 {
-		return SharedGroup{}, fmt.Errorf("no group %q", id)
+		return Group{}, fmt.Errorf("no group %q", id)
 	}
-	return sharedOf(all[i])
+	return all[i], nil
 }
 
 // sharedOf is group g as sharedGroup shares it.
@@ -133,8 +163,9 @@ type Imported struct {
 	// same model (AutoGroupOf), "shared → here"; and the patterns of a
 	// provider that isn't here taken from one that is (WithPatterns).
 	Instead []string `json:"instead,omitempty"`
-	// NoMatch are those patterns kept as written, which match nothing, and
-	// Patterns what use said of each, itself for one the user left so: an
+	// NoMatch are the patterns that match nothing here now, one of a
+	// provider that isn't here kept as written among them, and Patterns
+	// what use said of each of those, itself for one the user left so: an
 	// import of a later version says the same again (WithPatterns).
 	NoMatch  []string          `json:"noMatch,omitempty"`
 	Patterns map[string]string `json:"-"`
@@ -173,6 +204,8 @@ func ReadShared(text string) (SharedGroup, error) {
 		Magpie  string          `json:"magpie"`
 		Version int             `json:"version"`
 		Group   json.RawMessage `json:"group"`
+		Models  json.RawMessage `json:"models"`
+		Unnamed json.RawMessage `json:"unnamed"`
 	}
 	if err := json.Unmarshal([]byte(text[start:end+1]), &probe); err != nil || probe.Magpie != ShareMark {
 		return s, notOne
@@ -190,6 +223,7 @@ func ReadShared(text string) (SharedGroup, error) {
 		return s, &ShareError{Why: "unreadable", Err: err}
 	}
 	s.Magpie, s.Version = probe.Magpie, probe.Version
+	s.readModels(probe.Models, probe.Unnamed)
 	s.Group.Name, s.Group.Note = termsafe.Line(s.Group.Name), termsafe.Text(s.Group.Note)
 	return s, nil
 }
@@ -225,6 +259,11 @@ func importGroup(text string, over bool) (Imported, error) {
 // sent to one of this magpie's instead, or left out (""), in place of
 // what memberHere finds.
 func ImportShared(s SharedGroup, use map[string]string, over bool) (Imported, error) {
+	// ReadShared refused it already; a caller that read it another way is
+	// held to the same
+	if err := sharedWork(s.Group); err != nil {
+		return Imported{}, &ShareError{Why: "unreadable", Err: err}
+	}
 	g, res, err := planShared(s, use, over)
 	if err != nil {
 		return res, err
@@ -247,6 +286,13 @@ type ImportPlan struct {
 	Members []PlanMember `json:"members"`
 	// Patterns are the group's own patterns, and what each is here
 	Patterns []PlanPattern `json:"patterns,omitempty"`
+	// Models are the models its patterns matched for the one who shared
+	// it, Unnamed how many more there were (SharedGroup.Models), and Serves
+	// how many of the Of models it names this magpie serves (SharedHere).
+	Models  []PlanModel `json:"models,omitempty"`
+	Unnamed int         `json:"unnamed,omitempty"`
+	Serves  int         `json:"serves"`
+	Of      int         `json:"of"`
 	// Rules are the group's rules, and Dropped how many of them are left
 	// out (Imported.Rules).
 	Rules   int `json:"rules,omitempty"`
@@ -259,8 +305,12 @@ type ImportPlan struct {
 	ClassifierShared string `json:"classifierShared,omitempty"`
 	ClassifierPicked bool   `json:"classifierPicked,omitempty"`
 	Asks             bool   `json:"asks,omitempty"`
-	// Replaces is the user's group importing replaces (over), by id.
+	// Replaces is the user's group importing replaces (over), by id; Was
+	// is that group now, and To what importing makes of it, for what
+	// changes in it to be shown: nil when it replaces none, To when Empty.
 	Replaces string `json:"replaces,omitempty"`
+	Was      *Group `json:"was,omitempty"`
+	To       *Group `json:"to,omitempty"`
 	// Empty: none of its members is here, so nothing would be added
 	// (ShareError none_here).
 	Empty bool `json:"empty,omitempty"`
@@ -285,6 +335,13 @@ type PlanMember struct {
 	Served bool `json:"served,omitempty"`
 }
 
+// PlanModel is one model a shared group's patterns matched for the one
+// who shared it, and whether this magpie serves it now.
+type PlanModel struct {
+	Shared string `json:"shared"`
+	Served bool   `json:"served,omitempty"`
+}
+
 // PlanImport is ImportShared's ImportPlan, saving nothing.
 func PlanImport(s SharedGroup, use map[string]string, over bool) ImportPlan {
 	g, res, err := planShared(s, use, over)
@@ -294,19 +351,37 @@ func PlanImport(s SharedGroup, use map[string]string, over bool) ImportPlan {
 	if cs := s.Group.Classifiers(); len(cs) > 0 {
 		plan.ClassifierShared = strings.TrimPrefix(strings.TrimSpace(cs[0]), "magpie/")
 	}
-	if res.Replaced {
-		plan.Replaces = g.ID
+	here := modelsHere()
+	entries, all := here.entries, here.all
+	if i := replacedAt(all, s.Group.ID, over); i >= 0 {
+		was := all[i]
+		was.Members, was.Match = ownMembers(was)
+		was.Matched = nil
+		plan.Replaces, plan.Was = was.ID, &was
+		if err == nil {
+			plan.To = &g
+		}
 	}
 	var sErr *ShareError
 	if errors.As(err, &sErr) && sErr.Why == "none_here" {
 		plan.Empty = true
 		plan.Name = strings.TrimSpace(s.Group.Name)
 	}
-	entries, all, off := providerEntries(), Groups(), disabledNow()
-	members, _ := sharedModels(s.Group)
+	members, matched := sharedNames(s)
+	plan.Unnamed, plan.Of = s.Unnamed, len(members)+len(matched)
+	for _, m := range matched {
+		pm := PlanModel{Shared: m, Served: here.serves(m)}
+		if pm.Served {
+			plan.Serves++
+		}
+		plan.Models = append(plan.Models, pm)
+	}
 	for _, m := range members {
 		m = strings.TrimSpace(m)
-		pm := PlanMember{Shared: m, Here: memberHere(entries, all, m), Served: servedHere(entries, all, off, m)}
+		pm := PlanMember{Shared: m, Here: memberHere(entries, all, m), Served: here.serves(m)}
+		if pm.Served {
+			plan.Serves++
+		}
 		if pm.Here == "" {
 			pm.Near = nearHere(entries, m)
 		}
@@ -514,6 +589,13 @@ func sameHere(entries []Entry, m string) []string {
 	return out
 }
 
+// replacedAt is where in all the group importing a shared one of that id
+// replaces (over) is: the user's of that id, -1 for none.
+func replacedAt(all []Group, id string, over bool) int {
+	id = strings.ToLower(strings.TrimSpace(id))
+	return slices.IndexFunc(all, func(o Group) bool { return over && id != "" && o.ID == id && !o.Auto && !o.Hidden })
+}
+
 // planShared is the group ImportShared saves, and what it made of the
 // shared one, saving nothing.
 func planShared(s SharedGroup, use map[string]string, over bool) (Group, Imported, error) {
@@ -569,8 +651,9 @@ func planShared(s SharedGroup, use map[string]string, over bool) (Group, Importe
 	for _, p := range plans {
 		if p.Here != p.Shared {
 			res.Instead = append(res.Instead, p.Shared+" → "+p.Here)
-		} else if p.Gone {
-			res.NoMatch = append(res.NoMatch, p.Shared)
+		}
+		if p.Models == 0 {
+			res.NoMatch = append(res.NoMatch, p.Here)
 		}
 		if p.Gone && use[p.Shared] == p.Here {
 			if res.Patterns == nil {
@@ -635,9 +718,7 @@ func planShared(s SharedGroup, use map[string]string, over bool) (Group, Importe
 		g.Off = slices.DeleteFunc(g.Off, func(m string) bool { return slices.Contains(in, m) })
 	}
 	g.Pick, g.Review = said(g.Pick), said(g.Review)
-	id := strings.ToLower(strings.TrimSpace(g.ID))
-	// the user's group of that id, which importing replaces (over)
-	mine := slices.IndexFunc(all, func(o Group) bool { return over && id != "" && o.ID == id && !o.Auto && !o.Hidden })
+	mine := replacedAt(all, g.ID, over)
 	// rules by intent, or an effort picked per turn, ask a classifier
 	asks := g.Effort == EffortAuto || slices.ContainsFunc(g.Rules, func(r Rule) bool { return r.Intent != "" })
 	if pick, ok := use[UseClassifier]; ok {
@@ -702,7 +783,7 @@ func planShared(s SharedGroup, use map[string]string, over bool) (Group, Importe
 		// the user's group of that id: its name stays free of the others'
 		// names, and what the text can't carry stays as it is
 		old := all[mine]
-		g.Name, _ = freeGroupName(slices.DeleteFunc(slices.Clone(all), func(o Group) bool { return o.ID == id }), name, id)
+		g.Name, _ = freeGroupName(slices.DeleteFunc(slices.Clone(all), func(o Group) bool { return o.ID == old.ID }), name, old.ID)
 		g.ID = old.ID
 		g.Accounts = old.Accounts
 		g.Keys = slices.Clone(old.Keys)
@@ -728,65 +809,9 @@ func planShared(s SharedGroup, use map[string]string, over bool) (Group, Importe
 		res.Replaced = true
 		return g, res, nil
 	}
-	g.Name, g.ID = freeGroupName(all, name, "")
+	g.Name, g.ID = freeGroupName(all, name, s.slug)
 	g.Auto, g.Hidden, g.Disabled, g.Pinned = false, false, false, false
 	return g, res, nil
-}
-
-// SharedHere is how many of a shared group's models this magpie can serve
-// now, and of how many: what the gallery shows of each group. A member is
-// here when its provider serves it, or another one the same model. A
-// pattern counts as one, here when it matches a model as it would be
-// imported (WithPatterns; g's ID is the group here it was imported as, ""
-// for none, and kept what its patterns were taken as), so a full count
-// hides none that matches nothing. of is 0 for a
-// group with nothing here that names no model, only whose ("custom/*" of a
-// provider this magpie hasn't; NG_shiyu on X, told of 0/0 models), and for
-// one whose patterns could take long to match: nobody asked for it yet, a
-// look at the gallery is enough.
-func SharedHere(g Group, kept map[string]string) (here, of int) {
-	members, match := sharedModels(g)
-	if sharedWork(g) != nil || slices.ContainsFunc(match, onlyBacktracking) {
-		return 0, 0
-	}
-	entries, all, off := providerEntries(), Groups(), disabledNow()
-	for _, m := range members {
-		if servedHere(entries, all, off, m) {
-			here++
-		}
-	}
-	names := len(members) > 0
-	for _, p := range asImported(entries, g, kept) {
-		if p.Models > 0 {
-			here++
-		}
-		names = names || patternNames(p.Shared)
-	}
-	if here == 0 && !names {
-		return 0, 0
-	}
-	return here, len(members) + len(match)
-}
-
-// servedHere is whether shared member m, or the same model of another
-// provider, can be asked here now: memberHere has a member of a provider
-// that is off, or that lists no such model, as it is.
-func servedHere(entries []Entry, all []Group, off func(pid, model string) bool, m string) bool {
-	to := memberHere(entries, all, m)
-	if to == "" {
-		return false
-	}
-	model, _ := memberEffortIn(entries, to)
-	if strings.HasPrefix(model, GroupPrefix) || slices.ContainsFunc(entries, func(e Entry) bool { return e.ID == model }) {
-		return true
-	}
-	// one it serves and doesn't list
-	if pid, id, ok := strings.Cut(model, "/"); ok && !off(pid, id) {
-		if p, err := Find(pid); err == nil && p.On() && isModel(entries, model) {
-			return true
-		}
-	}
-	return len(sameHere(entries, m)) > 0
 }
 
 // sharedModels are the members and patterns of shared group g, each pattern
@@ -809,22 +834,6 @@ func patternTakes(entries []Entry, p string) int {
 		}
 	}
 	return n
-}
-
-// patternNames is whether a shared group's pattern says which models it is
-// for: not when it is every one of a provider that isn't here, or can't be
-// read.
-func patternNames(p string) bool {
-	r, err := compileRule(p)
-	if err != nil {
-		return false
-	}
-	pid, _, ok := strings.Cut(strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(strings.TrimPrefix(p, FreePrefix)), RegexpPrefix), "^"), "/")
-	if !ok || Slug(pid) != pid || !r.takes(Entry{ID: pid + "/\x00", Free: true}) {
-		return true
-	}
-	_, err = Find(pid)
-	return err == nil
 }
 
 // memberHere is what member m of a shared group is in this magpie: m
