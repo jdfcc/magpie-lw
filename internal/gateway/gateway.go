@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -349,7 +350,7 @@ type wiresKey struct{}
 // only where something asks for one: a request refused before any name is
 // looked up pays for nothing.
 func withWires(r *http.Request) *http.Request {
-	load := sync.OnceValue(func() map[string]string { return settings.Shared().Wires() })
+	load := sync.OnceValue(func() map[string]string { return settings.Ref().Wires() })
 	return r.WithContext(context.WithValue(r.Context(), wiresKey{}, load))
 }
 
@@ -360,7 +361,7 @@ func wiresOf(ctx context.Context) map[string]string {
 	if load, ok := ctx.Value(wiresKey{}).(func() map[string]string); ok {
 		return load()
 	}
-	return settings.Shared().Wires()
+	return settings.Ref().Wires()
 }
 
 // The reasons serve gives a model move of its own (ModelMove.Why);
@@ -3352,7 +3353,7 @@ func (s *Server) countOn(w http.ResponseWriter, r *http.Request, p provider.Prov
 	}
 	// the names in force, read at most once however many candidates are
 	// counted, and not at all where there are none
-	wires := sync.OnceValue(func() map[string]string { return settings.Shared().Wires() })
+	wires := sync.OnceValue(func() map[string]string { return settings.Ref().Wires() })
 	for i, c := range counts {
 		// xAI's own API checks the tools and messages counted as it
 		// checks a turn's (xai_body.go, #3392)
@@ -4640,6 +4641,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		if words != "" {
 			// a subagent a rule sends elsewhere mustn't take its agent's
 			// conversation with it: each keeps where it is on its own
+			if ruleReq.sessioned && !ruleReq.subagent {
+				ruleReq.answeredBefore() // as it came, for the rules of a group in it
+				words = carryStick(scope, words, affinityIDOf(r.Header, func() string { return "" }), ruleReq, factsOf(from, plain), time.Now())
+			}
 			scope += "|" + words
 		}
 	} else {
@@ -4902,7 +4907,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// key or account added while the conversation runs doesn't take it over
 	// (#63): its reasoning, sealed by the account that wrote it, is refused
 	// by another.
-	before, beforeAff := len(cands), slices.Clone(cands)
+	// (affineAt moves none of them where they are: it answers with a list
+	// of its own, or this one as it came)
+	before, beforeAff, plBefore := len(cands), cands, pl
 	inOrder := routingOf(p.Routing) == provider.Ordered
 	if isGroup {
 		inOrder = routingOf(g.Routing) == provider.Ordered
@@ -4924,6 +4931,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		underWay.lead = lead
 	}
 	cands, pl, aff, stuck := affineAt(stickAt, scope, mode, rotate, spread, inOrder, hit != nil && hit.Ended > 0, r.Header, from, plain, cands, pl)
+	if isGroup && rotate && aff.Why == "new-turn" && anyStaysPut(ms) {
+		sticks.Lock()
+		st, _ := stickOf(stuck)
+		sticks.Unlock()
+		if next, nextPl, ok := nextOver(ms, st, beforeAff, plBefore); ok {
+			cands, pl = next, nextPl
+		}
+	}
 	if factsOf(from, plain).summary {
 		cands, pl = stayCompacted(scope, stuck, compactedKin(r.Header, affinity, metadata), aff, cands, pl)
 	}
@@ -4984,18 +4999,32 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	if led := ruleLed(hit, ms, cands); strings.HasPrefix(led, provider.GroupPrefix) {
 		ruled = homed(ms, []string{led})
 	}
-	// the rules of the groups in the group, down the one that goes first
+	// what the groups in the group say, their Stays and their rules, down
+	// the one that goes first
 	var nested []NestedRule
 	var nestedAt []string
-	if ruleReq != nil && !modelRuled(hit, ms, cands) {
+	var stays *nestedStays
+	if isGroup && anyStaysPut(ms) {
+		stays = &nestedStays{scope: provider.GroupPrefix + g.ID, words: words, outer: stuck, id: affinity, in: r.Header, from: from, written: plain, hold: underWay.hold}
+	}
+	if (ruleReq != nil || stays != nil) && !modelRuled(hit, ms, cands) {
 		picked := ""
 		if hit != nil {
 			picked = hit.Pick
 		}
+		staysNow := stays
+		if leadAccount != "" {
+			staysNow = nil // sealed to the account its lead is on
+		}
 		// a group in it the turn is moved into part way through decides
 		// then, when this group saw the turn begin (ruleIn)
-		nested, nestedAt, cands, pl = s.nestedRules(ruleAt, ruleReq, ruleAgent, ask, ruled, cands, pl, aff, picked, hit != nil && !hit.Waits)
+		nested, nestedAt, cands, pl = s.nestedRules(staysNow, ruleAt, ruleReq, ruleAgent, ask, ruled, cands, pl, aff, picked, hit != nil && !hit.Waits)
 	}
+	if stays != nil && len(stays.left) > 0 {
+		strictAlone, strictLeft = true, append(strictLeft, stays.left...)
+	}
+	// a compaction one of the rules sent to a model of its own
+	sentAway := hit != nil && hit.Compact || slices.ContainsFunc(nested, func(n NestedRule) bool { return n.Rule != nil && n.Rule.Compact })
 	if anyRefused() {
 		// who refused this conversation before goes after the others,
 		// the rule's pick too: its words are still in it (refusedConvs)
@@ -5213,6 +5242,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	repicked := 0    // times Copilot's Auto was asked again for a model the account is served
 	floored := false // the reply's length raised to what the provider takes
 	plainFor := ""   // the account and model asked again without effort updates (#617)
+	// what another account sealed, left out of a request asked again after
+	// a refusal that named nothing (foreignSeals), and the vendor asked
+	unsealed, unsealedFor := map[[sha256.Size]byte]bool(nil), ""
 	// the account and model asked again for a reply that fits the window
 	// the prompt leaves, and how long that is (roomCap)
 	roomFor, roomCap := "", 0
@@ -5312,7 +5344,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	// the user gave the group or the provider a Patience, or every group
 	// one: kept for a real Codex too, where magpie's own isn't
 	// (codexAsksAgain)
-	patienceSet := isGroup && (g.Patience != 0 || settings.Shared().GroupPatience != 0) || !isGroup && p.Patience != 0
+	patienceSet := isGroup && (g.Patience != 0 || settings.Ref().GroupPatience != 0) || !isGroup && p.Patience != 0
 	// a member to be asked again is rate limited or overloaded, for longer
 	// perhaps than a real Codex goes on asking by itself: the rounds are
 	// kept for it (codexAsksAgain)
@@ -5360,7 +5392,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 	}
 	// the plan as it stands for the tries: whether the one that answers
 	// stood in for a member listed ahead of its own (standsInFor)
-	plannedCs, plannedOrder := slices.Clone(cands), pl.order
+	plannedCs, plannedOrder := listedAt(cands), pl.order
 	// the row of the try before, when it failed and handed the request
 	// on, written once the next try begins
 	var failedRow func()
@@ -5796,7 +5828,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		// sessions' turns planned at 88.5% of a 90% cap, checked once a
 		// reading said 90%, both went, to 93%)
 		var atCap *capHold
-		gate := near && aff.Why != "strict" && (len(cands) > 1 || userCapped(c))
+		gate := near && !stays.strictly(aff, c) && (len(cands) > 1 || userCapped(c))
 		if gate {
 			atCap = capHeld(c.p, c.p, c.model, time.Now())
 		}
@@ -6112,7 +6144,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			report = nil
 		}
 		cacheReportTry(hw, report)
-		if streams && !settings.Shared().NoLoopGuard {
+		if streams && !settings.Ref().NoLoopGuard {
 			// a reply stuck in a loop is ended, not let run to its limit
 			// (#1359)
 			hw.loop = &loopGuard{}
@@ -6164,6 +6196,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// conversation, isn't sent to be refused again; its own is
 			if b, ok := withoutRefused(stuck, c.vendor(), attemptBody); ok {
 				attemptBody = b
+			}
+			if c.vendor() == unsealedFor {
+				if b, ok := withoutTheseSeals(attemptBody, unsealed); ok {
+					attemptBody = b
+				}
 			}
 		}
 		if isGroup {
@@ -6243,16 +6280,19 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 		// are masked again on every turn, so once one is, every later
 		// turn is told the same, and its cached prefix holds
 		if (maskedHits.n > 0 || added.any()) && notesPlaceholders(c.p, from, attemptBody) {
-			if b := withPlaceholderNote(from, attemptBody); !sameSlice(b, attemptBody) {
-				attemptBody = b
+			if note := placeholderNoteIn(from, attemptBody); note.now != "" {
+				b := note.in(attemptBody)
 				// a body of its own again, held until the next try's:
 				// every step of the try checked and split the whole
 				// conversation anew, which one value masked doubled the
-				// CPU of a turn with
+				// CPU of a turn with. What is known of the body it was
+				// made from holds for all but the note
+				known := note.known(attemptBody, b)
+				attemptBody = b
 				if letNoted != nil {
 					letNoted()
 				}
-				letNoted = holdBodyScoped(b, nil)
+				letNoted = holdBodyScoped(b, known)
 			}
 		}
 		if hint := s.antigravityForeseen(c.p, from, attemptBody); !last && hint != "" {
@@ -6691,7 +6731,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 				// the reasoning its calls carry that this one refused
 				// earlier in the conversation isn't sent to be refused
 				// again (reasoning_carry.go, #4798)
-				ctx = withSealScope(ctx, c.p.ID, stuck, c.vendor())
+				var gone map[[sha256.Size]byte]bool
+				if c.vendor() == unsealedFor {
+					gone = unsealed
+				}
+				ctx = withSealScope(ctx, c.p.ID, stuck, c.vendor(), gone)
 			}
 			// a key or account with a MaxConcurrency is asked once one of
 			// its slots is free, in turn; the agent gone while it waits,
@@ -7445,6 +7489,24 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			s.trace.update(tr, func(t *Route) { t.Fail = failForeign })
 			failTo(w, kept, from, call.Status, call.Error)
 			break
+		}
+		if unsealed == nil && call.To == provider.Responses && !hw.passing && hw.code() == http.StatusBadRequest && unnamedRefusal(c.p.Name, hw.errBody()) {
+			// refused without a word of why, and it carries what another
+			// is known to have sealed: Command Code says no more of
+			// reasoning it can't read (#11530). Asked once more without
+			// that, and only if it is answered then is it remembered as
+			// refused here (noteRefused, below): the cause may have been
+			// another
+			if unsealed = foreignSeals(stuck, c.vendor(), from, attemptBody); unsealed != nil {
+				unsealedFor = c.vendor()
+				try.Fail = failForeign
+				s.trace.update(tr, func(t *Route) { t.Tries[len(t.Tries)-1] = try })
+				i--
+				continue
+			}
+		}
+		if unsealedFor == c.vendor() && call.Status > 0 && call.Status < 400 {
+			noteRefused(stuck, unsealedFor, slices.Collect(maps.Keys(unsealed)))
 		}
 		if updated && !outgrew && !hw.passing && hw.code() == 400 {
 			// the upstream turned the update items away: asked again as
@@ -8742,8 +8804,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// there is (imwhatiam123 on Discord: Stays: Strict moved a
 			// session from Qoder CN to WorkBuddy AI after a reply broke
 			// off, the stick gone and the retry routed as a new one)
-			if (hit == nil || !hit.Compact) && aff.Why != "strict" {
-				unanswered(stuck, c)
+			if !sentAway {
+				if aff.Why != "strict" || stays != nil && stays.strict != nil {
+					unanswered(stuck, c)
+				}
+				stays.unanswered(c, ms)
 			}
 			if hw.looped != "" {
 				// the model looped (#1359): its account and key are not at
@@ -8808,8 +8873,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			noteTrySpeed(c, try, call.Usage.Output, call.Usage.Reasoning, ended)
 			// a compaction a rule sent to a model of its own leaves the
 			// conversation, and the turn's size, where they were
-			if hit == nil || !hit.Compact {
-				answeredStanding(stuck, c, aff.Turn, call.Usage, standsInFor(c, plannedCs, plannedOrder), aff.Within, start, aff.summed)
+			if !sentAway {
+				stoodIn := standsInFor(c, plannedCs, plannedOrder)
+				for _, at := range append([]string{stuck}, stays.keys(c, ms, provider.AffinitySession, provider.AffinityStrict)...) {
+					answeredStanding(at, c, aff.Turn, call.Usage, stoodIn, aff.Within, start, aff.summed)
+				}
 				underWay.ended = turnEnded(call.Usage.Stop) && !compacts
 				// what it answered, it holds: whatever it refused as too
 				// long on the way is forgotten (#3453)
@@ -8819,11 +8887,13 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// fallback whose own native compaction is off too, whose seal
 			// only it can read (#2271)
 			sealedBy = &c
-			if hit != nil && !hit.Compact {
-				ruleAnswered(ruleAt, call.Usage, coldAfter(c.p), c)
-			}
-			for _, at := range nestedAt {
-				ruleAnswered(at, call.Usage, coldAfter(c.p), c)
+			if !sentAway {
+				if hit != nil {
+					ruleAnswered(ruleAt, call.Usage, coldAfter(c.p), c)
+				}
+				for _, at := range nestedAt {
+					ruleAnswered(at, call.Usage, coldAfter(c.p), c)
+				}
 			}
 		} else if hw.refused {
 			try.Fail = refusalFail(hw.failMsg)
@@ -8854,7 +8924,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, from provider.Pro
 			// ends when it would
 			// WorkBuddy's 400 11133 is the model's moment, and rests
 			// nobody here either (wbModelState)
-			if (try.Fail == failVerify || try.Fail == failRestricted || strictAlone && try.Rest == nil) && !held && !heldRestricted && !hw.modelState && !hw.sessionRequired && try.Fail != failLocalCapacity {
+			if (try.Fail == failVerify || try.Fail == failRestricted || strictAlone && stays.strictly(aff, c) && try.Rest == nil) && !held && !heldRestricted && !hw.modelState && !hw.sessionRequired && try.Fail != failLocalCapacity {
 				// the last one left rests too, for the app to show and the
 				// next requests to be held
 				rest := s.restAfter(c, call.Status, hw.header, []byte(call.Error))
@@ -9000,8 +9070,9 @@ func (s *Server) attempt(w http.ResponseWriter, r *http.Request, from provider.P
 	if h, ok := w.(*holdWriter); ok {
 		// the agent has the reply: the body isn't asked with again, and
 		// only cacheOnce may read it yet
+		id := p.ID
 		h.onceKept(func() {
-			if call.To != provider.Anthropic || s.countsApart(p, model) {
+			if call.To != provider.Anthropic || s.countsApart(id, model) {
 				body = nil
 			}
 		})
@@ -11795,7 +11866,7 @@ func (s *Server) passthrough(w http.ResponseWriter, r *http.Request, p provider.
 		}
 		return b
 	}
-	bufp := passBufs.Get().(*[]byte)
+	bufp := passBufs.Get()
 	defer putPassBuf(bufp)
 	buf := *bufp
 	var rerr error

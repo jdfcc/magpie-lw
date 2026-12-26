@@ -631,13 +631,22 @@ func perKeyEvery(p provider.Provider, model string, from provider.Protocol) (out
 		rest = append(rest, c)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return keyFit(out[i].p, model, from) < keyFit(out[j].p, model, from) })
-	pool := out[:0:0]
-	for _, c := range out {
-		if c.p.KeyProtocol == out[0].p.KeyProtocol {
-			pool = append(pool, c)
-		} else {
-			aside = append(aside, c)
+	same := func(c *candidate) bool { return c.p.KeyProtocol == out[0].p.KeyProtocol }
+	pool := out
+	for i := range out {
+		if same(&out[i]) {
+			continue
 		}
+		// the first set aside: those before it are the pool
+		pool = append(out[:0:0], out[:i]...)
+		for j := i; j < len(out); j++ {
+			if same(&out[j]) {
+				pool = append(pool, out[j])
+			} else {
+				aside = append(aside, out[j])
+			}
+		}
+		break
 	}
 	return pool, aside, rest, barred
 }
@@ -817,6 +826,16 @@ func (s *Server) planFor(p provider.Provider, model string, from provider.Protoc
 // at their caps), and comes back true once one such was seen. order is
 // cs's rows, as restLast takes them.
 func standInsOut(cs []candidate, order, left []Weighed, other bool) ([]candidate, []Weighed, []Weighed, bool) {
+	// a candidate is some 3 KB: a list nothing is left out of goes on as
+	// it is
+	stands, seen := false, other
+	for i := range cs {
+		none := cs[i].p.NoStandIn
+		stands, seen = stands || none && seen, seen || !none
+	}
+	if !stands {
+		return slices.Clip(cs), slices.Clip(order), left, seen
+	}
 	keep := cs[:0:0]
 	kept := order[:0:0]
 	for i, c := range cs {
@@ -1900,7 +1919,7 @@ func restLast(out []candidate, pl planned) ([]candidate, planned) {
 		return out, pl
 	}
 	now := time.Now()
-	over := settings.Shared().BusyLoad
+	over := settings.Ref().BusyLoad
 	signedOut := provider.SignedOut()
 	var ready, busy, resting, last, lack, lackResting, gone []candidate
 	var wReady, wBusy, wResting, wLast, wLack, wLackResting, wGone []Weighed
@@ -3446,7 +3465,7 @@ func windowIn(served func() []provider.Entry, p provider.Provider, model string)
 			return e.Context
 		}
 	}
-	return settings.Shared().CappedOwn(p.ContextOf(model))
+	return settings.Ref().CappedOwn(p.ContextOf(model))
 }
 
 // roomIn is the most tokens a provider's model takes before it refuses a
@@ -4797,7 +4816,7 @@ const heldNever = 100 * 365 * 24 * time.Hour
 // (#1421, LoneFireBlossom: an agent that reads a status, not a stream's
 // error, to fail over or retry itself), read once a try.
 func heldAfterSet() time.Duration {
-	n := settings.Shared().KeepHeldAfter
+	n := settings.Ref().KeepHeldAfter
 	switch {
 	case n == nil || *n == 0:
 		return keepHeldAfter
@@ -5301,7 +5320,7 @@ func (h *holdWriter) handBack() bool {
 // times as Settings' RefusalRetries says, every one left when it is unset
 // (#248).
 func refusalAsksAgain(n int) bool {
-	retries := settings.Shared().RefusalRetries
+	retries := settings.Ref().RefusalRetries
 	return retries == nil || *retries < 0 || n <= *retries
 }
 
@@ -5365,31 +5384,48 @@ func (h *holdWriter) keepQueued() func() {
 	if !h.streams || h.alive == nil || h.alive.proto == provider.Gemini {
 		return func() {}
 	}
-	done, over := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(over)
+	began := time.Now()
+	look := func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if (time.Since(began) >= h.heldAfter() || h.alive.sent) && (h.ctx == nil || h.ctx.Err() == nil) {
+			h.keepAlive()
+			if h.alive.sent {
+				h.hold = true
+			}
+		}
+	}
+	return onceIn(watchEvery, func(done <-chan struct{}) {
 		tick := time.NewTicker(watchEvery)
 		defer tick.Stop()
-		began := time.Now()
 		for {
+			look()
 			select {
 			case <-done:
 				return
 			case <-tick.C:
-				h.mu.Lock()
-				if (time.Since(began) >= h.heldAfter() || h.alive.sent) && (h.ctx == nil || h.ctx.Err() == nil) {
-					h.keepAlive()
-					if h.alive.sent {
-						h.hold = true
-					}
-				}
-				h.mu.Unlock()
 			}
 		}
-	}()
+	})
+}
+
+// onceIn runs f in a goroutine of its own once wait has passed, and the
+// returned func ends it: f is told by done, and has returned, or never
+// began, once that func has. Most tries are over before their first look
+// is due (watch, keepQueued): begun at once, each made two goroutines and
+// four handoffs between threads for a reply of a few milliseconds that
+// neither had anything to do for.
+func onceIn(wait time.Duration, f func(done <-chan struct{})) (end func()) {
+	done, over := make(chan struct{}), make(chan struct{})
+	t := time.AfterFunc(wait, func() {
+		defer close(over)
+		f(done)
+	})
 	return func() {
 		close(done)
-		<-over
+		if !t.Stop() { // begun: Stop says true only to one that never will be
+			<-over
+		}
 	}
 }
 
@@ -5424,50 +5460,61 @@ func (h *holdWriter) watch() func() {
 	if !first && !h.streams {
 		return func() {}
 	}
-	done, over := make(chan struct{}), make(chan struct{})
-	go func() {
-		defer close(over)
+	start := time.Now()
+	var sent time.Duration
+	wait := watchEvery
+	if first {
+		if h.sending != nil {
+			sent = h.sending()
+		}
+		wait = min(wait, h.firstWait)
+	}
+	h.mu.Lock()
+	if h.heard.IsZero() {
+		h.heard = start // the request to the vendor, nothing heard yet
+	}
+	h.mu.Unlock()
+	return onceIn(wait, func(done <-chan struct{}) {
 		var deadline <-chan time.Time
 		var timer *time.Timer
-		var sent time.Duration
-		start := time.Now()
 		if first {
-			if h.sending != nil {
-				sent = h.sending()
-			}
-			timer = time.NewTimer(h.firstWait)
+			timer = time.NewTimer(h.firstWait - time.Since(start))
 			defer timer.Stop()
 			deadline = timer.C
 		}
 		tick := time.NewTicker(watchEvery)
 		defer tick.Stop()
-		h.mu.Lock()
-		began := time.Now()
-		if h.heard.IsZero() {
-			h.heard = began // the request to the vendor, nothing heard yet
+		// look is what is done each watchEvery, false once there is no more
+		// to look for
+		look := func() bool {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if first && h.started() {
+				first = false
+			}
+			if !first && !h.streams {
+				return false
+			}
+			// an agent already kept alive (keepQueued, an earlier try)
+			// goes on hearing one every keepaliveEvery: waiting
+			// keepHeldAfter again left it up to twice that with none
+			if time.Since(start) >= h.heldAfter() || h.alive != nil && h.alive.sent {
+				h.keepQuiet()
+			}
+			h.onClock()
+			return true
 		}
-		h.mu.Unlock()
+		if wait == watchEvery && !look() {
+			return
+		}
 		for {
 			select {
 			case <-done:
 				return
 			case <-tick.C:
-				h.mu.Lock()
-				if first && h.started() {
-					first = false
-				}
-				if !first && !h.streams {
-					h.mu.Unlock()
+				if !look() {
 					return
 				}
-				// an agent already kept alive (keepQueued, an earlier try)
-				// goes on hearing one every keepaliveEvery: waiting
-				// keepHeldAfter again left it up to twice that with none
-				if time.Since(began) >= h.heldAfter() || h.alive != nil && h.alive.sent {
-					h.keepQuiet()
-				}
-				h.onClock()
-				h.mu.Unlock()
 			case <-deadline:
 				if !first {
 					deadline = nil
@@ -5492,11 +5539,7 @@ func (h *holdWriter) watch() func() {
 				first = false
 			}
 		}
-	}()
-	return func() {
-		close(done)
-		<-over
-	}
+	})
 }
 
 // onClock reads a held stream's limits (scan: holdThinking, holdBuffered,

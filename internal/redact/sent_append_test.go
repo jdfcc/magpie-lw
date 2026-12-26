@@ -102,7 +102,7 @@ func TestSentFileGrowsByWhatWasSent(t *testing.T) {
 	sentMemo.Lock()
 	for k := range added {
 		pl, _ := sentMemo.cur.get(k)
-		want += len(appendSentEntry(nil, &k, pl))
+		want += len(appendSentEntry(nil, k, pl))
 	}
 	sentMemo.Unlock()
 	FlushSent()
@@ -184,7 +184,7 @@ func TestSentFileUncountedAddIsLeft(t *testing.T) {
 	}
 	k := sentKeyOf(77)
 	pl, _ := sentPlaces([]span{{start: 1, end: 5, kind: "SECRET", by: ByRule}})
-	if err := os.WriteFile(path, append(b, appendSentEntry(nil, &k, pl)...), 0o600); err != nil {
+	if err := os.WriteFile(path, append(b, appendSentEntry(nil, k, pl)...), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	sentMemo.Lock()
@@ -194,7 +194,7 @@ func TestSentFileUncountedAddIsLeft(t *testing.T) {
 	SetSentPath(path)
 	sentMemo.Lock()
 	loadSent()
-	n := len(sentMemo.old.texts)
+	n := sentMemo.old.texts.len()
 	_, uncounted := sentMemo.old.get(k)
 	sentMemo.Unlock()
 	if n != len(readSentFileBytes(t, b)) || uncounted {
@@ -233,9 +233,9 @@ func TestSentFileWrittenWholeAfterATurnover(t *testing.T) {
 		sentMemo.Lock()
 		if i%5 == 4 {
 			// a turnover: the older generation let go of
-			sentMemo.old, sentMemo.cur = sentMemo.cur, sentGen{texts: make(map[sentKey]uint32)}
+			sentMemo.old, sentMemo.cur = sentMemo.cur, sentGen{}
 		}
-		live := len(sentMemo.cur.texts) + len(sentMemo.old.texts)
+		live := sentMemo.cur.texts.len() + sentMemo.old.texts.len()
 		sentMemo.Unlock()
 		FlushSent()
 		if c := len(readSentFile(t, path)); c > live+live/4+256 {
@@ -248,15 +248,43 @@ func TestSentFileWrittenWholeAfterATurnover(t *testing.T) {
 // memo is written.
 func TestSentFileOthersWriteIsNotAddedTo(t *testing.T) {
 	cur, old := sentGens(100)
-	path := sentOnDisk(t, cur, old)
-	other := encodeSent(map[sentKey][]span{sentKeyOf(5): nil})
-	if err := writeSent(path, other); err != nil {
-		t.Fatal(err)
+	// the same texts by other keys: a file as long as ours
+	theirs := func(m map[sentKey][]span) map[sentKey][]span {
+		out := make(map[sentKey][]span, len(m))
+		for k, sp := range m {
+			k[14] = 9
+			out[k] = sp
+		}
+		return out
 	}
-	sendNew(1<<20, 1<<20+1)
-	FlushSent()
-	got := readSentFile(t, path)
-	if len(got) < len(cur) {
-		t.Fatalf("the file holds %d texts: added to another's file of 1", len(got))
+	var asLong []byte
+	t.Run("theirs", func(t *testing.T) {
+		b, err := os.ReadFile(sentOnDisk(t, theirs(cur), theirs(old)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		asLong = b
+	})
+	for name, other := range map[string][]byte{
+		"a shorter one": encodeSent(map[sentKey][]span{sentKeyOf(5): nil}),
+		"one as long":   asLong,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := sentOnDisk(t, cur, old)
+			if fi, err := os.Stat(path); err != nil || name == "one as long" && fi.Size() != int64(len(other)) {
+				t.Fatalf("ours isn't as long as theirs, %d: %v, %v", len(other), fi, err)
+			}
+			if err := writeSent(path, other); err != nil {
+				t.Fatal(err)
+			}
+			sendNew(1<<20, 1<<20+1)
+			FlushSent()
+			got := readSentFile(t, path)
+			for k := range cur {
+				if _, ok := got[k]; !ok {
+					t.Fatalf("the file holds %d texts and not ours: added to another's", len(got))
+				}
+			}
+		})
 	}
 }

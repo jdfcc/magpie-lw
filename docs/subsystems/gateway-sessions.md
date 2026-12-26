@@ -2105,7 +2105,10 @@ The log's full blocks are kept in log-v1.bin
 ([`log_disk.go`](../../internal/usage/log_disk.go)) and mapped, not read
 into the heap, on every system: a long history's 45 MB stayed there for
 good on Windows, and the collector let the heap grow by as much again
-(#8258). A
+(#8258). A start under new code parses the whole log instead; the save
+after it, and each later one with 1 MB of full blocks in the heap
+(`logHeapMost`), moves them to the pages of the file it wrote
+(`logDiskMapped`). A
 save renames over the mapped file; a Windows that refuses has the old one
 set aside first
 ([`log_change_windows.go`](../../internal/usage/log_change_windows.go)).
@@ -2113,7 +2116,7 @@ requests-v1.bin is still read into the heap on Windows: its mapping is in
 `rowSource`'s files, and a change there has every user's call shards read
 again, so it waits for the next change that moves `rowSourceKey` anyway
 (#9673).
-`TestLogDiskBlocksMapped`, `TestRenameOverMapped`, `TestRenameAsideOfMapped`.
+`TestLogDiskBlocksMapped`, `TestLogDiskSavedBlocksMapped`, `TestRenameOverMapped`, `TestRenameAsideOfMapped`.
 
 ### Bandwidth
 
@@ -2157,7 +2160,8 @@ names of the tools and files, not the text. 32 readings of at most 2 MB
 (`pastMost`, `TestPromptPastIsBounded`) are kept, and none in a gateway at
 rest. The last six messages, the system prompt and the tools are read every
 time (`TestPromptReadOnIsTheWholePrompt`). The facts a request is routed by
-(`bodyFacts`: its turn, folder, and whether it is a compaction) are read on
+(`bodyFacts`: its turn, folder, the user's last words, and whether it is a
+compaction) are read on
 the same way (`factsPast`,
 [`facts_past.go`](../../internal/gateway/facts_past.go)), from a place where
 the model had just spoken and the user or a tool speaks next. What can't be

@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/gwmw"
 	"github.com/yetone/magpie/internal/imgmask"
 	"github.com/yetone/magpie/internal/pii"
@@ -29,9 +30,12 @@ import (
 type Masker struct{}
 
 // Wanted says settings st ask for anything to be masked.
-func Wanted(st settings.Settings) bool {
-	st = Live(st)
-	return st.Redact || st.RedactPersonal || len(st.RedactWords) > 0
+func Wanted(st settings.Settings) bool { return WantedIn(&st) }
+
+// WantedIn is Wanted of settings read in place (settings.Ref), st as Live
+// has it: each request asks a few times over.
+func WantedIn(st *settings.Settings) bool {
+	return !st.MaskingOff && (st.Redact || st.RedactPersonal || len(st.RedactWords) > 0)
 }
 
 // Live is st as masking reads it: with masking turned off as a whole
@@ -91,6 +95,15 @@ func WithUnread(ctx context.Context) (context.Context, func() int) {
 
 // optionsCtx is options with the model's wait ending with ctx, for the
 // route ctx has (WithRoute).
+// modelThere is whether the model masking asks is on disk, looked at once a
+// request: its options are made more than once, and the masked session's key
+// is made of the same (Fingerprint), each time a stat of every file of it.
+var modelThere filememo.Once[bool]
+
+func installed(m pii.Model) bool {
+	return modelThere.Get(m.ID()+" "+pii.Root(), m.Installed)
+}
+
 func optionsCtx(ctx context.Context) redact.Options {
 	st := settings.Shared()
 	forced, _ := ctx.Value(forcedKey{}).(bool)
@@ -121,7 +134,7 @@ func optionsOf(ctx context.Context, st settings.Settings) redact.Options {
 		// whose plugin is off or whose files are gone is the same, with
 		// nothing to download (Settings → Privacy & Security says so)
 		m := picked(st)
-		if m.Installed() {
+		if installed(m) {
 			o.MinScore = pii.Threshold(st.RedactModelScore, m)
 			o.Model = model(ctx, m, o.MinScore, st.RedactModel)
 			gens = append(gens, m.Generation())
@@ -248,7 +261,7 @@ func toGuard() {
 	}
 	g := pii.Of(pii.AstrLinkGuard)
 	g.Download(func() {
-		if settings.Shared().RedactModelName == "" && settings.UseRedactModel(pii.AstrLinkGuard) == nil {
+		if settings.Ref().RedactModelName == "" && settings.UseRedactModel(pii.AstrLinkGuard) == nil {
 			pii.Of(pii.PrivacyFilter).Stop()
 			g.Warm()
 		}
@@ -465,7 +478,7 @@ func find(ctx context.Context, m pii.Model, texts []string) ([][]redact.Found, e
 // ModelOn says Settings → Privacy & Security's local model masks requests, as the
 // user turned it on: only then is a request held back for a model that
 // fails, and waited for it strictWait (model's strict).
-func ModelOn() bool { return settings.Shared().RedactModel }
+func ModelOn() bool { return settings.Ref().RedactModel }
 
 // ModelBusy says what the local model is doing that a request may wait
 // on, for the error of one that waited too long: "" when nothing.
