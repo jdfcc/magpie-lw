@@ -4753,7 +4753,8 @@ function routingPage(part) {
       // window its words say, v but where routing held it back by its own
       leadTo(row.nameEl, w, true);
       leadTo(row.provEl, w, !!row.provEl.textContent);
-      const v = planSeat(w);
+      const weighed = at(r.time), v = planSeat(w, weighed), heldBy = heldSeat(w, weighed);
+      const tier = tiered(w) ? heldBy.tier : "fine";
       let f = v;
       // its account's card, the windows of the model it was weighed for
       const card = day ? null : seatCard(w);
@@ -4828,13 +4829,13 @@ function routingPage(part) {
       // row names that one ("5h 2% left · all but used up"), as a resting
       // row says its own in red
       else if (w.known) {
-        if ((w.creditsLast && !r.order[0]?.creditsLast) || (tiered(w) && group(w) !== "fine")) f = w;
+        if ((w.creditsLast && !r.order[0]?.creditsLast) || tier !== "fine") f = heldBy.seat;
         figure = f;
         const soon = usedRenews(f);
         s = w.creditsLast && !r.order[0]?.creditsLast ? rowQuota(f, "{n} used · on credits · after the others", "{n} left · on credits · after the others")
-          : tiered(w) && group(w) === "spent" && w.credits ? rowQuota(f, "{n} used · on credits", "{n} left · on credits")
-          : tiered(w) && group(w) === "spent" ? rowQuota(f, "{n} used · all but used up", "{n} left · all but used up")
-          : tiered(w) && group(w) === "low" ? rowQuota(f, "{n} used · kept for last", "{n} left · kept for last")
+          : tier === "spent" && w.credits ? rowQuota(f, "{n} used · on credits", "{n} left · on credits")
+          : tier === "spent" ? rowQuota(f, "{n} used · all but used up", "{n} left · all but used up")
+          : tier === "low" ? rowQuota(f, "{n} used · kept for last", "{n} left · kept for last")
           : (b = behindWhy(r, w)) === "kept" ? rowQuota(f, "{n} used · conversation kept on another", "{n} left · conversation kept on another")
           : b === "sooner" && soon ? rowQuota(f, "{n} used · renews in {d} · one renewing sooner goes first", "{n} left · renews in {d} · one renewing sooner goes first", { d: dur(soon - n) })
           : b === "expires" && soon ? rowQuota(f, "{n} used · renews in {d} · one whose credits expire sooner goes first", "{n} left · renews in {d} · one whose credits expire sooner goes first", { d: dur(soon - n) })
@@ -4947,7 +4948,7 @@ function routingPage(part) {
       // the dot stops pulsing, as it has not failed
       const quiet = flying && (active || r).id === cur.id && !cur.done && cur.contentAt && Date.now() - cur.contentAt >= liveQuietMs;
       row.li.classList.toggle("quiet", !!quiet);
-      row.li.classList.toggle("low", !!(tiered(w) && w.known && group(w) !== "fine"));
+      row.li.classList.toggle("low", !!(w.known && tier !== "fine"));
       row.li.classList.toggle("rest", !!resting || gave.has(id));
       row.li.classList.toggle("left", !!w.unlisted || !!w.window);
       // in the colour of the agent whose request is on it: the one it
@@ -7172,14 +7173,41 @@ function routingPage(part) {
   // (planWindow) of what the Usage page read for the account or key that
   // stops it, in place of the fullest one routing weighed it by, so the row's
   // words name the window its bar is. w itself on a kept day, with no card
-  // or when the two are one window; routing's tiers and order still go by w
-  function planSeat(w) {
+  // or when the two are one window and the card is no newer than the
+  // request that weighed w (since): a card read after it, as Refresh on the
+  // Usage page or beside the account reads one, has the newer figure of
+  // that window too (噜噜噜~ on Discord: the row said the week's 95% until
+  // the next request, the account's card 0%). Routing's order goes by w
+  function planSeat(w, since = Infinity) {
     const q = day || w.free || w.balance != null ? null : seatCard(w);
     const ws = q ? familyWindows(stopping(q).windows) || [] : [];
     const x = barWindow(ws);
-    if (!x || (w.known && x.name === (w.usedWindow || (ws.length === 1 ? x.name : "")))) return w;
+    if (!x || (!readSince(q, since) && w.known && x.name === (w.usedWindow || (ws.length === 1 ? x.name : "")))) return w;
+    return windowSeat(w, q, x);
+  }
+  // windowSeat: w with the figure of x, a window of its card q, named when
+  // the card has more than one or the request's own words named it
+  function windowSeat(w, q, x) {
     const count = x.limit > 0 ? { amount: x.amount, limit: x.limit, unit: x.unit } : { amount: undefined, limit: undefined, unit: undefined };
-    return { ...w, used: x.used, usedWindow: (familyWindows(q.windows) || []).length > 1 ? x.name : "", ...count, usedRenews: x.resetsAt || "", renews: [] };
+    return { ...w, used: x.used, usedWindow: (familyWindows(q.windows) || []).length > 1 || x.name === w.usedWindow ? x.name : "", ...count, usedRenews: x.resetsAt || "", renews: [] };
+  }
+  // readSince: the card q was read after since, a request's time. One that
+  // shows an older reading, as the last one failed (asOf), was not
+  function readSince(q, since) { return !!q && !q.asOf && !!q.readAt && at(q.readAt) > since; }
+  // heldSeat: w by its fullest window, the one routing weighed it by, for a
+  // row whose words are why it was held back, and the tier (group) that puts
+  // it in: both of its card when that was read since. A newer reading only
+  // takes a row out of a tier: one it would put in is for routing to say,
+  // at the next request
+  function heldSeat(w, since) {
+    const was = group(w), q = was === "fine" || !w.known || day || w.free || w.balance != null ? null : seatCard(w);
+    if (!readSince(q, since)) return { seat: w, tier: was };
+    const ws = (familyWindows(stopping(q).windows) || []).filter((x) => !x.unlimited && !quotaNoShare(x));
+    if (!ws.length) return { seat: w, tier: was };
+    const share = (y) => 100 * (1 - leftOf(y)), x = ws.reduce((a, b) => share(b) > share(a) ? b : a);
+    const weekLow = share(x) < 98 && !ws.some((y) => windowHours(y) < 24 && share(y) >= 90);
+    const by = group({ used: share(x), weekLow });
+    return { seat: windowSeat(w, q, x), tier: by === "spent" ? was : by };
   }
   // foldQuota: what a fold's accounts have left together, from the Usage
   // page's readings (mergeQuotas), as its strip of all of a provider's
@@ -9317,8 +9345,11 @@ function routingPage(part) {
   }
   function goGroup(g) {
     const ws = Object.entries(g.weights || {}).filter(([, n]) => n > 0 && n !== 1);
-    return { ...g, weights: Object.fromEntries(ws.filter(([, n]) => n >= 2).map(([id, n]) => [id, Math.floor(n)])),
-      weightTenths: Object.fromEntries(ws.filter(([, n]) => !Number.isInteger(n)).map(([id, n]) => [id, Math.round(n * 10)])) };
+    // none is left out, as Go leaves it out: a group with no weights goes
+    // as it came
+    const some = (es) => es.length ? Object.fromEntries(es) : undefined;
+    return { ...g, weights: some(ws.filter(([, n]) => n >= 2).map(([id, n]) => [id, Math.floor(n)])),
+      weightTenths: some(ws.filter(([, n]) => !Number.isInteger(n)).map(([id, n]) => [id, Math.round(n * 10)])) };
   }
   function groupsFrom(x) {
     x = x && typeof x === "object" ? x : {};
@@ -11552,7 +11583,7 @@ function routingPage(part) {
     gSmartAbort = ctl;
     gSmartStep = null;
     gSmartT0 = performance.now();
-    gSmart = { ...was, busy: true };
+    gSmart = { ...was, busy: true, err: "" };
     renderGroups();
     const tick = async () => {
       if (gSmartAbort !== ctl) return;
@@ -11574,7 +11605,10 @@ function routingPage(part) {
       smartMore.value = "";
     } catch (e) {
       if (gSmartAbort !== ctl) return;
-      gSmart = { ...was, busy: false };
+      // why stays in the box until the next ask: the status line's words are
+      // gone in seconds, and the box then looked as if nothing had been
+      // asked (hhhhhhhhhhh on Discord)
+      gSmart = { ...was, busy: false, err: e.message || String(e) };
       status(e.message, "err");
     }
     gSmartAbort = null;
@@ -12063,6 +12097,7 @@ function routingPage(part) {
     };
     const acts = el("div", "acts");
     const parts = [];
+    const why = s.err && !s.busy ? [el("div", "note err rt-gsmart-missing rt-gsmart-why", t("No draft: {e}", { e: s.err }))] : [];
     if (!d) {
       gTry = null;
       smartText.setAttribute("aria-label", t("Smart create"));
@@ -12095,7 +12130,7 @@ function routingPage(part) {
           b.onclick = () => { smartText.value = t(idea); askSmart(smartText.value); };
           ideas.append(b);
         }
-        parts.push(ideas);
+        parts.push(ideas, ...why);
         acts.append(drafterPick(), el("span", "grow"), button("Cancel", "", closeSmart), button("Draft it", "primary", () => askSmart(smartText.value)));
         parts.push(acts);
       }
@@ -12154,7 +12189,7 @@ function routingPage(part) {
     more.append(smartMore);
     if (s.busy) more.append(busyLine(), button("Stop", "", stopSmart));
     else more.append(button("Change", "", () => askSmart(smartMore.value, g)));
-    parts.push(more);
+    parts.push(more, ...why);
     if (d.current && !s.busy) {
       const ideas = el("div", "rt-gsmart-ideas");
       for (const idea of SMART_EDIT_IDEAS) {
