@@ -894,7 +894,7 @@ function routingPage(part) {
   };
   const API = { anthropic: "Anthropic", chat: "OpenAI", responses: "OpenAI Responses", gemini: "Gemini" };
   const MODES = {
-    "": ["Quota first", "Quota first: of the accounts with quota to spare, the one whose allowance renews soonest goes first — what it has left would be lost at the reset. The week decides; an account with five hours and no week goes by its five hours, and one whose month its weeks can no longer use up before it renews by its week. One at 90% or more waits until the others can't answer; one resting after a failure goes last."],
+    "": ["Quota first", "Quota first: the account whose allowance renews soonest goes first, by its week; one at 90% of its five hours goes last."],
     order: ["In order", "In order: the first answers everything until it can't; then the next."],
     drain: ["Until used up", "Until used up: one answers everything until its quota is used up; then the next, which keeps them even after the one before renews."],
     // guhailin3 on X (routes.PaceDrain)
@@ -902,7 +902,7 @@ function routingPage(part) {
     // the unit that goes round is the user's message (Wing8Aqua on X)
     rotate: ["In turn", "In turn: each message you send goes to the next account, round the list; the agent's tool calls for it stay on the same one. With Stays on Auto, a conversation on DeepSeek's API stays on one while DeepSeek still has it cached; with Stays on Session, a whole conversation stays on one instead."],
     usage: ["Least used first", "Least used first: the account with the most of its allowance left goes first; a key by the tokens magpie sent it lately."],
-    pace: ["Use before expiry", "Use before expiry: the account with the most left per hour until it is lost goes first — at its reset, or, when credits in it expire sooner, by those that expire first; an account with five hours and no week by what its five hours have left per hour. One at 90% or more waits until the others can't answer; a key by the tokens magpie sent it lately."],
+    pace: ["Use before expiry", "Use before expiry: the account with the most left and the least time to use it goes first; one at 90% of its five hours goes last."],
     manual: ["Manual", "Manual: every request goes to the model picked on the group's card, over its own accounts or keys."],
     // a provider's keys or a subscription's accounts by weight (#841,
     // rubbzha on X); both strings as the provider editor's routing options
@@ -1297,22 +1297,22 @@ function routingPage(part) {
       const own = weighedWith(r, f);
       if (own.length > 1) return firstWhy({ ...r, order: own, group: null });
       if (placeRouting(r, f) === "weight") return t("By weight: it's {who}'s share — each model takes requests as the weight set beside it says.", { who: w });
-      const ahead = r.order.filter((x) => x !== f && x.rest).map(who);
+      const ahead = r.order.filter((x) => x !== f && x.rest);
       return ahead.length
-        ? t("In order: with {rested} resting after a failure, {who} is the first that can answer.", { rested: ahead.join(", "), who: w })
+        ? t("In order: with {rested} resting after a failure, {who} is the first that can answer.", { rested: memList(ahead), who: w })
         : t("In order: {who} is first, and answers everything while it can.", { who: w });
     }
     const peers = r.order.filter((x) => x !== f && !x.fallback && !x.rest);
     const someKnown = r.order.some((x) => x.known);
-    const rested = r.order.filter((x) => x !== f && !x.fallback && x.rest).map(who);
-    const restedTo = (s) => rested.length ? t("With {rested} resting after a failure, {who} goes first: ", { rested: rested.join(", "), who: w }) + s : null;
+    const rested = r.order.filter((x) => x !== f && !x.fallback && x.rest);
+    const restedTo = (s) => rested.length ? t("With {rested} resting after a failure, {who} goes first: ", { rested: memList(rested), who: w }) + s : null;
     switch (f.routing) {
       case "order": return rested.length
-        ? t("In order: with {rested} resting after a failure, {who} is the first that can answer.", { rested: rested.join(", "), who: w })
+        ? t("In order: with {rested} resting after a failure, {who} is the first that can answer.", { rested: memList(rested), who: w })
         : t("In order: {who} is first, and answers everything while it can.", { who: w });
       case "drain": return t("Until used up: {who} is the one in use, and answers everything until it is used up.", { who: w });
       case "pace-drain": return t("Before expiry, one by one: {who} is the one in use, picked for the most left per hour until it is lost, and answers everything until it is used up.", { who: w });
-      case "rotate": return t("In turn: it's {who}'s turn — each request starts one further along.", { who: w });
+      case "rotate": return t("In turn: this message goes to {who}, the next message to the one after.", { who: w });
       case "weight": return t(f.kind === "account" ? "By weight: it's {who}'s share — each account takes requests as its weight says." : "By weight: it's {who}'s share — each key takes requests as its weight says.", { who: w });
       case "free":
         if (f.free) return restedTo(t("it costs nothing there, so it's spent first."))
@@ -1708,7 +1708,7 @@ function routingPage(part) {
       const held = t("Rule {n} ({when}) sent turn {turn} to {use} as it began; the turn stays with whoever took it then.", { n: x.n, when, turn: x.turn, use: x.use });
       if (x.compact) {
         if (!lead) return null;
-        const passed = x.small?.length ? " " + t("Passed over, as the conversation is longer than they take: {models}.", { models: x.small.map((id) => useName(r, id)).join(", ") }) : "";
+        const passed = x.small?.length ? " " + t("Passed over, as the conversation is longer than they take: {models}.", { models: memList(x.small.map((id) => useName(r, id))) }) : "";
         // the summary written where the conversation is cached, for less
         if (x.stay) return t("The agent is compacting the conversation. Rule {m} sends the summary to {other}, but the conversation is cached on {use} (about {tokens} tokens), and writing the summary there costs about {stay} against {move} on {other}, so it stays on {use}.", { m: x.stay.n, other: useName(r, x.stay.use), use: x.use, tokens: tokens(x.stay.tokens), stay: usd(x.stay.cost?.stay || 0), move: usd(x.stay.cost?.move || 0) }) + passed;
         return t("The agent is compacting the conversation, so rule {n} sends the summary to {use}; the conversation stays on the model it was on.", { n: x.n, use: x.use }) +
@@ -1735,8 +1735,8 @@ function routingPage(part) {
       if (x.left) return t("Turn {turn} begins and rule {n} matches — {when} — so {use} goes first. The conversation is cached on another model, but over the about {steps} requests a turn takes here, moving costs about {move} against {stay} for staying.", { turn: x.turn, n: x.n, when, use: x.use, steps: Math.round(x.left.steps), move: usd(x.left.move), stay: usd(x.left.stay) }) + dir;
       // it left a warm cache for what the turn asks: what that cost
       const sw = x.switch ? " " + t("The conversation was cached on {from}: moving is reckoned at about {move} for the turn, against {stay} for staying.", { from: useName(r, x.switch.from), move: usd(x.switch.move), stay: usd(x.switch.stay) }) : "";
-      if (x.more?.length) return t("Turn {turn} begins and rule {n} matches — {when} — so {use} goes first, then {more}, which the rule names after it; the later rules' and the group's others stay behind them.", { turn: x.turn, n: x.n, when, use: x.use, more: x.more.map((id) => useName(r, id)).join(", ") }) + sw + dir;
-      if (x.then?.length) return t("Turn {turn} begins and rule {n} matches — {when} — so {use} goes first; if it fails, {then}, which the rules after it that match too name, then the group's others.", { turn: x.turn, n: x.n, when, use: x.use, then: x.then.map((id) => useName(r, id)).join(", ") }) + sw + dir;
+      if (x.more?.length) return t("Turn {turn} begins and rule {n} matches — {when} — so {use} goes first, then {more}, which the rule names after it; the later rules' and the group's others stay behind them.", { turn: x.turn, n: x.n, when, use: x.use, more: memList(x.more.map((id) => useName(r, id))) }) + sw + dir;
+      if (x.then?.length) return t("Turn {turn} begins and rule {n} matches — {when} — so {use} goes first; if it fails, {then}, which the rules after it that match too name, then the group's others.", { turn: x.turn, n: x.n, when, use: x.use, then: memList(x.then.map((id) => useName(r, id))) }) + sw + dir;
       return t("Turn {turn} begins and rule {n} matches — {when} — so {use} goes first; the group's others stay behind it if it fails.", { turn: x.turn, n: x.n, when, use: x.use }) + sw + dir;
     }
     if (x.use && x.instead) return lead ? t("Rule {n} matches, but {use} has no account or key that can take this request, so a later matching rule puts {instead} first.", { n: x.n, use: x.use, instead: useName(r, x.instead) }) : null;
@@ -1756,6 +1756,56 @@ function routingPage(part) {
   }
   // costText is what staying and moving were reckoned to cost the turn
   const costText = (c) => c ? " " + t("Staying is reckoned at about {stay} for the turn, moving at {move}.", { stay: usd(c.stay), move: usd(c.move) }) : "";
+  // memList writes a sentence's list of members, names or the order's own;
+  // while a story is told it is kept with what it counts, for its line to
+  // fold (memsIn)
+  let memLists = null;
+  const memList = (xs, s) => {
+    const of = (k) => xs.every((x) => x.kind === k);
+    s ??= xs.map((x) => typeof x === "string" ? x : who(x)).join(", ");
+    memLists?.set(s, { list: s, n: xs.length, say: of("account") ? "{n} accounts" : of("key") ? "{n} keys" : "{n} models" });
+    return s;
+  };
+  // memsIn is the longest list in a line, when it takes more than a line of
+  // the story's width: the steps' width is kept (memsW, measured again by
+  // their observer), as reading it lays the page out (#3164)
+  let memsW = 0, memsFont = "";
+  const memsPen = document.createElement("canvas").getContext("2d");
+  function memsIn(s) {
+    let f = null;
+    for (const l of memLists.values()) if (l.n > 3 && s.includes(l.list) && l.list.length > (f?.list.length || 0)) f = l;
+    if (!f || !(memsW ||= steps.clientWidth)) return null;
+    memsPen.font = memsFont ||= "12.5px " + getComputedStyle(steps).fontFamily;
+    return memsPen.measureText(f.list).width > memsW - 20 ? f : null;
+  }
+  // memFold writes a line with its list folded to how many it names, opened
+  // by a click anywhere on the line: dozens of a group's members took 11
+  // lines before the story began (skingstyle48487 on X). One opened stays
+  // open in the next requests' lines with the same list.
+  const memsOpen = new Set();
+  function memFold(li, s, f, told) {
+    const b = el("button", "rt-memb", t(f.say, { n: f.n })), box = el("div", "rt-mems", f.list);
+    b.type = "button";
+    b.append(svg(CHEV, 11, 1.7));
+    const draw = () => {
+      box.hidden = !memsOpen.has(f.list);
+      b.setAttribute("aria-expanded", String(!box.hidden));
+    };
+    draw();
+    li.classList.add("folds");
+    li.append(...told(s.replace(f.list, () => "\0")).flatMap((x) => {
+      const i = typeof x === "string" ? x.indexOf("\0") : -1;
+      return i < 0 ? [x] : [x.slice(0, i), b, x.slice(i + 1)];
+    }), box);
+    li.onclick = (e) => {
+      // the list, and words of the line being selected, are for copying
+      if (!b.contains(e.target) && (box.contains(e.target) || e.target.closest("button, a") || String(getSelection()))) return;
+      if (!memsOpen.delete(f.list)) memsOpen.add(f.list);
+      draw();
+      storyDrawn = ""; // measured again at its new height
+      holdStory();
+    };
+  }
   // treeText is a group's models, those of a group in it in brackets after
   // its name: a/m, Fast [b/m, c/m]; a member pinned to an account has the
   // account's name after it, a/m (Work), not its stable id (#9671)
@@ -5331,7 +5381,10 @@ function routingPage(part) {
   let storySeen = 0;
   new ResizeObserver(() => {
     if (storySeen) return;
-    storySeen = requestAnimationFrame(() => { storySeen = 0; storyW = steps.clientWidth; storyDrawn = ""; holdStory(); if (headOf) header(...headOf); });
+    storySeen = requestAnimationFrame(() => { storySeen = 0; storyW = steps.clientWidth; storyDrawn = "";
+      // what fits on a line is another at another width
+      if (storyW && memsW !== storyW) { memsW = storyW; memsFont = ""; if (logR) renderSteps(logR); }
+      holdStory(); if (headOf) header(...headOf); });
   }).observe(steps);
   // renderCtx draws the request's context window under its story, with
   // its session's prompts request by request; drawn again only when what
@@ -5514,9 +5567,10 @@ function routingPage(part) {
 
   function renderSteps(r) {
     const items = [];
+    memLists = new Map();
     const main = r.order.find((x) => !x.fallback);
     items.push([r.group
-      ? t("{agent} asked for the routing group {name}: {members}", { agent: agentName(r.agent), name: r.group.name, members: treeText(r.group) })
+      ? t("{agent} asked for the routing group {name}: {members}", { agent: agentName(r.agent), name: r.group.name, members: memList(r.group.members || [], treeText(r.group)) })
       : main && main.model !== r.model && wentOn(r) === r.model
       ? t("{agent} asked for {model}: {name} serves it, and the vendor is asked for {sent}", { agent: agentName(r.agent), model: r.model, name: main.name, sent: main.model })
       : t("{agent} asked for {model}", { agent: agentName(r.agent), model: r.model }) + " → " + (main?.name || r.provider), ""]);
@@ -5585,9 +5639,16 @@ function routingPage(part) {
     // its user can't reach): its line copies it. Its name rides as the
     // line's model, so another held request's line is drawn anew.
     if (r.done && r.held) items.push([t("magpie saved a report of where it held this request. If it keeps happening, send the report with yours."), "aside held", { model: r.held }]);
+    // a line's long list folded; the group's line says which one answered
+    const by = r.group && [...r.tries].reverse().find((tr) => tr.done && tryOk(tr)), one = by && tried(r, by);
+    const folds = items.map(([s, c], i) => {
+      const f = c === "" || c === "why" ? memsIn(s) : null;
+      return f && { ...f, end: i === 0 && one ? ` → ${one.provider}/${by.model || one.model}` : "" };
+    });
+    memLists = null;
     const aboutKey = (w) => w ? seat(w) : "";
     const logos = [...r.order, ...(r.left || [])].map(logoOf);
-    const key = JSON.stringify([tagKind(r), items.map(([s, c, tr, w]) => [s, c, tr?.model, tr?.served, aboutKey(w)]), logos]);
+    const key = JSON.stringify([tagKind(r), items.map(([s, c, tr, w], i) => [s, c, tr?.model, tr?.served, aboutKey(w), folds[i]]), logos]);
     // a different request starts its steps at the top, even when they say
     // what the last one's said (the box is routing.css's, #3764); the same
     // request keeps its scroll while its steps grow
@@ -5600,19 +5661,22 @@ function routingPage(part) {
     // again on every request that comes in and at each of its steps, so
     // with an agent at work every logo in it blinked on and off
     const was = new Map([...steps.children].map((li) => [li.dataset.k, li]));
-    const lis = items.map(([s, c, tr, w]) => {
-      const k = JSON.stringify([tagKind(r), s, c, tr?.model, tr?.served, aboutKey(w), logos]);
+    const lis = items.map(([s, c, tr, w], i) => {
+      const f = folds[i];
+      const k = JSON.stringify([tagKind(r), s, c, tr?.model, tr?.served, aboutKey(w), logos, f]);
       const old = was.get(k);
       if (old) { was.delete(k); return { li: old }; }
-      return { k, s, c, tr, w };
+      return { k, s, c, tr, w, f };
     });
     keepIcons(...was.values());
     replaceKeeping(steps, lis.map((x) => {
       if (x.li) return x.li;
-      const { k, s, c, tr, w } = x;
+      const { k, s, c, tr, w, f } = x;
       const li = el("li", c);
       li.dataset.k = k;
-      li.append(...(/^(why|ok|bad|wait|aside)$/.test(c) ? logoed(s, r, w) : [s]));
+      const told = (s) => /^(why|ok|bad|wait|aside)$/.test(c) ? logoed(s, r, w) : [s];
+      if (f) memFold(li, s + f.end, f, told);
+      else li.append(...told(s));
       if (c === "aside kind") li.prepend(kindTag(r), " ");
       if (c === "aside stood") li.prepend(movedTag(r), " ");
       if (c === "swap") li.prepend(swapTag(tr), " ");

@@ -1343,7 +1343,8 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 			// changed version kept with the backups (#1449)
 			Replace bool
 			// Seen updates a skill whose update has new warnings, once
-			// they were shown (library.HeldUpdate.Seen)
+			// they were shown (library.HeldUpdate.Seen), and installs
+			// what warns, several's by comma (library.UnseenError)
 			Seen string `json:"seen"`
 			// NoBackup deletes a skill's folder on skills/remove… rather
 			// than moving it to the backups, as the reader picked
@@ -1484,13 +1485,13 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 			// out of the agents' own files, each copied to the backups first
 			res, err = library.RemoveFoundHooks(in.Names)
 		case "plugins/install":
-			res, err = library.InstallPlugins(in.Source, in.Names, in.Agents)
+			res, err = unseenInstall(library.InstallPluginsSeen(in.Source, in.Names, in.Agents, in.Seen))
 		case "plugins/agents":
 			res, err = library.PluginAgents(in.Name, in.Agents)
 		case "plugins/on":
 			res, err = library.PluginOn(in.Name, in.On)
 		case "plugins/update":
-			res, err = library.UpdatePlugin(in.Name)
+			res, err = heldPlugin(library.UpdatePluginSeen(in.Name, in.Seen))
 			if res != nil {
 				// not an install: the page says whether it changed, or
 				// which of its parts were left out
@@ -1505,7 +1506,7 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 		case "plugins/update-all":
 			res, err = library.UpdatePlugins(nil)
 		case "plugins/upgrade":
-			res, err = library.UpgradePlugin(in.Name, in.Tag)
+			res, err = heldPlugin(library.UpgradePluginSeen(in.Name, in.Tag, in.Seen))
 		case "plugins/remove":
 			res, err = library.RemovePlugin(in.Name)
 		case "subagents/save":
@@ -1554,21 +1555,17 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 		case "commands/import":
 			res, err = library.ImportCommands(in.Paths)
 		case "subagents/import":
-			res, err = library.ImportSubagents(in.Source, in.Paths, in.Agents)
+			res, err = unseenInstall(library.ImportSubagentsSeen(in.Source, in.Paths, in.Agents, in.Seen))
 		case "skills/install":
 			ctx, done := library.WithDownload(r.Context(), in.Job)
-			if in.Dir != "" {
-				// into that project, for the agents named there
-				res, err = library.InstallSkillsInProjectCtx(ctx, in.Source, in.Paths, in.Dir, in.Agents)
-			} else {
-				res, err = library.InstallSkillsCtx(ctx, in.Source, in.Paths, in.Agents)
-			}
+			// with a dir, into that project, for the agents named there
+			res, err = unseenInstall(library.InstallSkillsSeen(ctx, in.Source, in.Paths, in.Dir, in.Agents, in.Seen))
 			done()
 		case "skills/add-calls":
 			// the skills of its repository a skill calls, added when the
 			// user asks (skill_calls.go)
 			ctx, done := library.WithDownload(r.Context(), in.Job)
-			res, err = library.AddSkillCalls(ctx, in.Name)
+			res, err = unseenInstall(library.AddSkillCallsSeen(ctx, in.Name, in.Seen))
 			done()
 		case "skills/create":
 			res, err = library.CreateSkill(in.Name, in.Description, in.Agents)
@@ -1678,11 +1675,7 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 			res, err = library.InstallServer(in.ID, in.Values, in.Agents)
 		case "market/skill":
 			ctx, done := library.WithDownload(r.Context(), in.Job)
-			if in.Dir != "" {
-				res, err = library.InstallMarketSkillInProjectCtx(ctx, in.Source, in.ID, in.Dir, in.Agents)
-			} else {
-				res, err = library.InstallMarketSkillCtx(ctx, in.Source, in.ID, in.Agents)
-			}
+			res, err = unseenInstall(library.InstallMarketSkillSeen(ctx, in.Source, in.ID, in.Dir, in.Agents, in.Seen))
 			done()
 		case "projects/add":
 			res, err = library.AddProject(in.Dir)
@@ -1793,4 +1786,24 @@ func oneOrMore(name string, names []string) []string {
 type biliSettingsView struct {
 	*library.BiliSettings
 	Models []modelRef `json:"models"`
+}
+
+// unseenInstall is an install that waits for warnings the user wasn't shown
+// yet, as no failure: the page shows them and asks (UnseenError).
+func unseenInstall(res *library.Result, err error) (*library.Result, error) {
+	var unseen *library.UnseenError
+	if errors.As(err, &unseen) {
+		return &library.Result{Changed: []string{}, Problems: []library.Problem{}, Warned: unseen.Held}, nil
+	}
+	return res, err
+}
+
+// heldPlugin is an update of a plugin that waits for its new warnings to be
+// seen, as no failure: the page shows them and asks (skills/update).
+func heldPlugin(res *library.Result, err error) (*library.Result, error) {
+	var warned *library.WarnedError
+	if errors.As(err, &warned) {
+		return &library.Result{Changed: []string{}, Problems: []library.Problem{}, Warned: []library.HeldUpdate{warned.HeldUpdate}}, nil
+	}
+	return res, err
 }

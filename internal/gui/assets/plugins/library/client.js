@@ -1273,7 +1273,57 @@ magpie.plugin("library", (ctx) => {
     if (verb === "update" || verb === "upgrade" || path === "all/sync") return t("Updating…");
     return t("Saving…");
   }
+  // what fetches something and installs it: one with warnings no list
+  // showed isn't installed until they were (library.UnseenError)
+  const INSTALLS = ["plugins/install", "skills/install", "skills/add-calls", "market/skill", "subagents/import"];
   async function change(path, body, done, settled, word) {
+    const ok = await makeChange(path, body, done, settled, word);
+    const held = ok && INSTALLS.includes(path) && lib.result?.warned;
+    if (!held?.length) return ok;
+    if (!await askInstall(held)) return false;
+    // what was seen before stays seen: the next answer has the others only
+    const seen = [body.seen, ...held.map((h) => h.seen)].filter(Boolean).join(",");
+    return change(path, { ...body, seen, job: undefined }, done, settled, word);
+  }
+
+  // The warnings of what an install fetched that nobody was shown (#11227):
+  // a plugin of the Claude market, one its marketplace keeps in another
+  // repository, a list left open till its download was gone. Asked over the
+  // sheet Install was pressed in, which stays as it is on Cancel.
+  async function askInstall(held) {
+    const k = await loadCheck();
+    if (!k) { status(t("Couldn't check it: {error}", { error: "skillcheck.js" }), "err", 6000); return false; }
+    const ask = el("dialog", "action-confirm lib-installask");
+    ask.setAttribute("aria-labelledby", "libInstallAsk");
+    const head = el("h2", "", held.length === 1 ? t("Install {name}?", { name: held[0].name }) : t("Install {n} with warnings?", { n: held.length }));
+    head.id = "libInstallAsk";
+    ask.append(head);
+    held.forEach((h, i) => {
+      const box = el("div", "lib-scanbox");
+      box.append(k.section(h.report, { title: held.length > 1 ? h.name : "", plain: i > 0 }));
+      ask.append(box);
+    });
+    const from = document.activeElement;
+    return new Promise((resolve) => {
+      const end = (yes) => {
+        ask.close();
+        ask.remove();
+        if (from?.isConnected) from.focus({ preventScroll: true });
+        resolve(yes);
+      };
+      const bar = el("div", "bar"), cancel = button(t("Cancel"), "", () => end(false));
+      bar.append(el("span", "grow"), cancel, button(t("Install"), "primary", () => end(true)));
+      ask.append(bar);
+      ask.addEventListener("cancel", (e) => { e.preventDefault(); end(false); });
+      // the sheet under it doesn't see its keys
+      ask.addEventListener("keydown", (e) => e.stopPropagation());
+      document.body.append(ask);
+      ask.showModal();
+      cancel.focus({ preventScroll: true });
+    });
+  }
+
+  async function makeChange(path, body, done, settled, word) {
     if (changing) return false;
     changing = true;
     const ev = window.event;
@@ -1290,9 +1340,9 @@ magpie.plugin("library", (ctx) => {
       const v = await api("library/" + path, body);
       take(v);
       status(""); // what it did, said next, or nothing for one that says nothing
-      // one skill's update refused for its new warnings: who asked for it
-      // shows them (confirmUpdate)
-      if (path !== "skills/update" || !lib.result?.warned?.length) report(v.result, done, null, settled);
+      // one skill's or plugin's update refused for its new warnings: who
+      // asked for it shows them (confirmUpdate), as change does an install's
+      if (![...INSTALLS, "skills/update", "plugins/update", "plugins/upgrade"].includes(path) || !lib.result?.warned?.length) report(v.result, done, null, settled);
       ok = true;
       return true;
     } catch (e) {
@@ -5008,7 +5058,10 @@ magpie.plugin("library", (ctx) => {
     // the render builds its body off the page and puts it in after this:
     // restored once it is in, before it is painted
     if (was) fits.push(() => { bar.scrollLeft = was; });
-    bar.addEventListener("scroll", () => { partsScroll[of] = bar.scrollLeft; }, { passive: true });
+    // a scroll is heard a frame late: by then a redraw may have put another
+    // bar in this one's place, and one off the page is at 0
+    const keep = () => { if (bar.isConnected) partsScroll[of] = bar.scrollLeft; };
+    bar.addEventListener("scroll", keep, { passive: true });
     requestAnimationFrame(() => {
       if (!bar.isConnected) return;
       if (was && bar.scrollLeft !== was) bar.scrollLeft = was;
@@ -5019,6 +5072,7 @@ magpie.plugin("library", (ctx) => {
       const b = bar.getBoundingClientRect(), r = on.getBoundingClientRect();
       if (r.right > b.right) bar.scrollLeft += r.right - b.right + 8;
       else if (r.left < b.left) bar.scrollLeft -= b.left - r.left + 8;
+      keep();
     });
     return part;
   }
@@ -10005,7 +10059,9 @@ magpie.plugin("library", (ctx) => {
       pluginsAutoChecked = true;
       setTimeout(() => checkPlugins(true), 0);
     }
-    const stale = plugins.filter((p) => p.check?.status === "update");
+    // one whose update has new warnings is updated from its own row, which
+    // shows them first, as a skill's
+    const stale = plugins.filter((p) => p.check?.status === "update" && !p.check.held);
     if (stale.length) {
       const u = button(t("Update {n}", { n: stale.length }), "action lib-updall", async (e, b) => {
         b.classList.add("busy");
@@ -10070,7 +10126,8 @@ magpie.plugin("library", (ctx) => {
         const p = no[0];
         const parts = [t("{name} wasn't updated: {error}", { name: p.what.replace(/^plugin:/, ""), error: p.error }) + (no.length > 1 ? " " + t("(and {n} more)", { n: no.length - 1 }) : "")];
         if (up.length) parts.push(said);
-        status(parts.join(" · "), "warn", 10000);
+        if (res.warned?.length) parts.push((await loadCheck())?.heldSaid(res.warned));
+        status(parts.filter(Boolean).join(" · "), "warn", 10000);
       } else report(res, said);
       render();
     } catch (e) {
@@ -10082,12 +10139,29 @@ magpie.plugin("library", (ctx) => {
   const pluginUpdated = (p) => (res) => res?.current?.includes(p.name)
     ? t("{name} is already up to date", { name: p.name }) : t("{name} is updated", { name: p.name });
 
+  // Update of one plugin, or its upgrade to a newer release tag: one with
+  // warnings the version here doesn't have shows them and asks first, as a
+  // skill's does
+  async function updatePlugin(p, tag) {
+    const make = (seen) => tag
+      ? change("plugins/upgrade", { name: p.name, tag, seen }, t("{name} is at {tag} now", { name: p.name, tag }))
+      : change("plugins/update", { name: p.name, seen }, pluginUpdated(p));
+    // what the last check found is of Update's version, not of the tag's
+    const known = !tag && p.check?.status === "update" && p.check.held;
+    if (known) { confirmUpdate(p, known, make); return false; }
+    const ok = await make();
+    const held = ok && lib.result?.warned?.[0];
+    if (held) confirmUpdate(p, held, make);
+    return ok && !held;
+  }
+
   function pluginRow(p, all) {
     const row = el("div", "row lib-row click lib-plugin" + (p.off ? " off" : ""));
     const who = el("div", "who");
     const nm = el("div", "name mono", p.name + (p.version ? " " + p.version : ""));
     // what the last check found, tagged as a skill's is
-    if (p.check?.status === "update") nm.append(tag(t("Update available"), "lib-new", p.source));
+    if (p.check?.status === "update" && p.check.held) nm.append(heldTag(p.source, () => updatePlugin(p)));
+    else if (p.check?.status === "update") nm.append(tag(t("Update available"), "lib-new", p.source));
     else if (p.check?.status === "unknown") nm.append(tag(t("Not checked"), "lib-unchecked", p.check.error));
     // what the plugin check found in its files (gandli on X)
     withCheck((c) => c.plugins.rowTag(p.name, lib, nm, () => pluginDetail(p)));
@@ -10116,7 +10190,7 @@ magpie.plugin("library", (ctx) => {
       const u = button("", "lib-icon lib-plupdate", async (e, b) => {
         glyphBusy(b, true);
         b.parentElement?.classList.add("busy");
-        await change("plugins/update", { name: p.name }, pluginUpdated(p));
+        await updatePlugin(p);
         glyphBusy(b, false);
         b.parentElement?.classList.remove("busy");
       });
@@ -10167,7 +10241,7 @@ magpie.plugin("library", (ctx) => {
     }));
     bar.append(el("span", "grow"));
     if (p.source) bar.append(button(t("Update"), "", async () => {
-      if (await change("plugins/update", { name: p.name }, pluginUpdated(p))) closeLibModal(true);
+      if (await updatePlugin(p)) closeLibModal(true);
     }));
     bar.append(button(t("Cancel"), "", closeLibModal));
     ed.append(bar);
@@ -10181,7 +10255,7 @@ magpie.plugin("library", (ctx) => {
         pin.append(el("div", "hint", (r.newer || []).length ? t("Pinned to {tag}. Newer releases:", { tag: r.pin }) : t("Pinned to {tag}, the newest release.", { tag: r.pin })));
         const row = el("div", "lib-plpintags");
         for (const tag of (r.newer || []).slice(0, 4)) row.append(button(t("Update to {tag}", { tag }), "lib-btn", async () => {
-          if (await change("plugins/upgrade", { name: p.name, tag }, t("{name} is at {tag} now", { name: p.name, tag }))) closeLibModal(true);
+          if (await updatePlugin(p, tag)) closeLibModal(true);
         }));
         if (row.childNodes.length) pin.append(row);
       }).catch(() => {}); // the tags unknown: nothing offered, Update still is
@@ -13945,15 +14019,7 @@ magpie.plugin("library", (ctx) => {
     } else if (c?.status === "update" && c.held) {
       // its update has warnings the version here doesn't: it waits for the
       // user to see them (Hexguu on X; skill_update_check.go)
-      const b = tag(t("Update has new warnings"), "warn link lib-held", t("Changed on GitHub since it was installed") + "\n" + checkLine(c));
-      b.setAttribute("role", "button");
-      b.tabIndex = 0;
-      b.onclick = (e) => { e.stopPropagation(); confirmUpdate(s, c.held); };
-      b.onkeydown = (e) => {
-        if (e.key !== "Enter" && e.key !== " ") return;
-        e.preventDefault(); e.stopPropagation(); b.click();
-      };
-      nm.append(b);
+      nm.append(heldTag(t("Changed on GitHub since it was installed") + "\n" + checkLine(c), () => confirmUpdate(s, c.held)));
     } else if (c?.status === "update") {
       const b = tag(t("Update available"), "lib-new", t("Changed on GitHub since it was installed") + "\n" + checkLine(c));
       if (c.url) {
@@ -14188,11 +14254,27 @@ magpie.plugin("library", (ctx) => {
     }
   }
 
+  // the tag of a skill or plugin whose update waits for its new warnings
+  // to be seen: a click shows them
+  function heldTag(title, show) {
+    const b = tag(t("Update has new warnings"), "warn link lib-held", title);
+    b.setAttribute("role", "button");
+    b.tabIndex = 0;
+    b.onclick = (e) => { e.stopPropagation(); show(); };
+    b.onkeydown = (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      e.preventDefault(); e.stopPropagation(); b.click();
+    };
+    return b;
+  }
+
   // An update that asks first. One of a skill changed here replaces the
   // change (#1449): the version replaced is kept with the backups. One with
   // warnings the version here doesn't have (held, library.HeldUpdate)
-  // shows them (Hexguu on X). Others found since are shown in turn.
-  function confirmUpdate(s, held) {
+  // shows them (Hexguu on X). Others found since are shown in turn. A
+  // plugin's comes with make, which updates it with the warnings seen
+  // (updatePlugin).
+  function confirmUpdate(s, held, make) {
     const ed = el("div", "editor lib-editor lib-update-ask" + (s.edited ? " lib-update-edited" : ""));
     const head = el("div", "ehead");
     const repo = gitRepoOf(s);
@@ -14218,10 +14300,10 @@ magpie.plugin("library", (ctx) => {
     const bar = el("div", "bar");
     const go = button(t("Update"), "primary", async () => {
       go.disabled = true;
-      const ok = await change("skills/update", { name: s.name, replace: !!s.edited, seen: held?.seen },
+      const ok = make ? await make(held.seen) : await change("skills/update", { name: s.name, replace: !!s.edited, seen: held?.seen },
         s.edited ? t("{name} is up to date; your version is in the backups", { name: s.name }) : t("{name} is updated", { name: s.name }));
       const more = ok && lib.result?.warned?.[0];
-      if (more) confirmUpdate(s, more);
+      if (more) confirmUpdate(s, more, make);
       else if (ok) closeLibModal(true);
       else go.disabled = false;
     });

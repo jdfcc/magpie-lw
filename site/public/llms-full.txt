@@ -10655,7 +10655,7 @@ A skill folder of your own with the same name is never written over: the page as
 ### Editing and updates
 
 - **Edit.** opens a skill’s files on the page; Save (or ⌘S) writes them. The command line has no editor.
-- **Updates..** When you open the Skills tab, skills from GitHub are checked for updates if 12 hours have passed since the last check (`magpie library skill update` checks now). A skill you changed is never replaced without asking. Nor is one whose update brings warnings of the skill check that your version doesn’t have: you see them first. The check is a set of local rules; it can miss things and can be wrong.
+- **Updates..** When you open the Skills tab, skills from GitHub are checked for updates if 12 hours have passed since the last check (`magpie library skill update` checks now). A skill you changed is never replaced without asking. Nor is one whose update brings warnings of the skill check that your version doesn’t have: you see them first. When you install something, warnings its list didn’t show are shown first too. `magpie library check` lists what the check finds in everything here. The check is a set of local rules; it can miss things and can be wrong.
 - **Put skills in..** Skills go to each ticked agent’s own folder (the default), or also into `~/.agents/skills`, which Codex, Gemini CLI, OpenCode, Crush, Droid, Kimi Code and other tools read.
 - **Off here..** A skill can be turned off on this computer only; a sync from another computer doesn’t turn it back on.
 
@@ -10948,7 +10948,7 @@ curl -s -X POST $B/skills/install -H "Authorization: Bearer $KEY" -d '{"source":
 curl -s -X POST $B/skills/auto-update -H "Authorization: Bearer $KEY" -d '{"on":true}'
 ```
 
-Routes: `GET instructions`, `POST instructions/save`, `GET skills`, and `POST skills/{install,update,update-all,remove,auto-update}`. A skill is installed only from a repository over https (GitHub’s `owner/repo` or an `https://` git address), never from a folder on this computer or over SSH. An update asked for here downloads the same way, without your sign-ins, and so does every later update of a skill installed here, until you install it in magpie yourself. A removed skill always goes to the backups. An instruction set kept in a file of yours is managed in magpie: here it is listed by its name, with `"managed": true`, and isn’t changed, and a set is added with a text of its own, not linked to a file. The answers never carry the MCP servers or their keys.
+Routes: `GET instructions`, `POST instructions/save`, `GET skills`, and `POST skills/{install,update,update-all,remove,auto-update}`. A skill is installed only from a repository over https (GitHub’s `owner/repo` or an `https://` git address), never from a folder on this computer or over SSH. An update asked for here downloads the same way, without your sign-ins, and so does every later update of a skill installed here, until you install it in magpie yourself. An install the skill check warns of, or an update that brings new warnings, isn’t made: the answer lists each under `warned` with what was found, and the same request with its `seen` added (several joined by commas) goes ahead. A removed skill always goes to the backups. An instruction set kept in a file of yours is managed in magpie: here it is listed by its name, with `"managed": true`, and isn’t changed, and a set is added with a text of its own, not linked to a file. The answers never carry the MCP servers or their keys.
 
 ## Memory from other computers
 
@@ -11948,7 +11948,7 @@ OpenCode’s `chat.headers` hook runs for every request. Its `input.sessionID` i
 { agent: "claude", name: "Claude Code", via: ["MacBook-Pro"] }
 ```
 
-Your `fetch` gets the same as `x-magpie-caller-agent`, `x-magpie-caller-name` and `x-magpie-caller-via` (comma-separated) in `init.headers`, each percent-encoded (`decodeURIComponent`). It also gets `x-magpie-caller-elsewhere: 1` when the agent isn’t connected to magpie directly on this computer: a folder or a system your plugin reads here is then not the agent’s. magpie takes these headers off what your plugin sends, so the vendor never sees them, and the request it gets is the same whoever asked.
+Your `fetch` gets the same as `x-magpie-caller-agent`, `x-magpie-caller-name` and `x-magpie-caller-via` (comma-separated) in `init.headers`, each percent-encoded (`decodeURIComponent`). It also gets `x-magpie-caller-elsewhere: 1` when the agent isn’t connected to magpie directly on this computer: a folder or a system your plugin reads here is then not the agent’s. `x-magpie-caller-api` is the API the agent itself speaks: `chat`, `responses`, `anthropic` or `gemini`. Your request may be a Chat one that magpie made of another. When the vendor breaks a reply off, send an error unless this is `chat`: Claude Code and Codex ask again on it. magpie takes these headers off what your plugin sends, so the vendor never sees them, and the request it gets is the same whoever asked.
 
 ### One account, by its id
 
@@ -12629,6 +12629,8 @@ Your prompts, replies, keys and accounts go only to the providers you use; magpi
 | Model catalog and exchange rate | `models.dev`, `open.er-api.com` | On | Not switchable; nothing of yours is sent |
 | Descriptions to translate | The provider of a model of yours | Off until you say yes | Settings → Models → Advanced → Translation |
 | OTLP export | A collector you name | Off | Leave it off |
+| Alerts to your phone and chats | Bark, Telegram, Discord, Pushover, DingTalk or ServerChan, those you set | Off | Remove the service in Settings → Allowances |
+| Sync | A WebDAV, S3, Azure Blob or GitHub storage of yours | Off | Settings → Sync and backup |
 
 ## The daily count
 
@@ -12644,7 +12646,7 @@ Unless you turn that part off, one `magpie uses` event follows for each agent, p
 
 - **agents.** connected to magpie: `claude`, `codex`. A WSL distro or an omp profile name is cut off (`omp`).
 - **providers.** that are on: a preset’s id (`deepseek`), a subscription’s (`codex`, `copilot`), a known community plugin’s (`plugin:kiro`). A provider you added yourself is only `custom`; any other plugin only `plugin`.
-- **models.** the connected agents are set to, as provider id and vendor model id (`deepseek/deepseek-v4`). On a key’s provider, a model id that [models.dev](https://models.dev) doesn’t list (a local model, a fine-tune) is only `<provider>/other`; a model on your own provider is `custom`; a routing group is `group`.
+- **models.** the connected agents are set to, as provider id and vendor model id (`deepseek/deepseek-v4`). A model id is sent as it is only when [models.dev](https://models.dev), or for some subscriptions the vendor’s own list, has that very id. Any other (a local model, a fine-tune, an id you typed or changed) is only `<provider>/other`; a model on your own provider is `custom`; a routing group is `group`.
 
 With them go `magpie partner` events: for each partner listed first in the add sheet or in the Plugins page’s Discover, by its id, how many times on a day that has ended it was shown, its row was opened, its key page was opened, and a provider was added from it or its plugin installed (`what`: `shown`, `opened`, `keys`, `added`; at most 20 a day each, 5 adds), and where it is listed (`slot`: `providers` or `plugins`). Counts only, never a provider of your own. A `magpie page` event says how many times on that day the Plugins page was opened (`page`: `plugins`; at most 20).
 
@@ -12743,7 +12745,7 @@ The site’s own pages (these docs, the home page) carry Cloudflare Web Analytic
 
 ## Public lists magpie fetches
 
-To price and name models magpie fetches the [models.dev](https://models.dev) catalog (`models.dev/api.json`), and for prices in your currency the USD exchange rate from `open.er-api.com` (kept 12 hours). Plugins and their updates come from the npm registry, and the library’s items from GitHub. These are plain downloads of public data: nothing about you, your providers or your usage is sent, though, as with any request, those hosts see your IP address (or your proxy’s). magpie also asks each of your providers for your allowance and model list, with your own key or sign-in; Settings → Allowances → Allowance reads → When I ask limits those to when you ask.
+To price and name models magpie fetches the [models.dev](https://models.dev) catalog (`models.dev/api.json`), and for prices in your currency the USD exchange rate from `open.er-api.com` (kept 12 hours). Plugins and their updates come from the npm registry, and the library’s items from GitHub. The lists of plugins, skills and MCP servers also read npm’s download counts, [skills.sh](https://www.skills.sh) and the MCP Registry (`registry.modelcontextprotocol.io`), and a logo can come from its project’s own site. With a [mirror](https://usemagpie.ai/docs/mirrors), the files come from there instead. These are plain downloads of public data: nothing about you, your providers or your usage is sent. What you type into a search of those lists goes to the site that is searched, and, as with any request, those hosts see your IP address (or your proxy’s). magpie also asks each of your providers for your allowance and model list, with your own key or sign-in; Settings → Allowances → Allowance reads → When I ask limits those to when you ask.
 
 ## Translated descriptions
 
@@ -12752,6 +12754,14 @@ With magpie in a language other than English, it can translate the descriptions 
 ## OTLP export
 
 magpie can export each gateway request to an OpenTelemetry collector of yours (Langfuse, for example). It is **off by default**, and goes only to the endpoint you set, never to us. When on, it sends per-request spans: agent, provider, model, the name you gave the gateway key it came with (never the key itself), token counts, status, timing and estimated cost. Optional switches add metrics, local agent conversations, and the request and reply bodies (secrets masked). Turn it on in Settings → Observability, or for `magpie serve` with `MAGPIE_OTEL_ENABLED`, `MAGPIE_OTEL_ENDPOINT`, `MAGPIE_OTEL_HEADERS`, `MAGPIE_OTEL_METRICS`, `MAGPIE_OTEL_SESSIONS`, `MAGPIE_OTEL_BODIES` and `MAGPIE_OTEL_BODIES_WHOLE`. An endpoint alone doesn’t turn it on. For Langfuse, pick Langfuse there and give its host and your project’s two keys; magpie makes the endpoint and sign-in from them. Each export’s resource is `service.name=magpie`, plus only what you set yourself in `OTEL_RESOURCE_ATTRIBUTES` and `OTEL_SERVICE_NAME` (a server name, for example); nothing about your machine is looked up. The [reference](https://github.com/yetone/magpie/blob/main/docs/reference.md#otlp-export) has the details.
+
+## Alerts to your phone and chats
+
+magpie’s notifications stay on this computer. If you set up Bark, Telegram, Discord, Pushover, DingTalk or ServerChan in Settings → Allowances, each notification goes to that service too, as you read it: the title and the text. Depending on the alert, that is a provider and how much of its allowance or balance is left or when it resets or expires, that a sign-in ends or a daily check-in failed and the vendor’s reason, how many values of each kind privacy masking masked and in which agents’ requests (never the values), or which agent is done, how long it took and the name of its folder. The daily summary, if you turn it on, has the day’s cost and number of requests. Where a provider has several accounts, the alert says which: by the name you gave the account, else as its card names it, which can be its email address. Phone numbers are shortened. No prompt, reply or key is in one. Give an account a name of your own if its email shouldn’t go out. They are off until you set one, and go straight to the service, not through us (Bark’s own server, `api.day.app`, unless you name another). The code is [internal/gui/bark_daily.go](https://github.com/yetone/magpie/blob/main/internal/gui/bark_daily.go).
+
+## Sync
+
+Sync keeps your computers alike through a storage of your own: a WebDAV folder, S3, Azure Blob or a private GitHub repository. It is off by default. What you tick under What syncs is encrypted on this computer with your passphrase before it goes up, so the storage holds only ciphertext, and nothing of it comes to us. [Sync and backup](https://usemagpie.ai/docs/sync) lists what goes.
 
 ## Masking what goes to providers
 
