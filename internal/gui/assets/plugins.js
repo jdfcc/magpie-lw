@@ -170,8 +170,26 @@
   }
   // Tracks serialized API snapshots so revisiting Plugins with unchanged data
   // doesn't trigger redundant redraws that flash the top bar (chen on Discord).
+  // Kept as a sum: GitHub's list alone is ~1 MB as text.
   const seen = {};
-  const changed = (k, v) => { const s = JSON.stringify(v); return seen[k] !== (seen[k] = s); };
+  const sumOf = (s) => {
+    let a = 0xdeadbeef, b = 0x41c6ce57;
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      a = Math.imul(a ^ c, 2654435761);
+      b = Math.imul(b ^ c, 1597334677);
+    }
+    return a + ":" + b + ":" + s.length;
+  };
+  // from, when given, is the answer v is of: the object read last time is
+  // the same answer (api's sameReads), and isn't written out to know it
+  const read = {};
+  const changed = (k, v, from) => {
+    if (from && read[k] === from) return false;
+    read[k] = from;
+    const s = sumOf(JSON.stringify(v) || "");
+    return seen[k] !== (seen[k] = s);
+  };
   async function loadMine() {
     let c = !mine;
     try {
@@ -193,8 +211,9 @@
     let c = !tagged;
     try {
       const r = await api("plugins/github" + (again === "wait" ? "?wait=1" : again ? "?again=1" : ""));
-      if (r.stale && !again) loadTagged("wait").then((x) => x && drawBody());
-      c = changed("t", [r.repos, r.error, r.why, r.missing, r.topic]) || c;
+      if (r.stale && !again) loadTagged("wait").then((x) => x && drawSoon());
+      c = changed("t", [r.repos, r.error, r.why, r.missing, r.topic], r) || c;
+      if (!c) return false;
       const got = (r.repos || []).map(ghListing);
       if (!(r.error && !got.length && tagged?.length)) tagged = got;
       taggedErr = r.error || "";
@@ -204,7 +223,7 @@
     } catch (e) {
       const err = e.message || String(e);
       c = taggedErr !== err || !!taggedKind || !!taggedMissing || c;
-      delete seen.t;
+      delete seen.t; delete read.t;
       taggedErr = err; taggedKind = ""; taggedMissing = 0; tagged = tagged || [];
     }
     return c;
@@ -213,14 +232,14 @@
     let c = !listings;
     try {
       const r = await api("plugins/listings?wait=" + (w || ""));
-      c = changed("l", r.listings) || !!failedList || c;
+      c = changed("l", r.listings, r) || !!failedList || c;
       if (!c && w) return false;
       listings = r.listings || [];
       failedList = "";
       if (r.stale && !w) loadListings(1);
     } catch (e) { if (!w) c = failedList !== (failedList = e.message) || c; }
     merge();
-    if (w && c) drawBody(), askNPM(1);
+    if (w && c) drawSoon(), askNPM(1);
     return c;
   }
   let npmTries = 0;
@@ -230,7 +249,7 @@
   async function askNPM(only, w) {
     const names = [...new Set([...(listings || []).map((l) => l.package), ...(mine?.plugins || []).filter((e) => onNPM(e.spec)).map((e) => name(e.spec))])]
       .filter((n) => !only || !npm[n]);
-    if (!names.length) { if (!npmAnswered) { npmAnswered = true; drawBody(); } return; }
+    if (!names.length) { if (!npmAnswered) { npmAnswered = true; drawSoon(); } return; }
     const was = npmAnswered;
     try {
       const r = await api("plugins/npm?wait=" + (w || "") + "&names=" + encodeURIComponent(names.join(",")));
@@ -242,13 +261,13 @@
     let u = 0;
     for (const l of listings || []) if (!l.npm || l.npm.u) u = l.npm = { weekly: 0, u: 1 };
     if (u && npmTries++ < 4) setTimeout(() => askNPM(true), 15000);
-    if (!was || changed("n", npm)) drawBody();
+    if (!was || changed("n", npm)) drawSoon();
   }
   async function askGit(only) {
     if (!(mine?.plugins || []).some((e) => isGit(e.spec) && (!only || !heads[e.spec]))) return;
     try { Object.assign(heads, (await api("plugins/git")).heads); } catch {}
     merge();
-    if (changed("g", heads)) drawBody(), window.renderPluginDot?.();
+    if (changed("g", heads)) drawSoon(), window.renderPluginDot?.();
   }
 
   let loadCore = null, loadTaggedP = null;
@@ -257,37 +276,25 @@
     window.pmPartners?.again();
     const key = tab + (query ? ":q" : "");
     if (!body || (!mine && !listings) || shown !== key) draw();
+    inLoad++;
     const mineIn = loadMine().then((c) => { if (c || !body) draw(); window.renderPluginDot?.(); });
-    const listed = loadListings().then((c) => { if (c) drawBody(); });
-    const taggedIn = loadTagged().then((c) => { if (c) drawBody(); });
+    const listed = loadListings().then((c) => c && drawBody());
+    const taggedIn = loadTagged().then((c) => c && drawSoon());
     loadCore = Promise.all([mineIn, listed]);
-    loadTaggedP = Promise.all([mineIn, listed, taggedIn]);
+    loadTaggedP = Promise.all([loadCore, taggedIn]);
+    const parts = [mineIn, listed, taggedIn, loadBuiltins(), providers || loadProviders().then(drawSoon, () => {})];
+    const drawDiscover = () => tab === "discover" && drawSoon();
     // npm is asked of the listings and what is installed, never of
     // GitHub's list: it doesn't wait for it (the week did, ~20s on a
     // first look: the owner, 11-27)
-    loadCore.then(() => askNPM());
-    const parts = [
-      mineIn,
-      listed,
-      taggedIn,
-      loadBuiltins(),
-      providers ? null : loadProviders().then(drawBody, () => {}),
-    ];
-    const drawDiscover = () => { if (tab === "discover") drawBody(); };
-    import("./plugincounts.js").then(() => window.pmCounts.load(drawDiscover), () => { countsGone = true; drawDiscover(); });
-    if (!weekPicks) {
-      import("./pluginweek.js").then(({ picks, draw }) => {
-        weekPicks = picks;
-        weekDraw = draw;
-        drawDiscover();
-      }, () => {
-        weekPicks = () => null;
-        drawDiscover();
-      });
-    }
-    import("./pluginpartners.js").then(drawDiscover, () => {});
+    Promise.allSettled([...parts, loadCore.then(() => askNPM()),
+      import("./plugincounts.js").then(() => window.pmCounts.load(drawDiscover), () => { countsGone = true; drawDiscover(); }),
+      import("./pluginpartners.js").then(drawDiscover),
+    ]).then(() => { inLoad--; soon && drawBody(); });
+    weekPicks || import("./pluginweek.js").then((m) => { weekPicks = m.picks; weekDraw = m.draw; }, () => { weekPicks = () => null; }).then(drawDiscover);
     import("./pluginglide.js").catch(() => {});
     await Promise.all(parts);
+    soon && drawBody();
     askGit();
     awaitNamed();
   }
@@ -823,7 +830,7 @@
   // a long list draws only the rows near the view (plugingrid.js); until
   // that has come, and for a short list, every card is drawn
   let vg;
-  const inst = { kind: "", src: "" }, iload = () => iload.p ||= import("./plugininstalled.js").then(drawBody, () => {});
+  const inst = { kind: "", src: "" }, iload = () => iload.p ||= import("./plugininstalled.js").then(drawSoon, () => {});
   // what each version changed (plugins#1736): an update's What's new, a
   // plugin's Changelog
   const cload = () => cload.p ||= import("./pluginchanges.js").catch(() => {});
@@ -855,7 +862,7 @@
   const usersOf = (l) => window.pmCounts?.users(l.package) || 0;
   const likesOf = (l) => window.pmCounts?.likes(l.package) || 0;
   const freshOf = (l) => window.pmCounts?.fresh?.(l.package) || 0;
-  const nameOrder = (a, b) => a.name.localeCompare(b.name, intlLang());
+  const nameOrder = (a, b) => byWords(a.name, b.name);
   // Most popular: by who uses it in magpie, then npm's downloads; stars
   // only order what neither knows
   const byHot = (a, b) => usersOf(b) - usersOf(a) || hotOf(b) - hotOf(a) || (b.github?.stars || 0) - (a.github?.stars || 0) || nameOrder(a, b);
@@ -1226,7 +1233,14 @@
     if (Math.abs(page.scrollTop - was.scroll) >= 1) window.arrived?.(page);
   }
 
+  // drawSoon draws what came by itself (an answer, a module): at once, or,
+  // while the page is loading, when all of it is there, 100 ms on at the
+  // latest. A first look built the page's ~600 elements up to nine times
+  // over. Any draw before then has it all
+  let soon = 0, inLoad = 0;
+  const drawSoon = () => { inLoad ? soon ||= setTimeout(drawBody, 100) : drawBody(); };
   function drawBody() {
+    soon = clearTimeout(soon);
     if (!body) return;
     const key = tab + (query ? ":q" : "");
     body.classList.toggle("enter", shown !== key);
@@ -1740,7 +1754,7 @@
   // a row's clash line (pluginclash.js) is imported the first time a row
   // has one, so it weighs nothing on the core; the rows are drawn again
   // when it has come
-  const kload = () => kload.p ||= import("./pluginclash.js").then(drawBody, () => {});
+  const kload = () => kload.p ||= import("./pluginclash.js").then(drawSoon, () => {});
 
   // agentLine is the agent a plugin adds, as the Agents page lists it, or
   // why it isn't there

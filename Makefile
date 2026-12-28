@@ -95,8 +95,8 @@ conpty-pair:
 # fetched into the module cache.
 OVERLAY = P=$$(sh build/darwin/overlay-go.sh .overlay) || exit 1; export PATH="$$P$$PATH"; [ -z "$$P" ] || unset GOROOT; F=$$(sh build/darwin/footprint-overlay.sh .overlay) || exit 1;
 
-# The desktop app's release builds link the copies of Wails and go-toast
-# build/leandeps.sh makes, through its -modfile ($$M): each leaves out a
+# The desktop app's release builds link the copy of Wails
+# build/leandeps.sh makes, through its -modfile ($$M): it leaves out a
 # call of reflect that kept every exported method in the app (~9MB on
 # Windows and macOS, TestNothingKeepsEveryMethod).
 LEANDEPS = M=$$(sh build/leandeps.sh .leandeps) || exit 1;

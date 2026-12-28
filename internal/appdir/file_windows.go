@@ -1,6 +1,7 @@
 package appdir
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 
@@ -29,6 +30,19 @@ func KeepFile(path string) {
 	if !remote(path) {
 		_ = closeTo(path, true)
 	}
+}
+
+// CreatePrivate makes the file path, never over one there, for its user
+// alone to open: os.OpenFile's 0600 says nothing here, and a file made on a
+// drive other than the profile's was every account's to read. On a share,
+// or a disk that keeps no permissions, it is a file like any other.
+func CreatePrivate(path string) (*os.File, error) {
+	if !remote(filepath.Dir(path)) {
+		if f, err := createPrivate(path); err == nil || errors.Is(err, os.ErrExist) {
+			return f, err
+		}
+	}
+	return os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 }
 
 // CreateBeside is os.CreateTemp for a file that is going to be renamed over

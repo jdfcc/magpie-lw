@@ -913,6 +913,21 @@ func TestHeadlessBrowserForReal(t *testing.T) {
 	was := artifactCheckBrowser
 	artifactCheckBrowser = func() string { return chrome }
 	t.Cleanup(func() { artifactCheckBrowser = was })
+	// A machine's first start reads the browser from its disk, which can take
+	// a busy CI runner longer than magpie waits for one (#11643). It is made
+	// here, with room, and how long it took is said: the starts after it have
+	// magpie's own limit.
+	func() {
+		defer func(was time.Duration) { cdpStartFor = was }(cdpStartFor)
+		cdpStartFor = 3 * time.Minute
+		began := time.Now()
+		first, err := startHeadlessBrowser(t.Context(), chrome, "about:blank")
+		if err != nil {
+			t.Fatalf("the first start, after %v: %v", time.Since(began).Round(time.Millisecond), err)
+		}
+		t.Logf("the first start took %v", time.Since(began).Round(time.Millisecond))
+		first.Close()
+	}()
 	var asked atomic.Int32
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		asked.Add(1)

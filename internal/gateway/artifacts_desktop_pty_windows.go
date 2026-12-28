@@ -313,15 +313,15 @@ func (w *winConPTY) Wait() (int, error) {
 	return int(code), nil
 }
 
+// Kill ends the shell and what it started. Close waits for it: a handle
+// closed meanwhile can be another program's by the time it is used.
 func (w *winConPTY) Kill() {
 	w.mu.Lock()
-	job := w.jobH
-	procH := w.procH
-	w.mu.Unlock()
-	if job != 0 {
-		_ = windows.TerminateJobObject(job, 1)
-	} else if procH != 0 {
-		_ = windows.TerminateProcess(procH, 1)
+	defer w.mu.Unlock()
+	if w.jobH != 0 {
+		_ = windows.TerminateJobObject(w.jobH, 1)
+	} else if w.procH != 0 {
+		_ = windows.TerminateProcess(w.procH, 1)
 	}
 }
 

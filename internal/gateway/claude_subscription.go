@@ -75,6 +75,7 @@ import (
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/uncpath"
 	"github.com/yetone/magpie/internal/wslrun"
 )
 
@@ -687,7 +688,10 @@ func clientWorkDir(req *Request) string {
 		return ""
 	}
 	dir := clientNamedWorkDir(req)
-	if dir == "" || !filepath.IsAbs(dir) {
+	// a folder on a stranger's computer isn't looked at, let alone run in:
+	// the name may come from a text the user pasted, and Windows would
+	// send that computer the user's sign-in
+	if dir == "" || !filepath.IsAbs(dir) || uncpath.Refusal(dir) != "" {
 		return ""
 	}
 	dir = filepath.Clean(dir)
@@ -1248,6 +1252,7 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 	}()
 	b.sweep.Do(func() {
 		go func() {
+			defer contained("the sweep of Claude Code's old sessions")
 			sweepBridgeProjects(claudeConfigDir(), os.TempDir())
 			sweepBridgeTemps(os.TempDir())
 			b.sweepRunSessions(claudeConfigDir())
@@ -1667,11 +1672,17 @@ func (b *subscriptionBridge) startRun(ctx context.Context, req *Request, model, 
 	}
 	go func() {
 		defer run.reading.Done()
+		defer contained("what Claude Code says on its stderr")
 		_, _ = io.Copy(&lockedWriter{run: run}, io.LimitReader(stderr, 1<<20))
 		_, _ = io.Copy(io.Discard, stderr)
 	}()
 	go func() {
 		defer run.reading.Done()
+		defer func() {
+			if panicked("the reading of Claude Code's output", recover()) {
+				run.broke()
+			}
+		}()
 		run.readOutput(stdout)
 	}()
 
@@ -1879,7 +1890,7 @@ func claudeMachineWhy(binary claudeCLI) (code, why string) {
 		{!claudeTUIRuns, "no-shim", "no shim"},
 		{runtime.GOOS != "darwin" && runtime.GOOS != "linux" && runtime.GOOS != "windows", "os", runtime.GOOS},
 		{binary.wsl == nil && binary.path == "", "missing", "no Claude Code path"},
-		{settings.Shared().ClaudePrintMode, "off", "the interactive mode is turned off"},
+		{settings.Ref().ClaudePrintMode, "off", "the interactive mode is turned off"},
 	} {
 		if c.is {
 			return c.code, c.why
@@ -2192,7 +2203,7 @@ func (c claudeCLI) tuiEnv(env []string, configDir string) []string {
 // Claude Code's interactive mode, and never as -p: the user hasn't turned
 // it off (ClaudePrintMode), and magpie has its shim (claudeTUIRuns).
 func claudeTUIOn() bool {
-	return claudeTUIRuns && !settings.Shared().ClaudePrintMode
+	return claudeTUIRuns && !settings.Ref().ClaudePrintMode
 }
 
 // wantTUI is whether req's run is to be the interactive mode: it is on,
@@ -3024,7 +3035,11 @@ func (r *subscriptionRun) ended(req *Request, said, stop string, ok bool) {
 		// once the line is there; that turn waits for it (written)
 		s := r.bridge.shelveOneOff(r, key, conv)
 		go func() {
-			whole := r.replyWritten()
+			var whole bool
+			func() {
+				defer contained("the wait for a reply in Claude Code's session")
+				whole = r.replyWritten()
+			}()
 			<-r.abort()
 			if s != nil {
 				s.whole = whole
@@ -4444,6 +4459,7 @@ func (b *subscriptionBridge) sweepSessions(dirs []string, runsOnly bool) {
 			continue
 		}
 		go func() {
+			defer contained("the sweep of a folder's old sessions")
 			kept, known := b.keptSessions()
 			if known {
 				sweepSessionDir(dir, kept, runsOnly)
@@ -5394,6 +5410,14 @@ func (r *subscriptionRun) endSegment() {
 	}
 }
 
+// broke ends a run whose output's reader panicked, telling its client so:
+// nothing reads what Claude Code writes from there.
+func (r *subscriptionRun) broke() {
+	r.emit(Event{Kind: KError, Text: errBroke.Error(), Status: http.StatusInternalServerError})
+	r.endSegment()
+	r.abortFor("magpie broke on its output")
+}
+
 func (r *subscriptionRun) readOutput(rd io.Reader) {
 	s := bufio.NewScanner(rd)
 	s.Buffer(make([]byte, 64<<10), 64<<20)
@@ -5751,6 +5775,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 			atOnce := time.Since(r.answeredAt) < sameMessageGap
 			r.mu.Unlock()
 			time.AfterFunc(callFirst, func() {
+				defer contained("a call Claude Code made before its message")
 				pmu.Lock()
 				defer pmu.Unlock()
 				if over || told[id] {
@@ -6268,6 +6293,7 @@ func (r *subscriptionRun) readOutput(rd io.Reader) {
 				quiet.Stop()
 			}
 			quiet = time.AfterFunc(unstreamedQuiet, func() {
+				defer contained("the end of a reply not streamed")
 				pmu.Lock()
 				defer pmu.Unlock()
 				settle()
@@ -8417,7 +8443,7 @@ func (b *subscriptionBridge) mcpCall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if ownFetch {
-		if fetch == nil || !settings.Shared().SearchFetch {
+		if fetch == nil || !settings.Ref().SearchFetch {
 			writeJSON(w, 200, mcpToolResult{Content: []map[string]any{{"type": "text", "text": "web_fetch isn't available for this turn."}}, IsError: true})
 			return
 		}
@@ -9294,7 +9320,7 @@ var ratelimitWindows = map[string]string{
 // on them.
 func (s *Server) serveSubscription(w http.ResponseWriter, r *http.Request, from provider.Protocol, name, model, owner string, body []byte, usage *Usage,
 	start func(ctx context.Context, req *Request) (*subscriptionRun, <-chan Event, error)) (int, string) {
-	return s.serveSubscriptionAs(w, r, from, name, model, owner, body, usage, start, askedAgain{}, !searching(r.Context()) && settings.Shared().SearchAll && canSearch())
+	return s.serveSubscriptionAs(w, r, from, name, model, owner, body, usage, start, askedAgain{}, !searching(r.Context()) && settings.Ref().SearchAll && canSearch())
 }
 
 // bridgeRequest is the request a Claude subscription's run is told, as
@@ -9394,7 +9420,7 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	// client Claude Code's instructions are Claude Code's prompt already,
 	// which the run's own would only repeat (sendsClaudeCodePrompt)
 	req.leanPrompt = name == "Claude Code" && req.clientCache == nil &&
-		(settings.Shared().ClaudeLeanPrompt || sendsClaudeCodePrompt(r, req.System))
+		(settings.Ref().ClaudeLeanPrompt || sendsClaudeCodePrompt(r, req.System))
 	// the tools of a caller on another computer run there, not where
 	// Claude Code runs (envUnknownNote), and the folder it names is there
 	// too (clientWorkDir)
@@ -9516,7 +9542,7 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	// magpie's guarded web_fetch (answered in the gateway) unless this is
 	// magpie's own searcher sub-request or the client offers a fetch tool.
 	var fetch Tool
-	if name == "Claude Code" && askedWebSearch && !searching(r.Context()) && settings.Shared().SearchFetch && !clientOffersFetch(req, from, body) {
+	if name == "Claude Code" && askedWebSearch && !searching(r.Context()) && settings.Ref().SearchFetch && !clientOffersFetch(req, from, body) {
 		fetch = bridgeFetchTool(req.Tools)
 		req.Tools = append(slices.Clone(req.Tools), fetch)
 	}
@@ -9769,6 +9795,7 @@ func (s *Server) serveSubscriptionAs(w http.ResponseWriter, r *http.Request, fro
 	active := checkpoint
 	checkpoint = nil
 	stopCancel := context.AfterFunc(r.Context(), func() {
+		defer contained("the end of a run whose client went away")
 		// said in the log, as the routing trace says it with a 499 (#751)
 		log.Printf("%s run on %s stopped: the client went away %s into the reply", name, model, time.Since(began).Round(time.Millisecond))
 		if active != nil {
@@ -10180,6 +10207,7 @@ func keepHeard(events <-chan Event, quit <-chan struct{}, after time.Duration, s
 	out := make(chan Event)
 	go func() {
 		defer close(out)
+		defer brokeOn(quit, "a reply of Claude Code's", out)
 		tick := time.NewTicker(keepaliveEvery)
 		defer tick.Stop()
 		began := time.Now()

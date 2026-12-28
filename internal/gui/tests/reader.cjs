@@ -503,4 +503,24 @@ async function leftStill(page, chip) {
   return moved;
 }
 
-module.exports = { press, saidWhole, openPage, openRequest, closeRequest, provPrefsProviders, openProvPrefs, inEditor, settled, scrollStill, inView, reach, wheelTo, click, openPart, openLibTab, watchSettingsReads, settingsDrawn, agentRow, openAgentSettings, pickItem, recordNavigationErrors, expectStatus, leftStill };
+// intoSight is scrollIntoViewIfNeeded for a control in a list that is drawn
+// again as the page's answers come in: the element found before such a draw
+// is gone by the scroll ("not attached"), so it is found again. What isn't
+// there at all still fails, as it did.
+async function intoSight(locator) {
+  for (let i = 0; ; i++) {
+    try { return await locator.scrollIntoViewIfNeeded(); }
+    catch (e) { if (i > 8 || !/not attached/.test(e.message)) throw e; }
+  }
+}
+
+// openAdd opens the add sheet, for a test about what is in it. The Providers
+// page's own button glides to the same catalog under the list instead
+// (add-glide.test.cjs); Agents' and Routing's Add a provider open the sheet.
+async function openAdd(page, { timeout } = {}) {
+  // ready as for a press: the page is there and at rest
+  await page.locator("#addProvider").click({ trial: true, timeout });
+  await page.evaluate(() => openAddSheet());
+}
+
+module.exports = { openAdd, intoSight, press, saidWhole, openPage, openRequest, closeRequest, provPrefsProviders, openProvPrefs, inEditor, settled, scrollStill, inView, reach, wheelTo, click, openPart, openLibTab, watchSettingsReads, settingsDrawn, agentRow, openAgentSettings, pickItem, recordNavigationErrors, expectStatus, leftStill };

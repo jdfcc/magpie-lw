@@ -2592,9 +2592,12 @@ func pickArgs(streamed, done string) string {
 }
 
 func (d *responsesDecoder) decode(data string, emit func(Event)) error {
+	if p, ok := pieceOf(data); ok {
+		return d.decodePiece(p, data, emit)
+	}
 	lines, ok := d.asFunctionCall(data)
 	if !ok {
-		return d.decodeEvent(data, emit)
+		return d.decodeWhole(data, emit)
 	}
 	for _, line := range lines {
 		if err := d.decodeEvent(line, emit); err != nil {
@@ -2623,6 +2626,14 @@ func (d *responsesDecoder) wasGiven(it rItem) bool {
 }
 
 func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
+	if p, ok := pieceOf(data); ok {
+		return d.decodePiece(p, data, emit)
+	}
+	return d.decodeWhole(data, emit)
+}
+
+// decodeWhole is decodeEvent of an event that isn't a piece pieceOf reads.
+func (d *responsesDecoder) decodeWhole(data string, emit func(Event)) error {
 	var ev struct {
 		Type  string `json:"type"`
 		Delta string `json:"delta"`
@@ -2699,14 +2710,6 @@ func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
 				d.addedID[*ev.OutputIndex] = ev.Item.ID
 			}
 		}
-	case "response.output_text.delta":
-		d.endCall(emit)
-		d.items = true
-		if ev.Delta != "" {
-			d.gave = true
-			d.texts.delta(ev.ItemID, ev.OutputIndex)
-		}
-		emit(Event{Kind: KText, Text: ev.Delta})
 	case "response.reasoning_summary_part.added":
 		// a summary comes in parts, each a heading and its paragraph; a
 		// client given them as one text is given them apart, as the
@@ -2716,33 +2719,14 @@ func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
 			d.thought = false
 			emit(Event{Kind: KThink, Text: "\n\n"})
 		}
-	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta",
+	case "response.output_text.delta", "response.function_call_arguments.delta",
+		"response.reasoning_summary_text.delta", "response.reasoning_text.delta",
 		"response.reasoning.delta", "response.reasoning_summary.delta":
-		d.endCall(emit)
-		if ev.Delta != "" && (ev.Type == "response.reasoning_summary_text.delta" || ev.Type == "response.reasoning_summary.delta") {
-			d.thought = true
+		p := replyPiece{typ: ev.Type, delta: ev.Delta, itemID: ev.ItemID}
+		if ev.OutputIndex != nil {
+			p.index, p.placed = *ev.OutputIndex, true
 		}
-		d.items = true
-		if ev.Delta != "" {
-			d.thoughts.delta(ev.ItemID, ev.OutputIndex)
-		}
-		emit(Event{Kind: KThink, Text: ev.Delta})
-	case "response.function_call_arguments.delta":
-		d.items = true
-		if d.giving == nil {
-			if c := d.waitingCall(ev.ItemID, ev.OutputIndex); c != nil {
-				c.lines = append(c.lines, data)
-				if d.calling || c.name == "" {
-					return nil // the open call keeps its own; this one waits its turn, or its name
-				}
-				return d.give(c, emit)
-			}
-		}
-		if d.calling {
-			d.argsDelta(ev.Delta, emit)
-		} else {
-			emit(Event{Kind: KToolArgs, Text: ev.Delta})
-		}
+		return d.decodePiece(p, data, emit)
 	case "response.function_call_arguments.done":
 		if d.giving == nil {
 			if c := d.waitingCall(ev.ItemID, ev.OutputIndex); c != nil {
@@ -2889,6 +2873,50 @@ func (d *responsesDecoder) decodeEvent(data string, emit func(Event)) error {
 		}
 		emit(Event{Kind: KError, Text: provider.SaidTyped(cmp.Or(msg, streamErrorText(data)), []byte(data)), Code: code, Status: status, Said: said,
 			Resets: saidResets(data, time.Now()), VendorCode: streamErrorCode(data, code), ErrType: streamErrType(data)})
+	}
+	return nil
+}
+
+// decodePiece reads one piece of a reply's text, reasoning or arguments.
+// p.delta is kept with what it is said in; data and p's item id are the
+// caller's, copied where they are kept.
+func (d *responsesDecoder) decodePiece(p replyPiece, data string, emit func(Event)) error {
+	switch p.typ {
+	case "response.output_text.delta":
+		d.endCall(emit)
+		d.items = true
+		if p.delta != "" {
+			d.gave = true
+			d.texts.delta(p.itemID, p.at())
+		}
+		emit(Event{Kind: KText, Text: p.delta})
+	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta",
+		"response.reasoning.delta", "response.reasoning_summary.delta":
+		d.endCall(emit)
+		if p.delta != "" && (p.typ == "response.reasoning_summary_text.delta" || p.typ == "response.reasoning_summary.delta") {
+			d.thought = true
+		}
+		d.items = true
+		if p.delta != "" {
+			d.thoughts.delta(p.itemID, p.at())
+		}
+		emit(Event{Kind: KThink, Text: p.delta})
+	case "response.function_call_arguments.delta":
+		d.items = true
+		if d.giving == nil {
+			if c := d.waitingCall(p.itemID, p.at()); c != nil {
+				c.lines = append(c.lines, strings.Clone(data))
+				if d.calling || c.name == "" {
+					return nil // the open call keeps its own; this one waits its turn, or its name
+				}
+				return d.give(c, emit)
+			}
+		}
+		if d.calling {
+			d.argsDelta(p.delta, emit)
+		} else {
+			emit(Event{Kind: KToolArgs, Text: p.delta})
+		}
 	}
 	return nil
 }
